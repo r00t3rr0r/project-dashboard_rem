@@ -26,7 +26,7 @@ function harness() {
     'window.testCalendar = {createDayActivityChip,renderActivityList}; window.CalendarModule = {'
   );
   vm.runInNewContext(source,{window,document,console,requestAnimationFrame(){}});
-  return {api:window.testCalendar,list};
+  return {api:window.testCalendar,list,window};
 }
 
 function activity(projectId) {
@@ -64,7 +64,21 @@ test('commit activity displays every assigned employee',()=>{
   const entry={...activity('p1'),type:'github-commit',assigneeId:'alice',assigneeIds:['alice','bob']};
   assert.match(api.createDayActivityChip(entry).children[2].textContent,/Alice, Bob/);
   api.renderActivityList(new Date(2020,0,1),[entry]);
-  assert.match(graphBodies(list)[0].children[0].innerHTML,/Alice, Bob/);
+  const details=graphBodies(list)[0].children[0].innerHTML;
+  assert.match(details,/calendar-gitgraph-entity is-employee[^>]*>Alice</);
+  assert.match(details,/calendar-gitgraph-entity is-employee[^>]*>Bob</);
+});
+
+test('graph highlights employees and projects with legend colors and shows task labels',()=>{
+  const {api,list,window}=harness();
+  window.DataLayer.getTasks=()=>[{id:'t1',title:'Aufgabe',labels:['l1','l2']}];
+  window.DataLayer.getLabels=()=>[{id:'l1',name:'Frontend',color:'#ff0000'},{id:'l2',name:'<UX>'}];
+  api.renderActivityList(new Date(2020,0,1),[{...activity('p1'),taskId:'t1',assigneeIds:['alice']}]);
+  const row=graphBodies(list)[0];
+  assert.match(row.children[0].innerHTML,/is-employee" style="--entity-color:var\(--accent-[a-z]+[^"]*"[^>]*>Alice</);
+  assert.match(row.children[0].innerHTML,/is-project" style="--entity-color:var\(--accent-[a-z]+[^"]*"[^>]*>Projekt &lt;Atlas&gt;</);
+  assert.match(row.children[2].innerHTML,/--label-color:#ff0000[^>]*>Frontend</);
+  assert.match(row.children[2].innerHTML,/>&lt;UX&gt;</);
 });
 
 test('unchanged workflow data reuses the cached graph node',()=>{
