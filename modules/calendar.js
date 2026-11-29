@@ -2128,14 +2128,24 @@
   var GRAPH_MAX_LANES = 6;
   var GRAPH_LANE_COLORS = ['var(--accent-blue)', 'var(--accent-green)', 'var(--accent-purple)', 'var(--accent-yellow)', 'var(--accent-cyan, #22b8cf)', 'var(--accent-red)'];
 
-  // Farben aus der Team-Kalender-Legende; Zuordnung pro ID stabil, damit Namen ueber alle Zeilen gleich gefaerbt sind
-  var GRAPH_ENTITY_COLORS = ['var(--accent-blue)', 'var(--accent-purple)', 'var(--accent-green)', 'var(--accent-cyan, #22b8cf)', 'var(--accent-yellow)', 'var(--accent-red)'];
+  // Farben aus der Team-Kalender-Legende (Reihenfolge wie dort); Zuordnung pro ID stabil, damit Namen ueber alle Zeilen gleich gefaerbt sind
+  var GRAPH_ENTITY_COLORS = ['var(--accent-blue)', 'var(--accent-red)', 'var(--accent-green)', 'var(--accent-purple)', 'var(--accent-cyan, #22b8cf)', 'var(--accent-yellow)'];
+  var GRAPH_TYPE_ORDER = ['created', 'started', 'progress', 'status-change', 'reassigned', 'updated', 'completed'];
+  var graphHiddenKeys = new Set();
 
   function graphEntityColor(key) {
     var str = String(key || '');
     var hash = 0;
     for (var i = 0; i < str.length; i++) hash = (hash * 31 + str.charCodeAt(i)) | 0;
     return GRAPH_ENTITY_COLORS[Math.abs(hash) % GRAPH_ENTITY_COLORS.length];
+  }
+
+  // Jedes Projekt erhaelt nach seiner Position in der Projektliste eine feste Legendenfarbe
+  function getGraphProjectColor(projectId) {
+    if (!projectId) return 'var(--text-muted)';
+    var projects = window.DataLayer && window.DataLayer.getProjects ? window.DataLayer.getProjects() || [] : [];
+    var index = projects.findIndex(function (p) { return p && String(p.id) === String(projectId); });
+    return index >= 0 ? GRAPH_ENTITY_COLORS[index % GRAPH_ENTITY_COLORS.length] : graphEntityColor('proj-' + projectId);
   }
 
   function getGraphTaskLabels(task) {
@@ -2171,7 +2181,7 @@
       parts.push({ kind: 'employee-none', text: 'Nicht zugewiesen' });
     }
     var projectName = getProjectLabel(projectId, '');
-    if (projectName) parts.push({ kind: 'project', text: projectName, title: 'Projekt: ' + projectName, color: graphEntityColor('proj-' + projectId) });
+    if (projectName) parts.push({ kind: 'project', text: projectName, title: 'Projekt: ' + projectName, color: getGraphProjectColor(projectId) });
     if (status) parts.push({ kind: 'status', text: status });
     return parts;
   }
@@ -2228,8 +2238,10 @@
             var commitPrefix = 'task-' + String(event.taskId || '') + '-github-commit-';
             var eventId = String(event.id || '');
             var sha = event.taskId && eventId.indexOf(commitPrefix) === 0 ? eventId.slice(commitPrefix.length) : '';
+            var commitPid = item.projectId || '';
             rows.push({
-              lane: laneFor(event.taskId, item.projectId), color: getActivityTypeMeta('github-commit').color, commit: true,
+              laneArgs: [event.taskId, item.projectId], color: getActivityTypeMeta('github-commit').color, commit: true,
+              filters: ['kind:commit', 'project:' + commitPid],
               title: String(event.title || 'GitHub-Commit').replace(/^GitHub-Commit:\s*/, ''),
               badge: 'Commit', meta: graphMetaParts(event.startTime, event.commitEmployeeId ? [event.commitEmployeeId] : [], item.projectId, ''),
               labels: getGraphTaskLabels(commitTask),
@@ -2242,7 +2254,8 @@
         var ids = Array.isArray(item.assigneeIds) && item.assigneeIds.length ? item.assigneeIds : (item.assigneeId ? [item.assigneeId] : []);
         var total = clampProgress(item.progress);
         rows.push({
-          lane: laneFor(item.taskId, item.projectId, item.taskTitle), color: typeMeta.color,
+          laneArgs: [item.taskId, item.projectId, item.taskTitle], color: typeMeta.color,
+          filters: ['kind:activity', 'type:' + (item.type || 'updated'), 'project:' + (item.projectId || '')],
           title: item.taskTitle || 'Aufgabe', badge: typeMeta.label,
           meta: graphMetaParts(item.calendarTime || getDisplayTime(item.updatedAt), ids, item.projectId, getTaskStatusLabel(item.status)),
           labels: getGraphTaskLabels(item.taskId ? getTasks().find(function (t) { return String(t.id) === String(item.taskId); }) : null),
@@ -2250,6 +2263,19 @@
           progress: item.type === 'github-commit' ? null : total, gain: Math.max(0, total - clampProgress(item.dayStartProgress))
         });
       });
+    });
+
+    var stats = Object.create(null);
+    rows.forEach(function (row) {
+      if (!row.head) row.filters.forEach(function (key) { stats[key] = (stats[key] || 0) + 1; });
+    });
+    var visibleRows = rows.filter(function (row) {
+      return row.head || !row.filters.some(function (key) { return graphHiddenKeys.has(key); });
+    });
+    // Tageskoepfe ohne sichtbare Eintraege entfallen
+    rows = visibleRows.filter(function (row, i) { return !row.head || (visibleRows[i + 1] && !visibleRows[i + 1].head); });
+    rows.forEach(function (row) {
+      if (!row.head) row.lane = laneFor.apply(null, row.laneArgs);
     });
 
     rows.forEach(function (row, i) {
@@ -2271,7 +2297,7 @@
     });
     var slotCount = Math.max(1, slotEnds.length);
 
-    var signature = JSON.stringify([rows, lanes.map(function (l) { return [l.slot, l.title, l.first, l.last]; })]);
+    var signature = JSON.stringify([rows, lanes.map(function (l) { return [l.slot, l.title, l.first, l.last]; }), stats, Array.from(graphHiddenKeys)]);
     if (workflowGraphCache && workflowGraphCache.signature === signature) {
       listEl.appendChild(workflowGraphCache.node);
       return;
@@ -2279,7 +2305,16 @@
 
     var wrapper = document.createElement('div');
     wrapper.className = 'calendar-gitgraph-wrap';
-    wrapper.appendChild(buildGraphLegend());
+    wrapper.appendChild(buildGraphLegend(stats));
+    if (!rows.length) {
+      var emptyState = document.createElement('div');
+      emptyState.className = 'calendar-empty-state';
+      emptyState.textContent = 'Keine Eintraege fuer die gewaehlten Legendenfilter.';
+      wrapper.appendChild(emptyState);
+      workflowGraphCache = { signature: signature, node: wrapper };
+      listEl.appendChild(wrapper);
+      return;
+    }
     var graph = document.createElement('div');
     graph.className = 'calendar-gitgraph';
     graph.setAttribute('role', 'list');
@@ -2352,22 +2387,80 @@
 
   var workflowGraphCache = null;
 
-  function buildGraphLegend() {
+  function buildGraphLegend(stats) {
+    stats = stats || {};
     var legend = document.createElement('div');
     legend.className = 'calendar-gitgraph-legend';
-    var typeKeys = ['created', 'started', 'progress', 'completed'].map(function (type) {
+
+    function addFilterKey(key, label, demoHtml, color) {
+      var isActive = !graphHiddenKeys.has(key);
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'calendar-gitgraph-key is-filter' + (isActive ? ' active' : '');
+      btn.dataset.filterKey = key;
+      btn.style.setProperty('--legend-color', color);
+      btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+      btn.title = label + (isActive ? ' ausblenden' : ' einblenden');
+      btn.innerHTML = demoHtml + '<span>' + escapeHtml(label) + '</span><span class="calendar-gitgraph-key-count">' + (stats[key] || 0) + '</span>';
+      btn.addEventListener('click', function () {
+        if (graphHiddenKeys.has(key)) graphHiddenKeys.delete(key);
+        else graphHiddenKeys.add(key);
+        renderCalendar(currentViewDate);
+      });
+      legend.appendChild(btn);
+    }
+
+    function addStaticKey(html) {
+      var span = document.createElement('span');
+      span.className = 'calendar-gitgraph-key';
+      span.innerHTML = html;
+      legend.appendChild(span);
+    }
+
+    addFilterKey('kind:activity', 'Aktivitaet', '<i class="calendar-gitgraph-node-demo"></i>', 'var(--accent-blue)');
+    addFilterKey('kind:commit', 'Commit', '<i class="calendar-gitgraph-node-demo is-commit"></i>', 'var(--accent-green)');
+    var types = GRAPH_TYPE_ORDER.slice();
+    Object.keys(stats).forEach(function (key) {
+      var type = key.indexOf('type:') === 0 ? key.slice(5) : null;
+      if (type && types.indexOf(type) < 0) types.push(type);
+    });
+    types.forEach(function (type) {
+      var key = 'type:' + type;
+      if (!stats[key] && !graphHiddenKeys.has(key) && ['created', 'started', 'progress', 'completed'].indexOf(type) < 0) return;
       var meta = getActivityTypeMeta(type);
-      return '<span class="calendar-gitgraph-key" title="Knotenfarbe: ' + escapeHtml(meta.label) + '"><i class="calendar-gitgraph-node-demo" style="--node-color:' + meta.color + '"></i> ' + escapeHtml(meta.label) + '</span>';
-    }).join('');
-    legend.innerHTML = '<span class="calendar-gitgraph-key"><i class="calendar-gitgraph-node-demo"></i> Aktivitaet</span>' +
-      '<span class="calendar-gitgraph-key"><i class="calendar-gitgraph-node-demo is-commit"></i> Commit</span>' +
-      typeKeys +
-      '<span class="calendar-gitgraph-key"><i class="calendar-gitgraph-lane-demo"></i> Spur</span>' +
-      '<span class="calendar-gitgraph-key"><span class="calendar-gitgraph-entity is-employee" style="--entity-color:var(--accent-blue)">Mitarbeiter</span></span>' +
-      '<span class="calendar-gitgraph-key"><span class="calendar-gitgraph-entity is-project" style="--entity-color:var(--accent-purple)">Projekt</span></span>' +
-      '<span class="calendar-gitgraph-key"><span class="calendar-gitgraph-label" style="--label-color:var(--accent-green)">Label</span></span>' +
-      '<span class="calendar-gitgraph-key"><span class="calendar-gitgraph-progress calendar-gitgraph-progress-demo"><span></span></span> Fortschritt</span>' +
-      '<span class="calendar-gitgraph-key">Neueste oben &middot; Spur = laufende Aufgabe</span>';
+      addFilterKey(key, meta.label, '<i class="calendar-gitgraph-node-demo" style="--node-color:' + meta.color + '"></i>', meta.color);
+    });
+
+    var projectKeys = Object.keys(stats).filter(function (key) { return key.indexOf('project:') === 0; });
+    graphHiddenKeys.forEach(function (key) { if (key.indexOf('project:') === 0 && projectKeys.indexOf(key) < 0) projectKeys.push(key); });
+    projectKeys.sort(function (a, b) {
+      var an = a === 'project:' ? '\uffff' : getProjectLabel(a.slice(8), 'Unbekanntes Projekt');
+      var bn = b === 'project:' ? '\uffff' : getProjectLabel(b.slice(8), 'Unbekanntes Projekt');
+      return String(an).localeCompare(String(bn));
+    }).forEach(function (key) {
+      var pid = key.slice(8);
+      var name = pid ? getProjectLabel(pid, 'Unbekanntes Projekt') : 'Ohne Projekt';
+      var color = getGraphProjectColor(pid);
+      addFilterKey(key, name, '<i class="calendar-gitgraph-project-demo" style="--entity-color:' + color + '"></i>', color);
+    });
+
+    if (graphHiddenKeys.size) {
+      var reset = document.createElement('button');
+      reset.type = 'button';
+      reset.className = 'calendar-legend-reset';
+      reset.textContent = 'Alle anzeigen';
+      reset.addEventListener('click', function () {
+        graphHiddenKeys.clear();
+        renderCalendar(currentViewDate);
+      });
+      legend.appendChild(reset);
+    }
+
+    addStaticKey('<i class="calendar-gitgraph-lane-demo"></i> Spur');
+    addStaticKey('<span class="calendar-gitgraph-entity is-employee" style="--entity-color:var(--accent-blue)">Mitarbeiter</span>');
+    addStaticKey('<span class="calendar-gitgraph-label" style="--label-color:var(--accent-green)">Label</span>');
+    addStaticKey('<span class="calendar-gitgraph-progress calendar-gitgraph-progress-demo"><span></span></span> Fortschrittsbalken');
+    addStaticKey('Neueste oben &middot; Spur = laufende Aufgabe &middot; Klick auf Key = filtern');
     return legend;
   }
 

@@ -9,7 +9,7 @@ function harness() {
     return {
       children:[],dataset:{},style:{setProperty(){}},innerHTML:'',textContent:'',
       appendChild(child){this.children.push(child);},
-      setAttribute(){},addEventListener(){},classList:{add(){},toggle(){}},
+      setAttribute(){},addEventListener(type,fn){(this.listeners||(this.listeners={}))[type]=fn;},classList:{add(){},toggle(){}},
       insertAdjacentHTML(position,html){this.innerHTML+=html;}
     };
   }
@@ -79,6 +79,31 @@ test('graph highlights employees and projects with legend colors and shows task 
   assert.match(row.children[0].innerHTML,/is-project" style="--entity-color:var\(--accent-[a-z]+[^"]*"[^>]*>Projekt &lt;Atlas&gt;</);
   assert.match(row.children[2].innerHTML,/--label-color:#ff0000[^>]*>Frontend</);
   assert.match(row.children[2].innerHTML,/>&lt;UX&gt;</);
+});
+
+test('projects get legend colors by position and legend keys filter graph rows on click',()=>{
+  const {api,list}=harness();
+  const month=new Date(2020,0,1);
+  const entries=[activity('p1'),activity('p2'),{...activity('p1'),type:'completed'}];
+  api.renderActivityList(month,entries);
+  const rows=graphBodies(list);
+  assert.match(rows[0].children[0].innerHTML,/is-project" style="--entity-color:var\(--accent-blue\)"[^>]*>Projekt &lt;Atlas&gt;/);
+  assert.match(rows.find(r=>/Projekt Beta/.test(r.children[0].innerHTML)).children[0].innerHTML,/--entity-color:var\(--accent-red\)/);
+  const legend=()=>list.children.find(c=>c.className==='calendar-gitgraph-wrap').children[0];
+  const key=k=>legend().children.find(c=>c.dataset&&c.dataset.filterKey===k);
+  assert.match(key('project:p1').innerHTML,/key-count">2</);
+  try { key('project:p1').listeners.click(); } catch (e) { /* renderCalendar needs the full DOM */ }
+  list.children=[];
+  api.renderActivityList(month,entries);
+  assert.equal(graphBodies(list).length,1);
+  assert.match(graphBodies(list)[0].children[0].innerHTML,/Projekt Beta/);
+  assert.match(key('project:p1').className,/is-filter(?! active)/);
+  try { key('project:p1').listeners.click(); } catch (e) { /* see above */ }
+  try { key('type:completed').listeners.click(); } catch (e) { /* see above */ }
+  list.children=[];
+  api.renderActivityList(month,entries);
+  assert.equal(graphBodies(list).length,2);
+  assert.doesNotMatch(graphBodies(list).map(r=>r.children[2].innerHTML).join(''),/Erledigt/);
 });
 
 test('unchanged workflow data reuses the cached graph node',()=>{
