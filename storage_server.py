@@ -52,6 +52,7 @@ OLLAMA_DEFAULT_MODEL = os.environ.get('OLLAMA_MODEL', 'hf.co/HauhauCS/Qwen3.6-35
 OLLAMA_AUTOSTART = str(os.environ.get('PROJECT_DASHBOARD_OLLAMA_AUTOSTART', '1')).strip().lower() not in ('0', 'false', 'no')
 ROUTINE_EXECUTION_ENABLED = str(os.environ.get('PROJECT_DASHBOARD_ROUTINE_EXECUTION', '0')).strip().lower() in ('1', 'true', 'yes')
 GITHUB_API_BASE = 'https://api.github.com'
+GITHUB_COMMIT_PATCH_LIMIT = 60000
 TRUSTED_ORIGINS_ENV = str(os.environ.get('PROJECT_DASHBOARD_TRUSTED_ORIGINS', '') or '').strip()
 BOOTSTRAP_STATUS = {
     'dbRestore': {'restored': False, 'source': 'unknown', 'rows': 0},
@@ -622,6 +623,9 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == '/api/github/commits':
             self._handle_github_commits_get(parsed)
+            return
+        if parsed.path == '/api/github/commit':
+            self._handle_github_commit_get(parsed)
             return
         if parsed.path == '/api/github/branches':
             self._handle_github_branches_get(parsed)
@@ -2579,6 +2583,44 @@ class StorageHandler(BaseHTTPRequestHandler):
                 query[field] = value
         endpoint = GITHUB_API_BASE + '/repos/' + owner + '/' + repo + '/commits?' + urlencode(query)
         self._proxy_github_json(endpoint, token)
+
+    def _handle_github_commit_get(self, parsed):
+        params = parse_qs(parsed.query or '')
+        owner = str((params.get('owner') or [''])[0]).strip()
+        repo = str((params.get('repo') or [''])[0]).strip()
+        sha = str((params.get('sha') or [''])[0]).strip()
+        if not re.match(r'^[A-Za-z0-9_.-]+$', owner) or not re.match(r'^[A-Za-z0-9_.-]+$', repo) or not re.match(r'^[a-fA-F0-9]{7,64}$', sha):
+            self._send_json({'error': 'owner, repo und eine gueltige Commit-SHA sind erforderlich.'}, status=400)
+            return
+        headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'projekt-dashboard-storage-server'}
+        token = self._read_github_token_header()
+        if token:
+            headers['Authorization'] = 'token ' + token
+        endpoint = GITHUB_API_BASE + '/repos/' + owner + '/' + repo + '/commits/' + sha
+        try:
+            with urllib.request.urlopen(urllib.request.Request(endpoint, method='GET', headers=headers), timeout=20) as response:
+                payload = json.loads(response.read().decode('utf-8') or '{}')
+        except urllib.error.HTTPError as exc:
+            message = 'HTTP ' + str(exc.code)
+            try:
+                message = json.loads(exc.read().decode('utf-8', errors='ignore')).get('message') or message
+            except Exception:
+                pass
+            self._send_json({'error': str(message).strip(), 'status': exc.code}, status=exc.code)
+            return
+        except Exception as exc:
+            self._send_json({'error': 'GitHub API nicht erreichbar: ' + str(exc)}, status=502)
+            return
+        # Nur Dateinamen und gekuerzte Patches weitergeben; sie dienen der Gruppierung nach geaenderten Codestellen.
+        files = []
+        for item in payload.get('files') or []:
+            if isinstance(item, dict) and item.get('filename'):
+                files.append({
+                    'filename': str(item.get('filename')),
+                    'status': str(item.get('status') or ''),
+                    'patch': str(item.get('patch') or '')[:GITHUB_COMMIT_PATCH_LIMIT]
+                })
+        self._send_json({'sha': str(payload.get('sha') or sha), 'files': files})
 
     def _handle_github_branches_get(self, parsed):
         params = parse_qs(parsed.query or '')

@@ -42,6 +42,35 @@ class GitHubCommitQueryTest(unittest.TestCase):
             handler._handle_github_commits_get(urllib.parse.urlparse('/api/github/commits?owner=acme'))
             self.assertEqual(send.call_args.kwargs['status'], 400)
 
+    def test_single_commit_returns_only_file_names_and_truncated_patches(self):
+        handler = object.__new__(storage.StorageHandler)
+        handler.headers = {'X-GitHub-Token': 'test-token'}
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = json.dumps({'sha': 'a' * 40, 'author': {'login': 'x'}, 'files': [
+            {'filename': 'modules/calendar.js', 'status': 'modified', 'patch': 'x' * (storage.GITHUB_COMMIT_PATCH_LIMIT + 10), 'raw_url': 'u'},
+            {'filename': 'big.bin', 'status': 'added'}]}).encode()
+        with mock.patch.object(storage.urllib.request, 'urlopen', return_value=response) as urlopen, \
+                mock.patch.object(handler, '_send_json') as send:
+            handler._handle_github_commit_get(urllib.parse.urlparse('/api/github/commit?owner=acme&repo=app&sha=' + 'a' * 40))
+        request = urlopen.call_args.args[0]
+        self.assertEqual(urllib.parse.urlparse(request.full_url).path, '/repos/acme/app/commits/' + 'a' * 40)
+        self.assertEqual(request.get_header('Authorization'), 'token test-token')
+        body = send.call_args.args[0]
+        self.assertEqual(set(body), {'sha', 'files'})
+        self.assertEqual(len(body['files'][0]['patch']), storage.GITHUB_COMMIT_PATCH_LIMIT)
+        self.assertEqual(body['files'][1], {'filename': 'big.bin', 'status': 'added', 'patch': ''})
+
+    def test_single_commit_rejects_invalid_sha_or_repository(self):
+        handler = object.__new__(storage.StorageHandler)
+        handler.headers = {}
+        for query in ('owner=acme&repo=app&sha=main', 'owner=acme&repo=a/b&sha=' + 'a' * 40):
+            with self.subTest(query=query), mock.patch.object(handler, '_send_json') as send, \
+                    mock.patch.object(storage.urllib.request, 'urlopen') as urlopen:
+                handler._handle_github_commit_get(urllib.parse.urlparse('/api/github/commit?' + query))
+                self.assertEqual(send.call_args.kwargs['status'], 400)
+                urlopen.assert_not_called()
+
     def test_project_knowledge_ollama_rejects_truncated_or_interrupted_streams(self):
         handler = object.__new__(storage.StorageHandler)
         for pieces in ([{'response': 'Teil', 'done': True, 'done_reason': 'length'}],

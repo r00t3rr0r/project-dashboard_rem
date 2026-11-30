@@ -49,7 +49,7 @@ function makeHarness() {
   };
   const source = fs.readFileSync(path.join(__dirname,'../modules/ai-conf.js'),'utf8').replace(
     'window.AIConfModule={render:render,getConfiguration:readConfig};',
-    'window.AIConfModule={fetchProjectKnowledge,fetchRecentCommits,translateCommitBatch,groupCommitTopics,importCommitTask,importCommitTopicTasks,importedCommitShas,runCommitAssistant,refreshModels,bindEvents,setModelProvider:function(provider){activeModelProvider=provider;},saveConfig,getConfiguration:readConfig,setDraft:function(value){assistantDraft=value;}};'
+    'window.AIConfModule={fetchProjectKnowledge,fetchRecentCommits,fetchCommitFootprints,commitFootprint,translateCommitBatch,groupCommitTopics,importCommitTask,importCommitTopicTasks,importedCommitShas,runCommitAssistant,refreshModels,bindEvents,setModelProvider:function(provider){activeModelProvider=provider;},saveConfig,getConfiguration:readConfig,setDraft:function(value){assistantDraft=value;}};'
   );
   vm.runInNewContext(source,sandbox);
   return {api:window.AIConfModule,window,sandbox,project,tasks,requests,notifications,openedDrafts,root,host,select,button,controls,choices,listeners};
@@ -159,6 +159,56 @@ test('later commits can join a single-commit topic from an earlier batch',async(
   assert.deepEqual(Array.from(graph.commits,c=>c.sha),[commits[0].sha,commits[8].sha,commits[16].sha]);
   assert.equal(graph.standalone,false);
   assert.equal(graph.title,'Graphdarstellung im Dashboard schrittweise erweitert');
+});
+
+function graphPatch(extra){
+  return [
+    {filename:'modules/calendar.js',patch:'@@ -1,2 +1,3 @@ function renderGitGraph(rows){\n+  row.className=\'calendar-gitgraph-row\';\n+  legend.className=\'calendar-gitgraph-key '+extra+'\';\n+  buildGraphLegend(rows);'},
+    {filename:'styles.css',patch:'@@ -1 +1,2 @@\n+.calendar-gitgraph-row:hover {\n+  font-size: 12px;'}
+  ];
+}
+test('groups commits that change the same code areas before asking the AI',async()=>{
+  const h=makeHarness(),assigned=[];
+  const commits=Array.from({length:17},(_,i)=>({sha:i.toString(16).padStart(2,'0').repeat(20),message:'Commit '+i,title:'Titel '+i,titleEn:'Title '+i}));
+  const footprints={};
+  for(const i of [0,8,16])footprints[commits[i].sha]={tokens:Array.from(h.api.commitFootprint(graphPatch('variant-'+i))),files:['modules/calendar.js','styles.css']};
+  footprints[commits[3].sha]={tokens:Array.from(h.api.commitFootprint([{filename:'styles.css',patch:'@@ -1 +1 @@\n+.blocker-card-zone { font-size: 12px; }'}])),files:['styles.css']};
+  h.window.LocalOllama.generate=async(_path,payload)=>{
+    const data=JSON.parse(payload.draftInput);
+    if(data.reconcileTopics||data.labelTopics)return {draft:{taskSuggestions:aiSuggestions(payload)}};
+    if(data.commits){
+      assigned.push(...data.commits.map(c=>c.title));
+      if(data.existingTopics.length)assert.deepEqual(data.existingTopics[0].commits[0].files,['modules/calendar.js','styles.css']);
+      return {draft:{taskSuggestions:data.commits.map(c=>({note:c.id,titleDe:c.title,titleEn:'none'}))}};
+    }
+    return {draft:{taskSuggestions:[{titleDe:'Git-Graph im Teamkalender mit Legende erweitert',titleEn:'Extended the team calendar git graph legend',descriptionDe:'Graph',descriptionEn:'Graph'}]}};
+  };
+  const groups=await h.api.groupCommitTopics(h.project,commits,null,footprints);
+  const graph=groups.find(group=>group.commits.length>1);
+  assert.deepEqual(Array.from(graph.commits,c=>c.sha),[commits[0].sha,commits[8].sha,commits[16].sha]);
+  assert.equal(graph.title,'Git-Graph im Teamkalender mit Legende erweitert');
+  assert.equal(assigned.length,14);
+  assert(!assigned.includes('Titel 8'));
+  assert(groups.find(group=>group.commits[0].sha===commits[3].sha).standalone);
+});
+
+test('loads changed files per commit through the proxy and tolerates missing file lists',async()=>{
+  const h=makeHarness(),messages=[];
+  const commits=[{sha:'a'.repeat(40)},{sha:'b'.repeat(40)}];
+  h.sandbox.fetch=async url=>{
+    h.requests.push(url);
+    return url.includes('b'.repeat(40))?{ok:false,status:404,json:async()=>({error:'Not Found'})}:{ok:true,json:async()=>({sha:'a'.repeat(40),files:graphPatch('x')})};
+  };
+  const footprints=await h.api.fetchCommitFootprints(h.project,commits,message=>messages.push(message));
+  assert(h.requests.every(url=>url.startsWith('/api/github/commit?')&&url.includes('owner=acme')&&url.includes('repo=app')));
+  const tokens=Array.from(footprints['a'.repeat(40)].tokens);
+  for(const token of ['file:modules/calendar.js','fn:renderGitGraph','k:calendar-gitgraph','k:calendar-gitgraph-row','id:buildGraphLegend'])assert(tokens.includes(token),token);
+  assert(!tokens.includes('k:font-size'));
+  assert.equal(footprints['b'.repeat(40)],undefined);
+  assert(messages.some(message=>message.includes('bbbbbbb')&&message.includes('nicht abrufbar')));
+  h.requests.length=0;
+  await h.api.fetchCommitFootprints(h.project,[commits[0]]);
+  assert.equal(h.requests.length,0);
 });
 
 test('marks topics with shared technical terms as reconciliation candidates without AI',async()=>{

@@ -273,6 +273,14 @@ Parameter:
 - `since`, `until` (optional, ISO-8601-Zeitstempel; werden an GitHub weitergegeben)
 - `sha` (optional, Branchname oder SHA, ab dem Commits gelistet werden)
 
+### `GET /api/github/commit?owner=<owner>&repo=<repo>&sha=<sha>`
+
+Liefert die geaenderten Dateien eines Commits als `{"sha":"...","files":[{"filename":"...","status":"modified","patch":"..."}]}`.
+Patches werden je Datei auf 60.000 Zeichen gekuerzt; fehlt ein Patch (z. B. bei
+Binaerdateien), ist `patch` leer. `sha` muss eine hexadezimale Commit-SHA sein.
+Wie alle GitHub-Routen erfordert sie eine angemeldete Sitzung; der Token wird per
+`X-GitHub-Token` weitergereicht.
+
 ### `GET /api/github/branches?owner=<owner>&repo=<repo>&page=1`
 
 Liefert die Branch-Liste (100 pro Seite) analog GitHub REST API v3.
@@ -363,7 +371,13 @@ beim Speichern angelegt. Ist der Browserspeicher nicht verfuegbar, erscheint
 eine Warnung und die Ergebnisse bleiben nur bis zum Neuladen im Arbeitsspeicher.
 Erst nach Pruefung und Auswahl oeffnet sich der vorausgefuellte Dialog
 "Neue Aufgabe". Die KI ordnet die ausgewaehlten Commits anhand ihrer Inhalte
-themenbezogen zu, auch ueber Autoren, Tage und Branches hinweg. Massgeblich ist
+themenbezogen zu, auch ueber Autoren, Tage und Branches hinweg. Vorher werden
+die geaenderten Dateien jedes Commits geladen. Commits, die deutlich dieselben
+Codestellen aendern (gleiche Dateien, Funktionen, CSS-Klassen und Bezeichner;
+seltene Bezeichner zaehlen mehr als allgemeine Dateien), werden ohne KI zu
+einem Thema zusammengefasst. Die Dateiliste geht zusaetzlich als Hinweis an die
+KI. Ist sie fuer einen Commit nicht abrufbar, wird er nur anhand seiner
+Nachricht zugeordnet. Massgeblich ist
 dasselbe Feature, dieselbe Komponente oder dasselbe Arbeitspaket, nicht nur
 exakt dieselbe Aenderung. Spaetere Batches koennen Commits auch einem bisher
 einzelnen Commit-Thema zuordnen. Ein zweiter Abgleich fuehrt zusammengehoerige
