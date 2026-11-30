@@ -8,6 +8,7 @@ function harness(provider, tree) {
   const project = {id:'p1', name:'Demo', github:{url:'https://github.com/acme/demo'}};
   const saved = [];
   const drafts = [];
+  const documentHistory = [];
   const requests = [];
   const dialogs = [];
   const notifications = [];
@@ -23,7 +24,9 @@ function harness(provider, tree) {
     location:{origin:'http://localhost'},
     addEventListener(){},
     AuthManager:{getMode:()=> 'admin'},
-    DataLayer:{getProjectById:()=>project, updateProject(){}},
+    DataLayer:{getProjectById:()=>project, updateProject:()=>true, waitForProjectSave:()=>Promise.resolve(true),
+      generateId:()=> 'document-1'},
+    confirm:()=>true,
     LocalOllama:{
       getProvider:()=>provider,
       resolveModels:async()=>[provider+'-model'],
@@ -37,8 +40,13 @@ function harness(provider, tree) {
       buildProjectKnowledgeSnapshot:()=>({project:{title:'Demo'},github:{recentCommits:project.githubCommits||[]}}),
       fetchRepoMeta:async()=>({default_branch:'main'}),
       fetchGitHubJson:async(url)=>url.includes('/commits/')?{sha:'commit-123',commit:{tree:{sha:'tree-123'}}}:tree,
-      readKnowledge:async()=>({ok:true,text:async()=>storedKnowledge}),
+      readKnowledge:async()=>!storedKnowledge&&!project.aiKnowledge?.filePath
+        ?{ok:false,status:404}:{ok:true,text:async()=>storedKnowledge},
       postBackendJson:async(url,payload)=>{
+        if(url==='/api/project-knowledge/document-history'){
+          documentHistory.push(payload);
+          return {ok:true};
+        }
         if(url==='/api/project-knowledge/draft'){
           drafts.push(payload);
           if(payload.clear)storedDraft={scope:'',items:{}};
@@ -76,10 +84,13 @@ function harness(provider, tree) {
      window.testSplitKnowledgeForChat=splitKnowledgeForChat;
      window.testKnowledgeChatPrompt=knowledgeChatPrompt;
      window.testParseKnowledgeChatAnswer=parseKnowledgeChatAnswer;
+     window.testRemoveAttachment=removeAttachment;
      window[NAMESPACE]={`
   );
   const sandbox={window,document,URL,URLSearchParams,Date,console,TextEncoder,AbortController,
     fetch:(url,options)=>{
+      if(url.startsWith('/api/project-knowledge/document-history'))return window.testOverrides.backupFetch(url);
+      if(url.startsWith('/api/project-knowledge/history'))return window.testOverrides.historyFetch(url);
       if(url.startsWith('/api/project-knowledge/draft')){
         const scope=new URL(url,'http://localhost').searchParams.get('scope');
         return Promise.resolve({ok:true,json:async()=>({items:scope===storedDraft.scope?storedDraft.items:{}})});
@@ -90,9 +101,11 @@ function harness(provider, tree) {
     },
     setInterval:fn=>{interval=fn;return 1;},clearInterval(){}};
   window.testOverrides.githubFetch=async url=>({ok:true,json:async()=>url.startsWith('/api/github/branches')?[{name:'main'}]:[]});
+  window.testOverrides.historyFetch=async()=>({ok:true,json:async()=>({versions:[]})});
+  window.testOverrides.backupFetch=async()=>({ok:true,json:async()=>({documents:[]})});
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../modules/ai-conf.js'),'utf8'),sandbox);
   vm.runInNewContext(source,sandbox);
-  return {window,project,saved,drafts,requests,githubRequests,elements,dialogs,notifications,
+  return {window,project,saved,drafts,documentHistory,requests,githubRequests,elements,dialogs,notifications,
     setKnowledge:value=>{storedKnowledge=value;},tick:()=>interval()};
 }
 
@@ -465,6 +478,7 @@ test('KI-Ergaenzungen beruecksichtigen den Bereich und begrenzen Unicode-Wissen 
 test('Admin-Editor fuegt einen pruefbaren Entwurf ein und speichert erst nach Klick',async()=>{
   const h=harness('ollama',{tree:[]});
   h.window.testOpenProjectKnowledgeEditor('p1');
+  await new Promise(resolve=>setImmediate(resolve));
   const dialog=h.dialogs[0];
   const area=dialog.querySelector('[data-knowledge-area]');
   const markdown=dialog.querySelector('[data-knowledge-markdown]');
@@ -483,6 +497,139 @@ test('Admin-Editor fuegt einen pruefbaren Entwurf ein und speichert erst nach Kl
   assert.equal(h.saved[0].url,'/api/project-knowledge');
   assert.match(h.saved[0].payload.markdown,/KI-Ergaenzung: Fehleranalyse/);
   assert.equal(h.project.aiKnowledge.filePath,'data/project-knowledge/p1.md');
+});
+
+test('Separate Dokumente überschreiben die Rohdatei nicht und ungespeicherte Eingaben bleiben erhalten',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohdatei\n');
+  h.window.testOpenProjectKnowledgeEditor('p1');
+  await new Promise(resolve=>setImmediate(resolve));
+  const dialog=h.dialogs[0], markdown=dialog.querySelector('[data-knowledge-markdown]');
+  const status=dialog.querySelector('[data-knowledge-editor-status]');
+  const click=(action,extra={})=>dialog.listeners.click({target:{closest:()=>({
+    getAttribute:name=>name==='data-knowledge-editor-action'?action:extra[name]
+  })}});
+  markdown.value='# Separates Dokument\n';
+  dialog.querySelector('[data-knowledge-doc-name]').value='Analyse';
+  click('save-document');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.project.infoHub.attachments[0].name,'Analyse.md');
+  assert.equal(h.documentHistory[0].markdown,'# Separates Dokument\n');
+  assert.equal(decodeURIComponent(h.project.infoHub.attachments[0].dataUrl.split(',')[1]),'# Separates Dokument\n');
+  click('save');
+  assert.equal(h.saved.length,0);
+  assert.match(status.textContent,/Separate Dokumente/);
+  markdown.value='Ungespeicherte Änderung';
+  h.window.confirm=()=>false;
+  click('load-raw');
+  assert.equal(markdown.value,'Ungespeicherte Änderung');
+  h.window.confirm=()=>true;
+  click('load-raw');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(markdown.value,'# Rohdatei\n');
+});
+
+test('Nicht bestätigte Dokumentspeicherung wird als Fehler angezeigt',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('Rohwissen');
+  h.window.DataLayer.waitForProjectSave=()=>Promise.resolve(false);
+  h.window.testOpenProjectKnowledgeEditor('p1');
+  await new Promise(resolve=>setImmediate(resolve));
+  const dialog=h.dialogs[0];
+  dialog.querySelector('[data-knowledge-markdown]').value='Dokumentinhalt';
+  dialog.listeners.click({target:{closest:()=>({getAttribute:()=> 'save-document'})}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(dialog.querySelector('[data-knowledge-editor-status]').textContent,/nicht gespeichert/);
+  dialog.listeners.click({target:{closest:()=>({getAttribute:()=> 'save'})}});
+  assert.equal(h.saved.length,0);
+});
+
+test('Entfernte KI-Dokumente werden vorher gesichert und können als neues Dokument geladen werden',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('Rohwissen');
+  h.project.infoHub={attachments:[{id:'d1',kind:'ki-dokument',name:'Analyse.md',size:4,dataUrl:'data:text/markdown,Alt!'}]};
+  h.window.testRemoveAttachment('p1','d1');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.project.infoHub.attachments.length,0);
+  assert.equal(h.documentHistory[0].markdown,'Alt!');
+  h.window.testOverrides.backupFetch=async()=>({ok:true,json:async()=>({documents:[{id:'d1',name:'Analyse.md'}]})});
+  h.window.testOverrides.historyFetch=async url=>({ok:true,json:async()=>
+    url.includes('&revision=')?{markdown:'Alt!'}:{versions:[{id:'revision-1'}]}});
+  h.window.testOpenProjectKnowledgeEditor('p1');
+  await new Promise(resolve=>setImmediate(resolve));
+  const dialog=h.dialogs[0];
+  assert.match(dialog.querySelector('[data-knowledge-orphans]').innerHTML,/Analyse.md/);
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>({
+    'data-knowledge-editor-action':'restore-document-backup','data-document-id':'d1','data-document-name':'Analyse.md'
+  })[name]})}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(dialog.querySelector('[data-knowledge-markdown]').value,'Alt!');
+  assert.equal(dialog.querySelector('[data-knowledge-doc-name]').value,'Analyse');
+  dialog.listeners.click({target:{closest:()=>({getAttribute:()=> 'save-document'})}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.project.infoHub.attachments[0].name,'Analyse.md');
+  assert.equal(h.saved.length,0);
+});
+
+test('Frühere Dokumentstände werden getrennt von der Rohdatei wiederhergestellt',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('Rohwissen');
+  h.project.infoHub={attachments:[{id:'d1',kind:'ki-dokument',name:'Analyse.md',size:3,dataUrl:'data:text/markdown,Neu'}]};
+  h.window.testOverrides.historyFetch=async url=>({ok:true,json:async()=>
+    url.includes('&revision=')?{markdown:'Alt'}:{versions:[{id:'rev-1',createdAt:'2026-01-01'}]}});
+  h.window.testOpenProjectKnowledgeEditor('p1');
+  await new Promise(resolve=>setImmediate(resolve));
+  const dialog=h.dialogs[0], markdown=dialog.querySelector('[data-knowledge-markdown]');
+  const click=(action,extra={})=>dialog.listeners.click({target:{closest:()=>({
+    getAttribute:name=>name==='data-knowledge-editor-action'?action:extra[name]
+  })}});
+  click('load-document',{'data-document-id':'d1'});
+  await new Promise(resolve=>setImmediate(resolve));
+  click('load-revision',{'data-revision':'rev-1'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(markdown.value,'Alt');
+  click('save-document');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.documentHistory[0].previousMarkdown,'Neu');
+  assert.equal(h.documentHistory[0].markdown,'Alt');
+  assert.equal(h.project.infoHub.attachments[0].dataUrl,'data:text/markdown;charset=utf-8,Alt');
+  assert.equal(h.saved.length,0);
+});
+
+test('Separate Dokumente benötigen eine vorhandene Rohdatei',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.window.testOpenProjectKnowledgeEditor('p1');
+  await new Promise(resolve=>setImmediate(resolve));
+  const dialog=h.dialogs[0];
+  dialog.querySelector('[data-knowledge-markdown]').value='Noch ungespeichertes Wissen';
+  dialog.listeners.click({target:{closest:()=>({getAttribute:()=> 'save-document'})}});
+  assert.match(dialog.querySelector('[data-knowledge-editor-status]').textContent,/zuerst das Rohprojektwissen speichern/);
+  assert.equal(h.documentHistory.length,0);
+});
+
+test('Ein früherer Rohstand wird erst nach Bestätigung mit Konfliktschutz wiederhergestellt',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('Aktueller Stand');
+  h.window.testOverrides.historyFetch=async url=>({ok:true,json:async()=>
+    url.includes('&revision=')?{markdown:'Alter Stand'}:{versions:[{id:'rev-1',createdAt:'2026-01-01'}]}});
+  h.window.testOpenProjectKnowledgeEditor('p1');
+  await new Promise(resolve=>setImmediate(resolve));
+  const dialog=h.dialogs[0], markdown=dialog.querySelector('[data-knowledge-markdown]');
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>({
+    'data-knowledge-editor-action':'load-revision','data-revision':'rev-1'
+  })[name]})}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(markdown.value,'Alter Stand');
+  assert.equal(h.saved.length,0);
+  dialog.listeners.click({target:{closest:()=>({getAttribute:()=> 'save'})}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.saved[0].payload.expectedMarkdown,'Aktueller Stand');
+  assert.equal(h.saved[0].payload.markdown,'Alter Stand');
 });
 
 test('Der Wissenseditor bleibt Nicht-Admins verborgen',()=>{
@@ -532,6 +679,7 @@ test('Projektwissen-Dialog belegt Antworten, führt Anschlussfragen und schützt
     return {markdown:JSON.stringify({found:true,answer:'Die Entscheidung war A.',quotes:['Entscheidung A']})};
   };
   h.window.testOpenProjectKnowledgeEditor('p1');
+  await new Promise(resolve=>setImmediate(resolve));
   const dialog=h.dialogs[0], markdown=dialog.querySelector('[data-knowledge-markdown]');
   const question=dialog.querySelector('[data-knowledge-chat-question]');
   const messages=dialog.querySelector('[data-knowledge-chat-messages]');
@@ -581,6 +729,7 @@ test('Projektwissen-Dialog prüft alle Abschnitte und verknüpft belegte Quellen
     return {markdown:JSON.stringify({found:true,answer:both?'A hängt mit B zusammen.':'Fundstelle',quotes:quote})};
   };
   h.window.testOpenProjectKnowledgeEditor('p1');
+  await new Promise(resolve=>setImmediate(resolve));
   const dialog=h.dialogs[0], markdown=dialog.querySelector('[data-knowledge-markdown]');
   markdown.value='Entscheidung A\n'+'x'.repeat(2800)+'\n'+'y'.repeat(400)+' Grund B';
   dialog.querySelector('[data-knowledge-chat-question]').value='Warum A?';
@@ -597,6 +746,7 @@ test('Projektwissen-Dialog prüft alle Abschnitte und verknüpft belegte Quellen
 test('Projektwissen-Dialog verwirft unbelegte und abgebrochene Antworten',async()=>{
   const h=harness('ollama',{tree:[]});
   h.window.testOpenProjectKnowledgeEditor('p1');
+  await new Promise(resolve=>setImmediate(resolve));
   const dialog=h.dialogs[0], markdown=dialog.querySelector('[data-knowledge-markdown]');
   const question=dialog.querySelector('[data-knowledge-chat-question]');
   const messages=dialog.querySelector('[data-knowledge-chat-messages]');

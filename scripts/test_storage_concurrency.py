@@ -239,17 +239,116 @@ class StorageConcurrencyTest(unittest.TestCase):
     def test_project_knowledge_save_validates_and_persists_markdown(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(storage, 'KNOWLEDGE_DIR', directory):
             status, result = self.request_json('POST', '/api/project-knowledge', {
-                'projectId': 'p1', 'projectTitle': 'Demo', 'markdown': '# Wissen\n\nInhalt'
+                'projectId': 'p1', 'projectTitle': 'Demo', 'markdown': '# Wissen\n\nInhalt', 'expectedMarkdown': None
             })
             self.assertEqual(status, 200)
-            self.assertEqual(result['filePath'], 'data/project-knowledge/p1-Demo-ki-wissen.md')
-            with open(os.path.join(directory, 'p1-Demo-ki-wissen.md'), encoding='utf-8') as saved:
+            self.assertTrue(result['filePath'].startswith('data/project-knowledge/projekt-'))
+            with open(os.path.join(directory, os.path.basename(result['filePath'])), encoding='utf-8') as saved:
                 self.assertEqual(saved.read(), '# Wissen\n\nInhalt')
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 self.request_json('POST', '/api/project-knowledge', {
                     'projectId': 'p1', 'projectTitle': 'Demo', 'markdown': ' '
                 })
             self.assertEqual(caught.exception.code, 400)
+
+    def test_project_knowledge_versions_conflicts_and_recovery(self):
+        project = {'id': 'revision-test', 'aiKnowledge': {'filePath': 'data/project-knowledge/old.md'}}
+        conn = storage.open_db_connection()
+        old = conn.execute('SELECT value, updatedAt FROM kv_store WHERE key = ?', ('pd_projects',)).fetchone()
+        conn.execute('INSERT OR REPLACE INTO kv_store VALUES (?, ?, ?)',
+                     ('pd_projects', json.dumps([project]), storage.utc_now_iso_z()))
+        conn.commit()
+        conn.close()
+        try:
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(storage, 'KNOWLEDGE_DIR', directory):
+                path = os.path.join(directory, 'old.md')
+                with open(path, 'w', encoding='utf-8') as output:
+                    output.write('Original')
+                base = {'projectId': 'revision-test', 'projectTitle': 'Umbenannt'}
+                _, saved = self.request_json('POST', '/api/project-knowledge',
+                                             {**base, 'markdown': 'Neuer Stand', 'expectedMarkdown': 'Original'})
+                self.assertEqual(saved['filePath'], 'data/project-knowledge/old.md')
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    self.request_json('POST', '/api/project-knowledge',
+                                      {**base, 'markdown': 'Veralteter Stand', 'expectedMarkdown': 'Original'})
+                self.assertEqual(caught.exception.code, 409)
+                with open(path, encoding='utf-8') as source:
+                    self.assertEqual(source.read(), 'Neuer Stand')
+                _, history = self.request_json('GET', '/api/project-knowledge/history?projectId=revision-test')
+                self.assertEqual(len(history['versions']), 2)
+                revisions = {}
+                for version in history['versions']:
+                    _, result = self.request_json('GET', '/api/project-knowledge/history?projectId=revision-test&revision=' + version['id'])
+                    revisions[result['markdown']] = version['id']
+                self.assertEqual(set(revisions), {'Original', 'Neuer Stand'})
+                os.unlink(path)
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    self.request_json('POST', '/api/project-knowledge',
+                                      {**base, 'markdown': 'Unbeabsichtigt', 'expectedMarkdown': None})
+                self.assertEqual(caught.exception.code, 409)
+                self.request_json('POST', '/api/project-knowledge',
+                                  {**base, 'markdown': 'Original', 'expectedMarkdown': None,
+                                   'restoreRevision': revisions['Original']})
+                with open(path, encoding='utf-8') as source:
+                    self.assertEqual(source.read(), 'Original')
+        finally:
+            conn = storage.open_db_connection()
+            if old:
+                conn.execute('UPDATE kv_store SET value = ?, updatedAt = ? WHERE key = ?', (*old, 'pd_projects'))
+            else:
+                conn.execute('DELETE FROM kv_store WHERE key = ?', ('pd_projects',))
+            conn.commit()
+            conn.close()
+
+    def test_project_knowledge_snapshot_failure_does_not_replace_raw_file(self):
+        project = {'id': 'snapshot-failure', 'aiKnowledge': {'filePath': 'data/project-knowledge/old.md'}}
+        conn = storage.open_db_connection()
+        old = conn.execute('SELECT value, updatedAt FROM kv_store WHERE key = ?', ('pd_projects',)).fetchone()
+        conn.execute('INSERT OR REPLACE INTO kv_store VALUES (?, ?, ?)',
+                     ('pd_projects', json.dumps([project]), storage.utc_now_iso_z()))
+        conn.commit()
+        conn.close()
+        try:
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(storage, 'KNOWLEDGE_DIR', directory):
+                path = os.path.join(directory, 'old.md')
+                with open(path, 'w', encoding='utf-8') as output:
+                    output.write('Original')
+                with mock.patch.object(storage, '_atomic_write_text', side_effect=OSError('Datenträger voll')):
+                    with self.assertRaises(urllib.error.HTTPError) as caught:
+                        self.request_json('POST', '/api/project-knowledge', {
+                            'projectId': 'snapshot-failure', 'projectTitle': 'Demo',
+                            'markdown': 'Neu', 'expectedMarkdown': 'Original'
+                        })
+                self.assertEqual(caught.exception.code, 500)
+                with open(path, encoding='utf-8') as source:
+                    self.assertEqual(source.read(), 'Original')
+        finally:
+            conn = storage.open_db_connection()
+            if old:
+                conn.execute('UPDATE kv_store SET value = ?, updatedAt = ? WHERE key = ?', (*old, 'pd_projects'))
+            else:
+                conn.execute('DELETE FROM kv_store WHERE key = ?', ('pd_projects',))
+            conn.commit()
+            conn.close()
+
+    def test_project_knowledge_document_history_is_separate_and_restorable(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(storage, 'KNOWLEDGE_DIR', directory):
+            payload = {'projectId': 'p-history', 'documentId': 'doc-1', 'name': 'Analyse.md',
+                       'previousMarkdown': 'Alt', 'markdown': 'Neu'}
+            self.request_json('POST', '/api/project-knowledge/document-history', payload)
+            _, documents = self.request_json('GET', '/api/project-knowledge/document-history?projectId=p-history')
+            self.assertEqual(documents['documents'], [{'id': 'doc-1', 'name': 'Analyse.md'}])
+            _, raw = self.request_json('GET', '/api/project-knowledge/history?projectId=p-history')
+            self.assertEqual(raw['versions'], [])
+            _, other = self.request_json('GET', '/api/project-knowledge/history?projectId=p-history&documentId=doc-2')
+            self.assertEqual(other['versions'], [])
+            _, history = self.request_json('GET', '/api/project-knowledge/history?projectId=p-history&documentId=doc-1')
+            self.assertEqual(len(history['versions']), 2)
+            contents = []
+            for version in history['versions']:
+                _, result = self.request_json('GET', '/api/project-knowledge/history?projectId=p-history&documentId=doc-1&revision=' + version['id'])
+                contents.append(result['markdown'])
+            self.assertEqual(set(contents), {'Alt', 'Neu'})
 
     def test_project_knowledge_draft_replace_discards_obsolete_chunks(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(storage, 'KNOWLEDGE_DRAFT_DIR', directory):
@@ -339,6 +438,11 @@ class StorageConcurrencyTest(unittest.TestCase):
             employee_cookie = self.employee_cookie()
             requests = [
                 ('GET', '/api/ai/project-knowledge?projectId=p1', None),
+                ('GET', '/api/project-knowledge/history?projectId=p1', None),
+                ('GET', '/api/project-knowledge/document-history?projectId=p1', None),
+                ('POST', '/api/project-knowledge/document-history', {
+                    'projectId': 'p1', 'documentId': 'd1', 'name': 'Wissen.md', 'markdown': 'Wissen'
+                }),
                 ('POST', '/api/project-knowledge', {
                     'projectId': 'p1', 'projectTitle': 'Demo', 'markdown': '# Wissen'
                 }),

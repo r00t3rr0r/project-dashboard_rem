@@ -654,6 +654,12 @@ class StorageHandler(BaseHTTPRequestHandler):
         if parsed.path == '/api/ai/project-knowledge':
             self._handle_project_knowledge_get(parsed)
             return
+        if parsed.path == '/api/project-knowledge/history':
+            self._handle_project_knowledge_history(parsed)
+            return
+        if parsed.path == '/api/project-knowledge/document-history':
+            self._handle_knowledge_document_history_get(parsed)
+            return
         if parsed.path == '/api/project-knowledge/draft':
             self._handle_project_knowledge_draft_get(parsed)
             return
@@ -725,6 +731,9 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == '/api/project-knowledge':
             self._handle_project_knowledge_save()
+            return
+        if parsed.path == '/api/project-knowledge/document-history':
+            self._handle_knowledge_document_history_save()
             return
         if parsed.path == '/api/project-knowledge/draft':
             self._handle_project_knowledge_draft_post()
@@ -895,6 +904,8 @@ class StorageHandler(BaseHTTPRequestHandler):
                 conn.close()
             knowledge = project.get('aiKnowledge') if project else None
             path = knowledge.get('filePath', '') if isinstance(knowledge, dict) else ''
+            if project and not path:
+                path = 'data/project-knowledge/projekt-' + hashlib.sha256(project_id.encode('utf-8')).hexdigest() + '-roh.md'
             if not isinstance(path, str) or not re.fullmatch(r'/?data/project-knowledge/[A-Za-z0-9._-]+\.md', path):
                 self._send_json({'error': 'Keine gueltige Wissensdatei im Projekt hinterlegt.'}, status=404)
                 return
@@ -1179,7 +1190,7 @@ class StorageHandler(BaseHTTPRequestHandler):
         if payload.get('analysisOnly') is True:
             self._send_json({'ok': True, 'model': model, 'generatedAt': generated_at, 'markdown': ai_text})
             return
-        file_name = self._safe_file_name(project_id + '-' + project_title) + '-ki-wissen.md'
+        file_name = self._safe_file_name(project_id + '-' + project_title) + '-' + uuid.uuid4().hex + '-ki-wissen.md'
         relative_path = os.path.join('data', 'project-knowledge', file_name).replace('\\', '/')
         full_path = os.path.join(ROOT, relative_path)
 
@@ -1289,14 +1300,162 @@ class StorageHandler(BaseHTTPRequestHandler):
         if len(content) > 10 * 1024 * 1024:
             self._send_json({'error': 'Projektwissen ist groesser als 10 MB.'}, status=400)
             return
-        file_name = self._safe_file_name(project_id + '-' + project_title) + '-ki-wissen.md'
-        relative_path = 'data/project-knowledge/' + file_name
         try:
-            _atomic_write_text(os.path.join(KNOWLEDGE_DIR, file_name), markdown)
-        except OSError as exc:
+            with STORAGE_LOCK:
+                conn = open_db_connection()
+                try:
+                    projects = hosting_monitor.get_projects(conn)
+                finally:
+                    conn.close()
+                project = next((item for item in projects if isinstance(item, dict)
+                                and str(item.get('id', '')) == project_id), None)
+                knowledge = project.get('aiKnowledge') if project else None
+                stored_path = knowledge.get('filePath', '') if isinstance(knowledge, dict) else ''
+                if stored_path and (not isinstance(stored_path, str) or
+                                    not re.fullmatch(r'/?data/project-knowledge/[A-Za-z0-9._-]+\.md', stored_path)):
+                    raise ValueError('Die bestehende Dateiverknuepfung ist ungueltig.')
+                file_name = (os.path.basename(stored_path) if stored_path else
+                             'projekt-' + hashlib.sha256(project_id.encode('utf-8')).hexdigest() + '-roh.md')
+                for other in projects:
+                    other_knowledge = other.get('aiKnowledge') if isinstance(other, dict) else None
+                    if (isinstance(other, dict) and str(other.get('id', '')) != project_id and isinstance(other_knowledge, dict)
+                            and str(other_knowledge.get('filePath', '')).lstrip('/') == 'data/project-knowledge/' + file_name):
+                        raise ValueError('Die Wissensdatei ist mit einem anderen Projekt verknuepft.')
+                root = os.path.realpath(KNOWLEDGE_DIR)
+                path = os.path.realpath(os.path.join(root, file_name))
+                if os.path.commonpath([root, path]) != root:
+                    raise ValueError('Ungueltige Wissensdatei.')
+                try:
+                    with open(path, 'r', encoding='utf-8', newline='') as handle:
+                        previous = handle.read()
+                except FileNotFoundError:
+                    previous = None
+                if stored_path and previous is None:
+                    revision = payload.get('restoreRevision')
+                    if (not isinstance(revision, str)
+                            or not re.fullmatch(r'\d{8}T\d{12}Z-[a-f0-9]{32}\.md', revision)):
+                        self._send_json({'error': 'Die Rohdatei fehlt. Bitte einen Stand aus der Historie wiederherstellen.'}, status=409)
+                        return
+                    if not os.path.isfile(os.path.join(self._knowledge_history_dir(project_id), revision)):
+                        self._send_json({'error': 'Die gewaehlte Version wurde nicht gefunden.'}, status=404)
+                        return
+                if 'expectedMarkdown' in payload and payload['expectedMarkdown'] != previous:
+                    self._send_json({'error': 'Die Rohdatei wurde zwischenzeitlich geaendert. Bitte neu laden.'}, status=409)
+                    return
+                self._write_knowledge_revisions(project_id, '', (previous, markdown))
+                _atomic_write_text(path, markdown)
+        except (OSError, sqlite3.Error, ValueError, UnicodeError, json.JSONDecodeError) as exc:
             self._send_json({'error': 'Projektwissen konnte nicht gespeichert werden: ' + str(exc)}, status=500)
             return
-        self._send_json({'ok': True, 'filePath': relative_path, 'bytes': len(content)})
+        self._send_json({'ok': True, 'filePath': 'data/project-knowledge/' + file_name, 'bytes': len(content)})
+
+    def _knowledge_history_dir(self, project_id, document_id=''):
+        directory = os.path.join(KNOWLEDGE_DIR, 'history', hashlib.sha256(project_id.encode('utf-8')).hexdigest())
+        if document_id:
+            directory = os.path.join(directory, 'documents', hashlib.sha256(document_id.encode('utf-8')).hexdigest())
+        return directory
+
+    def _write_knowledge_revisions(self, project_id, document_id, versions):
+        directory = self._knowledge_history_dir(project_id, document_id)
+        for version in versions:
+            if version is None:
+                continue
+            revision = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '-' + uuid.uuid4().hex + '.md'
+            _atomic_write_text(os.path.join(directory, revision), version)
+
+    def _handle_knowledge_document_history_save(self):
+        if not self._require_admin():
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        project_id = payload.get('projectId')
+        document_id = payload.get('documentId')
+        name = payload.get('name')
+        previous = payload.get('previousMarkdown')
+        markdown = payload.get('markdown')
+        if (not isinstance(project_id, str) or not project_id.strip()
+                or not isinstance(document_id, str) or not document_id.strip()
+                or not isinstance(name, str) or not name.strip() or len(name) > 255
+                or (previous is not None and not isinstance(previous, str))
+                or not isinstance(markdown, str) or not markdown.strip()
+                or len(markdown.encode('utf-8')) > 10 * 1024 * 1024
+                or (previous is not None and len(previous.encode('utf-8')) > 10 * 1024 * 1024)):
+            self._send_json({'error': 'Ungueltige Dokumentversion.'}, status=400)
+            return
+        try:
+            with STORAGE_LOCK:
+                self._write_knowledge_revisions(project_id, document_id, (previous, markdown))
+                _atomic_write_text(os.path.join(self._knowledge_history_dir(project_id, document_id), 'document.json'),
+                                   json.dumps({'id': document_id, 'name': name}, ensure_ascii=False))
+        except OSError as exc:
+            self._send_json({'error': 'Dokumentversion konnte nicht gesichert werden: ' + str(exc)}, status=500)
+            return
+        self._send_json({'ok': True})
+
+    def _handle_knowledge_document_history_get(self, parsed):
+        if not self._require_admin():
+            return
+        project_id = (parse_qs(parsed.query).get('projectId') or [''])[0].strip()
+        if not project_id:
+            self._send_json({'error': 'Projektkennung fehlt.'}, status=400)
+            return
+        directory = os.path.join(self._knowledge_history_dir(project_id), 'documents')
+        documents = []
+        try:
+            with STORAGE_LOCK:
+                try:
+                    names = os.listdir(directory)
+                except FileNotFoundError:
+                    names = []
+                for name in sorted(names):
+                    if not re.fullmatch(r'[a-f0-9]{64}', name):
+                        continue
+                    with open(os.path.join(directory, name, 'document.json'), 'r', encoding='utf-8') as handle:
+                        document = json.load(handle)
+                    if (not isinstance(document, dict) or not isinstance(document.get('id'), str)
+                            or not isinstance(document.get('name'), str)
+                            or hashlib.sha256(document['id'].encode('utf-8')).hexdigest() != name):
+                        raise ValueError('Ungueltige Dokumentmetadaten.')
+                    documents.append(document)
+        except (OSError, ValueError, UnicodeError) as exc:
+            self._send_json({'error': 'Gesicherte Dokumente konnten nicht geladen werden: ' + str(exc)}, status=500)
+            return
+        self._send_json({'documents': documents})
+
+    def _handle_project_knowledge_history(self, parsed):
+        if not self._require_admin():
+            return
+        query = parse_qs(parsed.query)
+        project_id = (query.get('projectId') or [''])[0].strip()
+        document_id = (query.get('documentId') or [''])[0]
+        revision = (query.get('revision') or [''])[0]
+        if not project_id or (revision and not re.fullmatch(r'\d{8}T\d{12}Z-[a-f0-9]{32}\.md', revision)):
+            self._send_json({'error': 'Ungueltige Projekt- oder Versionskennung.'}, status=400)
+            return
+        directory = self._knowledge_history_dir(project_id, document_id)
+        try:
+            with STORAGE_LOCK:
+                if revision:
+                    with open(os.path.join(directory, revision), 'r', encoding='utf-8', newline='') as handle:
+                        markdown = handle.read()
+                    self._send_json({'revision': revision, 'markdown': markdown})
+                    return
+                try:
+                    names = os.listdir(directory)
+                except FileNotFoundError:
+                    names = []
+                versions = [{'id': name, 'createdAt': datetime.strptime(name[:22], '%Y%m%dT%H%M%S%fZ').replace(tzinfo=timezone.utc).isoformat()}
+                            for name in sorted(names, reverse=True)
+                            if re.fullmatch(r'\d{8}T\d{12}Z-[a-f0-9]{32}\.md', name)]
+        except FileNotFoundError:
+            self._send_json({'error': 'Version nicht gefunden.'}, status=404)
+            return
+        except (OSError, UnicodeError, ValueError) as exc:
+            self._send_json({'error': 'Historie konnte nicht geladen werden: ' + str(exc)}, status=500)
+            return
+        self._send_json({'versions': versions})
 
     def _handle_project_context_post(self):
         if not self._require_admin():

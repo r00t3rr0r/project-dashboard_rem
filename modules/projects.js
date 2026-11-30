@@ -5225,7 +5225,8 @@ function openProjectKnowledgeEditor(projectId){
   var areaChips=workAreas.filter(function(a){return a.value.indexOf('routine-')!==0;}).map(chipHtml).join('');
   var routineChips=workAreas.filter(function(a){return a.value.indexOf('routine-')===0;}).map(chipHtml).join('');
   var dialog=document.createElement('dialog');
-  var state={controller:null,busy:false,chatHistory:[],chatSnapshot:null};
+  var state={controller:null,busy:false,chatHistory:[],chatSnapshot:null,mode:'raw',
+    savedText:'',rawExpected:null,rawReady:!aiState.filePath,restoreRevision:''};
   dialog.className='project-knowledge-dialog knowledge-generation-dialog knowledge-editor-dialog';
   dialog.setAttribute('aria-labelledby','project-knowledge-editor-title');
   dialog.innerHTML='<header class="project-knowledge-header kw-header"><div><p class="section-kicker">KI-Projektwissen · Admin</p>'
@@ -5243,7 +5244,12 @@ function openProjectKnowledgeEditor(projectId){
     +'<p class="text-muted">Strukturieren und Konsolidieren ersetzen den Editorinhalt, Wissensluecken werden als Abschnitt angehaengt.</p>'
     +'<div class="kw-chips">'+routineChips+'</div></section>'
     +'<section class="kw-panel"><h3><span class="material-symbols-rounded" aria-hidden="true">folder_open</span>Dokumente</h3>'
-    +'<ul class="kw-docs" data-knowledge-documents></ul></section>'
+    +'<button type="button" class="btn btn-secondary" data-knowledge-editor-action="load-raw">Rohprojektwissen öffnen</button>'
+    +'<ul class="kw-docs" data-knowledge-documents></ul>'
+    +'<p>Gesicherte Dokumente ohne aktuelle Projektverknüpfung</p><ul class="kw-docs" data-knowledge-orphans></ul></section>'
+    +'<section class="kw-panel"><h3><span class="material-symbols-rounded" aria-hidden="true">history</span><span data-knowledge-history-title>Rohdatei · Historie</span></h3>'
+    +'<p>Ein früherer Stand wird zunächst nur im Editor geöffnet und erst beim Speichern wiederhergestellt.</p>'
+    +'<ul class="kw-docs" data-knowledge-history><li class="text-muted">Historie wird geladen …</li></ul></section>'
     +'</aside>'
     +'<section class="kw-main">'
     +'<section class="kw-chat" aria-labelledby="knowledge-chat-title">'
@@ -5256,13 +5262,13 @@ function openProjectKnowledgeEditor(projectId){
     +'<button type="button" class="btn btn-secondary" data-knowledge-editor-action="chat-stop" hidden>Abbrechen</button><span data-knowledge-chat-status role="status" aria-live="polite"></span></div>'
     +'</section>'
     +'<div class="kw-toolbar"><label class="kw-field kw-grow"><span>Dokumentname</span><input type="text" maxlength="80" data-knowledge-doc-name placeholder="z. B. Projektaufbau"></label></div>'
-    +'<label class="kw-field kw-grow"><span>Wissensdatei (Markdown)</span><textarea data-knowledge-markdown rows="20" spellcheck="true" placeholder="# Projektwissen&#10;&#10;Halte hier bestaetigte Fakten, Ablaeufe und offene Fragen fest."></textarea></label>'
+    +'<label class="kw-field kw-grow"><span data-knowledge-current-label>Rohprojektwissen (Markdown)</span><textarea data-knowledge-markdown rows="20" spellcheck="true" placeholder="# Projektwissen&#10;&#10;Halte hier bestaetigte Fakten, Ablaeufe und offene Fragen fest."></textarea></label>'
     +'<p class="kw-status text-muted" data-knowledge-editor-status role="status" aria-live="polite">Wissensdatei wird geladen ...</p>'
     +'</section></div>'
     +'<footer class="knowledge-editor-footer">'
     +'<button type="button" class="btn btn-secondary" data-knowledge-editor-action="close">Schliessen</button>'
     +'<button type="button" class="btn btn-secondary" data-knowledge-editor-action="save-document"><span class="material-symbols-rounded" aria-hidden="true">attach_file</span>Als Dokument speichern</button>'
-    +'<button type="button" class="btn btn-primary" data-knowledge-editor-action="save"><span class="material-symbols-rounded" aria-hidden="true">save</span>Wissensdatei speichern</button>'
+    +'<button type="button" class="btn btn-primary" data-knowledge-editor-action="save"><span class="material-symbols-rounded" aria-hidden="true">save</span>Rohdatei speichern</button>'
     +'</footer>';
   document.body.appendChild(dialog);
 
@@ -5276,23 +5282,85 @@ function openProjectKnowledgeEditor(projectId){
   var chatSend=dialog.querySelector('[data-knowledge-editor-action="chat-send"]');
   var chatStop=dialog.querySelector('[data-knowledge-editor-action="chat-stop"]');
   var chatClear=dialog.querySelector('[data-knowledge-editor-action="chat-clear"]');
+  var currentLabel=dialog.querySelector('[data-knowledge-current-label]');
+  var historyList=dialog.querySelector('[data-knowledge-history]');
+  var historyTitle=dialog.querySelector('[data-knowledge-history-title]');
   function setStatus(message,isError){
     if(!dialog.open)return;
     statusField.textContent=message;
     statusField.className=isError?'ai-status-error':'text-muted';
   }
   var docList=dialog.querySelector('[data-knowledge-documents]');
+  var orphanList=dialog.querySelector('[data-knowledge-orphans]');
   var docNameField=dialog.querySelector('[data-knowledge-doc-name]');
   var docSaveButton=dialog.querySelector('[data-knowledge-editor-action="save-document"]');
   state.documentId='';
   function setBusy(busy){
     state.busy=busy;
     generateButton.disabled=busy;
-    saveButton.disabled=busy;
+    saveButton.disabled=busy||state.mode!=='raw'||!state.rawReady;
     docSaveButton.disabled=busy;
+    markdownField.disabled=busy;
     chatSend.disabled=busy;
     chatClear.disabled=busy;
     chatQuestion.disabled=busy;
+  }
+  function updateEditorMode(){
+    currentLabel.textContent=state.mode==='raw'?'Rohprojektwissen (Markdown)':
+      state.mode==='document'?'Separates KI-Dokument (Markdown)':'Neues KI-Dokument (Markdown)';
+    saveButton.disabled=state.busy||state.mode!=='raw'||!state.rawReady;
+  }
+  function confirmDiscard(){
+    return String(markdownField.value||'')===state.savedText||
+      window.confirm('Ungespeicherte Änderungen gehen verloren. Trotzdem fortfahren?');
+  }
+  function refreshHistory(){
+    var sequence=state.historySequence=(state.historySequence||0)+1;
+    var documentId=state.mode==='document'?state.documentId:'';
+    historyTitle.textContent=documentId?'Dokument · Historie':'Rohdatei · Historie';
+    if(state.mode==='new-document'){
+      historyList.textContent='Noch keine gespeicherten Stände.';
+      return Promise.resolve();
+    }
+    return fetch('/api/project-knowledge/history?projectId='+encodeURIComponent(projectId)
+      +(documentId?'&documentId='+encodeURIComponent(documentId):''),{cache:'no-store'}).then(function(response){
+      if(!response.ok)throw new Error('HTTP '+response.status);
+      return response.json();
+    }).then(function(data){
+      if(!Array.isArray(data.versions))throw new Error('Ungültige Historie.');
+      if(sequence!==state.historySequence)return;
+      historyList.innerHTML=data.versions.length?data.versions.map(function(version){
+        return '<li><span class="kw-doc-name"><strong>'+escapeHtml(version.createdAt)+'</strong></span>'
+          +'<button type="button" class="btn btn-secondary" data-knowledge-editor-action="load-revision" data-revision="'+escapeHtml(version.id)+'">Öffnen</button></li>';
+      }).join(''):'<li class="text-muted kw-empty">Noch keine gespeicherten Stände.</li>';
+    }).catch(function(error){
+      if(sequence!==state.historySequence)return;
+      historyList.textContent='Historie konnte nicht geladen werden: '+String(error&&error.message||error);
+    });
+  }
+  function loadRaw(){
+    setBusy(true);
+    setStatus('Rohprojektwissen wird geladen ...');
+    var current=window.DataLayer.getProjectById(projectId);
+    var hasFile=!!(current&&current.aiKnowledge&&current.aiKnowledge.filePath);
+    var load=fetch('/api/ai/project-knowledge?projectId='+encodeURIComponent(projectId),{method:'GET',cache:'no-store'}).then(function(response){
+      if(!response.ok){
+        if(response.status===404&&!hasFile)return null;
+        if(response.status===404){state.rawExpected=null;state.rawReady=false;}
+        throw new Error('Rohdatei konnte nicht geladen werden (HTTP '+response.status+'). Bitte die Historie prüfen.');
+      }
+      return response.text();
+    });
+    return load.then(function(markdown){
+      state.mode='raw';state.documentId='';state.rawExpected=markdown;
+      state.rawReady=true;state.restoreRevision='';state.savedText=markdown===null?'':markdown;
+      markdownField.value=state.savedText;docNameField.value='';
+      renderDocuments();
+      refreshHistory();
+      setStatus(markdown!==null?'Rohdatei geladen. Änderungen werden erst nach dem Speichern übernommen.':'Noch keine Rohdatei vorhanden. Neues Projektwissen kann hier angelegt werden.');
+    }).catch(function(error){setStatus(error.message||String(error),true);}).then(function(){
+      setBusy(false);updateEditorMode();
+    });
   }
   function renderChat(){
     chatMessages.innerHTML=state.chatHistory.length?state.chatHistory.map(function(turn){
@@ -5411,11 +5479,25 @@ function openProjectKnowledgeEditor(projectId){
         +'<button type="button" class="btn btn-secondary" data-knowledge-editor-action="load-document" data-document-id="'+escapeHtml(item.id)+'">Bearbeiten</button></li>';
     }).join(''):'<li class="text-muted kw-empty">Noch keine Dokumente gespeichert.</li>';
   }
+  function refreshDocumentBackups(){
+    return fetch('/api/project-knowledge/document-history?projectId='+encodeURIComponent(projectId),{cache:'no-store'}).then(function(response){
+      if(!response.ok)throw new Error('HTTP '+response.status);
+      return response.json();
+    }).then(function(data){
+      if(!Array.isArray(data.documents))throw new Error('Ungültige Dokumentliste.');
+      var ids=getDocuments().map(function(item){return item.id;});
+      var orphans=data.documents.filter(function(item){return item&&typeof item.id==='string'&&typeof item.name==='string'&&ids.indexOf(item.id)===-1;});
+      orphanList.innerHTML=orphans.length?orphans.map(function(item){
+        return '<li><span class="kw-doc-name"><strong>'+escapeHtml(item.name)+'</strong></span>'
+          +'<button type="button" class="btn btn-secondary" data-knowledge-editor-action="restore-document-backup" data-document-id="'+escapeHtml(item.id)+'" data-document-name="'+escapeHtml(item.name)+'">Öffnen</button></li>';
+      }).join(''):'<li class="text-muted kw-empty">Keine weiteren Sicherungen.</li>';
+    }).catch(function(error){orphanList.textContent='Dokumentsicherungen konnten nicht geladen werden: '+String(error&&error.message||error);});
+  }
   function decodeDocument(item){
     var url=String(item.dataUrl||'');
     var comma=url.indexOf(',');
-    if(comma<0)return '';
-    try{return decodeURIComponent(url.slice(comma+1));}catch(e){return '';}
+    if(comma<0)throw new Error('Das Dokument hat keinen gültigen Inhalt.');
+    try{return decodeURIComponent(url.slice(comma+1));}catch(e){throw new Error('Das Dokument konnte nicht dekodiert werden.');}
   }
   function saveDocument(markdown){
     var current=window.DataLayer.getProjectById(projectId);
@@ -5423,28 +5505,50 @@ function openProjectKnowledgeEditor(projectId){
     var hub=ensureProjectInfoHub(current);
     var size=knowledgeBytes(markdown);
     var existing=state.documentId?hub.attachments.find(function(item){return item.id===state.documentId;}):null;
+    if(state.documentId&&(!existing||existing.dataUrl!==state.documentOriginal))
+      throw new Error('Das Dokument wurde zwischenzeitlich geändert oder entfernt. Bitte neu laden.');
     var total=getAttachmentTotalSize(hub.attachments)-(existing?existing.size||0:0);
     if(size>MAX_ATTACHMENT_SIZE||total+size>MAX_TOTAL_ATTACHMENT_SIZE)throw new Error('Anhang-Limit pro Projekt erreicht.');
-    var dataUrl='data:text/markdown;charset=utf-8,'+encodeURIComponent(markdown);
-    if(existing){
-      existing.size=size;
-      existing.dataUrl=dataUrl;
-      existing.uploadedAt=new Date().toISOString();
-    }else{
-      var name=String(docNameField.value||'').trim().replace(/[\\/:*?"<>|]+/g,'-')||'Projektdokument-'+new Date().toISOString().slice(0,10);
-      existing={id:window.DataLayer.generateId(),kind:'ki-dokument',name:name+(/\.md$/i.test(name)?'':'.md'),
-        type:'text/markdown',size:size,uploadedAt:new Date().toISOString(),dataUrl:dataUrl};
-      hub.attachments.push(existing);
-    }
-    state.documentId=existing.id;
-    docNameField.value=existing.name.replace(/\.md$/i,'');
-    window.DataLayer.updateProject(current);
+    var documentId=existing?existing.id:window.DataLayer.generateId();
+    var previous=existing?decodeDocument(existing):null;
+    var original=existing?existing.dataUrl:null;
+    var name=String(docNameField.value||'').trim().replace(/[\\/:*?"<>|]+/g,'-')||'Projektdokument-'+new Date().toISOString().slice(0,10);
+    return postBackendJson('/api/project-knowledge/document-history',{
+      projectId:projectId,documentId:documentId,name:existing?existing.name:name+(/\.md$/i.test(name)?'':'.md'),
+      previousMarkdown:previous,markdown:markdown
+    }).then(function(){
+      var latest=window.DataLayer.getProjectById(projectId);
+      if(!latest)throw new Error('Projekt nicht gefunden.');
+      var latestHub=ensureProjectInfoHub(latest);
+      var item=latestHub.attachments.find(function(entry){return entry.id===documentId;});
+      if(existing&&(!item||item.dataUrl!==original))throw new Error('Das Dokument wurde zwischenzeitlich geändert oder entfernt. Bitte neu laden.');
+      if(!existing&&item)throw new Error('Die Dokumentkennung ist bereits vergeben.');
+      var latestTotal=getAttachmentTotalSize(latestHub.attachments)-(item?item.size||0:0);
+      if(size>MAX_ATTACHMENT_SIZE||latestTotal+size>MAX_TOTAL_ATTACHMENT_SIZE)throw new Error('Anhang-Limit pro Projekt erreicht.');
+      if(!item){
+        item={id:documentId,kind:'ki-dokument',name:name+(/\.md$/i.test(name)?'':'.md'),type:'text/markdown'};
+        latestHub.attachments.push(item);
+      }
+      item.size=size;item.dataUrl='data:text/markdown;charset=utf-8,'+encodeURIComponent(markdown);
+      item.uploadedAt=new Date().toISOString();
+      state.documentId=item.id;
+      state.documentOriginal=item.dataUrl;
+      docNameField.value=item.name.replace(/\.md$/i,'');
+      if(!window.DataLayer.updateProject(latest))throw new Error('Projekt konnte nicht aktualisiert werden.');
+      return window.DataLayer.waitForProjectSave().then(function(saved){
+        if(!saved)throw new Error('Server hat das Dokument nicht gespeichert. Bitte erneut versuchen.');
+      });
+    });
   }
   renderDocuments();
   function closeEditor(){
+    if(!confirmDiscard())return;
     if(state.controller)state.controller.abort();
     dialog.close();
   }
+  dialog.addEventListener('cancel',function(event){
+    if(!confirmDiscard())event.preventDefault();
+  });
   dialog.addEventListener('close',function(){
     if(state.controller)state.controller.abort();
     dialog.remove();
@@ -5479,6 +5583,59 @@ function openProjectKnowledgeEditor(projectId){
       renderChat();
       return;
     }
+    if(action==='load-raw'){
+      if(state.busy||!confirmDiscard())return;
+      loadRaw();
+      return;
+    }
+    if(action==='restore-document-backup'){
+      if(state.busy||!confirmDiscard())return;
+      var backupId=button.getAttribute('data-document-id');
+      var backupName=button.getAttribute('data-document-name');
+      var historyUrl='/api/project-knowledge/history?projectId='+encodeURIComponent(projectId)+'&documentId='+encodeURIComponent(backupId);
+      setBusy(true);
+      fetch(historyUrl,{cache:'no-store'}).then(function(response){
+        if(!response.ok)throw new Error('HTTP '+response.status);
+        return response.json();
+      }).then(function(data){
+        if(!Array.isArray(data.versions)||!data.versions.length)throw new Error('Keine Dokumentversion gefunden.');
+        return fetch(historyUrl+'&revision='+encodeURIComponent(data.versions[0].id),{cache:'no-store'});
+      }).then(function(response){
+        if(!response.ok)throw new Error('HTTP '+response.status);
+        return response.json();
+      }).then(function(data){
+        if(typeof data.markdown!=='string')throw new Error('Ungültiger Versionsinhalt.');
+        state.mode='new-document';state.documentId='';state.savedText='';
+        markdownField.value=data.markdown;docNameField.value=backupName.replace(/\.md$/i,'');
+        renderDocuments();refreshHistory();
+        setStatus('Gesicherter Dokumentstand geöffnet. Bitte als neues Dokument speichern.');
+      }).catch(function(error){setStatus('Dokumentsicherung konnte nicht geladen werden: '+String(error&&error.message||error),true);})
+        .then(function(){setBusy(false);updateEditorMode();});
+      return;
+    }
+    if(action==='load-revision'){
+      if(state.busy||!confirmDiscard())return;
+      var revision=button.getAttribute('data-revision');
+      var revisionDocument=state.mode==='document'?state.documentId:'';
+      setBusy(true);
+      fetch('/api/project-knowledge/history?projectId='+encodeURIComponent(projectId)+'&revision='+encodeURIComponent(revision)
+        +(revisionDocument?'&documentId='+encodeURIComponent(revisionDocument):''),{cache:'no-store'}).then(function(response){
+        if(!response.ok)throw new Error('HTTP '+response.status);
+        return response.json();
+      }).then(function(data){
+        if(typeof data.markdown!=='string')throw new Error('Ungültiger Versionsinhalt.');
+        if(!revisionDocument){state.mode='raw';state.documentId='';state.restoreRevision=revision;state.rawReady=true;}
+        markdownField.value=data.markdown;
+        if(!revisionDocument){
+          state.savedText=state.rawExpected===null?'':state.rawExpected;
+          docNameField.value='';
+        }
+        renderDocuments();
+        setStatus(revisionDocument?'Früherer Dokumentstand geöffnet. Zum Wiederherstellen bitte als Dokument speichern.':'Früherer Stand geöffnet. Zum Wiederherstellen bitte Rohdatei speichern.');
+      }).catch(function(error){setStatus('Version konnte nicht geladen werden: '+String(error&&error.message||error),true);})
+        .then(function(){setBusy(false);updateEditorMode();});
+      return;
+    }
     if(action==='select-area'){
       dialog.querySelector('[data-knowledge-area]').value=button.getAttribute('data-area');
       dialog.querySelectorAll('.kw-chip').forEach(function(chip){
@@ -5491,27 +5648,44 @@ function openProjectKnowledgeEditor(projectId){
       return;
     }
     if(action==='load-document'){
-      if(state.busy)return;
+      if(state.busy||!confirmDiscard())return;
       var doc=getDocuments().find(function(item){return item.id===button.getAttribute('data-document-id');});
       if(!doc){setStatus('Dokument nicht gefunden.',true);return;}
+      var docText;
+      try{docText=decodeDocument(doc);}catch(error){setStatus(error.message,true);return;}
       state.documentId=doc.id;
-      markdownField.value=decodeDocument(doc);
+      state.documentOriginal=doc.dataUrl;
+      state.mode='document';
+      markdownField.value=docText;
+      state.savedText=markdownField.value;
       docNameField.value=doc.name.replace(/\.md$/i,'');
       renderDocuments();
+      updateEditorMode();
+      refreshHistory();
       setStatus('Dokument "'+doc.name+'" geladen. Mit der KI ergaenzen oder manuell aendern und erneut speichern.');
       return;
     }
     if(action==='save-document'){
       if(state.busy)return;
-      var docMarkdown=String(markdownField.value||'').trim();
-      if(!docMarkdown){setStatus('Das Dokument darf nicht leer sein.',true);return;}
+      if(state.rawExpected===null){setStatus('Bitte zuerst das Rohprojektwissen speichern oder aus der Historie wiederherstellen.',true);return;}
+      var docMarkdown=String(markdownField.value||'');
+      if(!docMarkdown.trim()){setStatus('Das Dokument darf nicht leer sein.',true);return;}
       try{
         var wasUpdate=!!state.documentId;
-        saveDocument(docMarkdown);
-        renderDocuments();
-        setStatus(wasUpdate?'Dokument aktualisiert.':'Dokument gespeichert und dem Projekt angehaengt.');
-        render();
+        if(state.mode==='raw'){state.mode='new-document';updateEditorMode();}
+        setBusy(true);
+        Promise.resolve(saveDocument(docMarkdown)).then(function(){
+          state.mode='document';state.savedText=docMarkdown;
+          renderDocuments();
+          refreshHistory();
+          refreshDocumentBackups();
+          setStatus(wasUpdate?'Dokument aktualisiert.':'Dokument gespeichert und dem Projekt angehaengt.');
+          render();
+        }).catch(function(error){
+          setStatus('Speichern fehlgeschlagen: '+String(error&&error.message||error),true);
+        }).then(function(){setBusy(false);updateEditorMode();});
       }catch(error){
+        setBusy(false);
         setStatus('Speichern fehlgeschlagen: '+String(error&&error.message||error),true);
       }
       return;
@@ -5524,6 +5698,11 @@ function openProjectKnowledgeEditor(projectId){
       }
       var selected=dialog.querySelector('[data-knowledge-area]').value;
       var area=workAreas.find(function(item){return item.value===selected;})||workAreas[0];
+      if(area.standalone&&state.rawExpected===null){
+        setStatus('Bitte zuerst das Rohprojektwissen speichern oder aus der Historie wiederherstellen.',true);
+        return;
+      }
+      if(area.standalone&&!confirmDiscard())return;
       var prompt;
       try{
         prompt=buildKnowledgeContinuationPrompt(project,area.label,area.instruction,
@@ -5565,7 +5744,11 @@ function openProjectKnowledgeEditor(projectId){
         if(area.standalone){
           markdownField.value=addition+'\n';
           state.documentId='';
+          state.mode='new-document';
+          state.savedText='';
           renderDocuments();
+          updateEditorMode();
+          refreshHistory();
           setStatus('Dokument entworfen. Bitte pruefen und als Dokument speichern.');
           return;
         }
@@ -5584,19 +5767,22 @@ function openProjectKnowledgeEditor(projectId){
     }
     if(action==='save'){
       if(state.busy)return;
-      var markdown=String(markdownField.value||'').trim();
-      if(!markdown){
+      if(state.mode!=='raw'||!state.rawReady){setStatus('Bitte zuerst die Rohdatei öffnen. Separate Dokumente werden mit „Als Dokument speichern“ gesichert.',true);return;}
+      var markdown=String(markdownField.value||'');
+      if(!markdown.trim()){
         setStatus('Die Wissensdatei darf nicht leer sein.',true);
         return;
       }
       setBusy(true);
       setStatus('Wissensdatei wird gespeichert ...');
       postBackendJson('/api/project-knowledge',{
-        projectId:project.id,projectTitle:getProjectTitle(project),markdown:markdown
+        projectId:project.id,projectTitle:getProjectTitle(project),markdown:markdown,
+        expectedMarkdown:state.rawExpected,restoreRevision:state.restoreRevision
       }).then(function(saved){
         if(!saved||!/^data\/project-knowledge\/[A-Za-z0-9._-]+\.md$/.test(saved.filePath||'')||!saved.bytes){
           throw new Error('Der Server hat die Wissensdatei nicht bestaetigt.');
         }
+        state.rawExpected=markdown;state.savedText=markdown;state.restoreRevision='';
         var freshProject=window.DataLayer.getProjectById(projectId);
         if(freshProject){
           var freshAiState=ensureProjectAiKnowledge(freshProject);
@@ -5607,9 +5793,12 @@ function openProjectKnowledgeEditor(projectId){
           freshAiState.lastError='';
           window.DataLayer.updateProject(freshProject);
         }
-        notify('KI-Projektwissen gespeichert.','info');
-        render();
-        dialog.close();
+        return window.DataLayer.waitForProjectSave().then(function(persisted){
+          if(!persisted)throw new Error('Rohdatei gespeichert, aber die Projektverknüpfung wurde nicht bestätigt. Bitte erneut speichern.');
+          notify('KI-Projektwissen gespeichert.','info');
+          render();
+          dialog.close();
+        });
       }).catch(function(error){
         setStatus('Speichern fehlgeschlagen: '+String(error&&error.message||error),true);
       }).then(function(){
@@ -5618,21 +5807,9 @@ function openProjectKnowledgeEditor(projectId){
     }
   });
   dialog.showModal();
-  if(aiState.filePath){
-    fetch('/api/ai/project-knowledge?projectId='+encodeURIComponent(projectId),{
-      method:'GET',cache:'no-store'
-    }).then(function(response){
-      if(!response.ok)throw new Error('Wissensdatei konnte nicht geladen werden (HTTP '+response.status+').');
-      return response.text();
-    }).then(function(markdown){
-      markdownField.value=markdown;
-      setStatus('Datei geladen. Manuelle Aenderungen und KI-Ergaenzungen werden erst nach dem Speichern uebernommen.');
-    }).catch(function(error){
-      setStatus(error.message||String(error),true);
-    });
-  }else{
-    setStatus('Noch keine Wissensdatei vorhanden. Du kannst hier neues Projektwissen anlegen.');
-  }
+  refreshDocumentBackups();
+  loadRaw();
+  if(aiState.filePath)refreshHistory();
 }
 
 function openAiKnowledgeTaskDialog(projectId,options){
@@ -6032,9 +6209,9 @@ function mergeKnowledgeDocument(existing,generated){
 }
 
 function readKnowledgeForUpdate(projectId,hasFile){
-  if(!hasFile)return Promise.resolve('');
   return fetch('/api/ai/project-knowledge?projectId='+encodeURIComponent(projectId),{method:'GET',cache:'no-store'}).then(function(response){
     if(!response.ok){
+      if(!hasFile&&response.status===404)return '';
       return response.json().catch(function(){return {};}).then(function(body){
         throw new Error('Vorhandenes Projektwissen konnte nicht geladen werden (HTTP '+response.status+'). '+String(body&&body.error||'Bitte Serververbindung und Projektverknuepfung pruefen.'));
       });
@@ -6336,7 +6513,7 @@ function generateAiKnowledgeForProject(projectId){
         var latestProject=window.DataLayer.getProjectById(projectId);
         var latestPath=latestProject&&latestProject.aiKnowledge&&latestProject.aiKnowledge.filePath||'';
         if(latestPath!==existingPath||current!==existingKnowledge)throw new Error('Das Projektwissen wurde zwischenzeitlich geaendert. Bitte die Aktualisierung erneut starten.');
-        return postBackendJson('/api/project-knowledge',{projectId:project.id,projectTitle:getProjectTitle(project),markdown:markdown});
+        return postBackendJson('/api/project-knowledge',{projectId:project.id,projectTitle:getProjectTitle(project),markdown:markdown,expectedMarkdown:existingPath||existingKnowledge?existingKnowledge:null});
       })
         .then(function(saved){
           if(!saved||!/^data\/project-knowledge\/[A-Za-z0-9._-]+\.md$/.test(saved.filePath||'')||!saved.bytes)throw new Error('Der Server hat die Wissensdatei nicht bestaetigt.');
@@ -6366,18 +6543,20 @@ function generateAiKnowledgeForProject(projectId){
     freshAiState.sourceCommitSha=sourceCommit;
     window.DataLayer.updateProject(freshProject);
 
-    if(window.DataLayer.createNotification){
-      window.DataLayer.createNotification({
-        type:'success',
-        title:'Projektwissen KI aktualisiert',
-        message:'Projekt "'+getProjectTitle(freshProject)+'" wurde mit Modell '+freshAiState.lastModel+' verarbeitet.'
-      });
-    }
-
-    refreshAiHealthStatus(true).catch(function(){});
-    notify('Projektwissen KI erfolgreich aktualisiert.','info');
-    render();
-    return body;
+    return window.DataLayer.waitForProjectSave().then(function(saved){
+      if(!saved)throw new Error('Rohdatei gespeichert, aber die Projektverknüpfung wurde nicht bestätigt. Bitte Projektwissen erneut laden.');
+      if(window.DataLayer.createNotification){
+        window.DataLayer.createNotification({
+          type:'success',
+          title:'Projektwissen KI aktualisiert',
+          message:'Projekt "'+getProjectTitle(freshProject)+'" wurde mit Modell '+freshAiState.lastModel+' verarbeitet.'
+        });
+      }
+      refreshAiHealthStatus(true).catch(function(){});
+      notify('Projektwissen KI erfolgreich aktualisiert.','info');
+      render();
+      return body;
+    });
   }).catch(function(err){
     run.finished=true;
     updateKnowledgeProgress(projectId,(err.name==='AbortError'?'Pausiert: ':'Fehler: ')+(err.message||String(err))+' · Bereits gespeicherte Abschnitte koennen bei einem erneuten Start wiederverwendet werden.');
@@ -6771,6 +6950,35 @@ function removeAttachment(projectId,attachmentId){
   if(!project)return;
 
   var hub=ensureProjectInfoHub(project);
+  var attachment=hub.attachments.find(function(item){return item.id===attachmentId;});
+  if(attachment&&attachment.kind==='ki-dokument'){
+    if(!isProjectKnowledgeAdmin()){notify('Nur Administratoren dürfen KI-Dokumente entfernen.','error');return;}
+    if(!window.confirm('KI-Dokument entfernen? Eine Sicherung bleibt zur Wiederherstellung erhalten.'))return;
+    var dataUrl=String(attachment.dataUrl||''),comma=dataUrl.indexOf(','),content;
+    try{
+      if(comma<0)throw new Error('Das Dokument hat keinen gültigen Inhalt.');
+      content=decodeURIComponent(dataUrl.slice(comma+1));
+      if(!content.trim())throw new Error('Das Dokument ist leer.');
+    }catch(error){notify('Dokument konnte nicht gesichert werden: '+String(error&&error.message||error),'error');return;}
+    postBackendJson('/api/project-knowledge/document-history',{
+      projectId:projectId,documentId:attachment.id,name:attachment.name,
+      previousMarkdown:null,markdown:content
+    }).then(function(){
+      var current=window.DataLayer.getProjectById(projectId);
+      if(!current)throw new Error('Projekt nicht gefunden.');
+      var currentHub=ensureProjectInfoHub(current);
+      var currentAttachment=currentHub.attachments.find(function(item){return item.id===attachmentId;});
+      if(!currentAttachment||currentAttachment.dataUrl!==dataUrl)throw new Error('Das Dokument wurde zwischenzeitlich geändert oder entfernt.');
+      currentHub.attachments=currentHub.attachments.filter(function(item){return item.id!==attachmentId;});
+      if(!window.DataLayer.updateProject(current))throw new Error('Projekt konnte nicht aktualisiert werden.');
+      return window.DataLayer.waitForProjectSave();
+    }).then(function(saved){
+      if(!saved)throw new Error('Das Entfernen wurde nicht vom Server bestätigt.');
+      notify('KI-Dokument entfernt; eine Sicherung bleibt erhalten.','info');
+      render();
+    }).catch(function(error){notify('Dokument konnte nicht entfernt werden: '+String(error&&error.message||error),'error');});
+    return;
+  }
   var before=hub.attachments.length;
   hub.attachments=hub.attachments.filter(function(item){return item.id!==attachmentId;});
   if(before===hub.attachments.length)return;

@@ -471,6 +471,11 @@
     return pending || Promise.resolve(!dirtyRemoteSyncKeys[KEYS.labels]);
   }
 
+  function waitForProjectSave() {
+    var pending = pendingStorageWrites[KEYS.projects];
+    return pending || Promise.resolve(!dirtyRemoteSyncKeys[KEYS.projects]);
+  }
+
   function waitForTaskAndCalendarSave() {
     return Promise.all([KEYS.tasks, KEYS.calendarEvents].map(function (key) {
       return pendingStorageWrites[key] || Promise.resolve(!dirtyRemoteSyncKeys[key]);
@@ -3335,6 +3340,7 @@
     createTask:         createTask,
     createTasks:        createTasks,
     waitForTaskAndCalendarSave: waitForTaskAndCalendarSave,
+    waitForProjectSave: waitForProjectSave,
     getTaskById:        getTaskById,
     updateTask:         updateTask,
     updateTaskResponse: updateTaskResponse,
