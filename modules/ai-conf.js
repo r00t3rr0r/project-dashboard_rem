@@ -545,6 +545,12 @@ function translateCommitBatch(project,commits,progress){
   });
 }
 var FOOTPRINT_CLUSTER_THRESHOLD=0.25;
+// Gemeinsamer Ablauf fuer AI Conf und QuickTask: geaenderte Codestellen laden, thematisch gruppieren und zusammenfassen.
+function prepareCommitTopics(project,commits,progress){
+  return fetchCommitFootprints(project,commits,progress).then(function(footprints){
+    return groupCommitTopics(project,commits,progress,footprints);
+  });
+}
 function groupCommitTopics(project,commits,progress,footprints){
   var groups=[],chain=Promise.resolve(),batchSize=8; // Server responses retain at most eight task suggestions.
   footprints=footprints||{};
@@ -1050,9 +1056,7 @@ function runCommitAssistant(root){
       select.disabled=true;
       root.querySelectorAll('[data-assistant]').forEach(function(button){button.disabled=true;});
       return translateCommitBatch(project,selected,progress).then(function(translated){
-        return fetchCommitFootprints(project,translated,progress).then(function(footprints){
-          return groupCommitTopics(project,translated,progress,footprints);
-        });
+        return prepareCommitTopics(project,translated,progress);
       }).then(function(groups){
         assistantDraft={projectId:project.id,mode:'githubCommits',thematic:true,repository:repository,since:since,until:until,items:groups};
         renderAssistantDraft(root);
@@ -1307,6 +1311,7 @@ function bindEvents(root,config,models){
 }
 window.AIConfModule={render:render,getConfiguration:readConfig};
 window.AIConfModule.translateCommitBatch=translateCommitBatch;
+window.AIConfModule.prepareCommitTopics=prepareCommitTopics;
 window.AIConfModule.commitCalendarData=commitCalendarData;
 window.AIConfModule.renderCommitSelection=renderCommitSelection;
 window.AIConfModule.renderCommitBranchDetails=renderCommitBranchDetails;

@@ -892,11 +892,11 @@ function openQuickTaskModal(prefill){
     });
     resizeQuickTaskTextareas();
 
-    function prepareGitHubCommitDrafts(commits,project){
+    function prepareGitHubCommitDrafts(commits,project,topic){
       githubDraftPreparationFailed=true;
       var configured=String(project.github&&project.github.defaultBranch||'').trim();
       var hasBranches=commits.some(function(commit){return (Array.isArray(commit.branches)&&commit.branches.length)||commit.branch;});
-      if(configured||!hasBranches){githubDraftDefaultBranch=configured;applyGitHubCommitDrafts(commits,project);githubDraftPreparationFailed=false;return;}
+      if(configured||!hasBranches){githubDraftDefaultBranch=configured;applyGitHubCommitDrafts(commits,project,topic);githubDraftPreparationFailed=false;return;}
       if(!window.AIConfModule||typeof window.AIConfModule.fetchGitHubDefaultBranch!=='function')throw new Error('Der Standard-Branch kann nicht ermittelt werden.');
       aiState.loading=true;
       toggleAiButtons(true);
@@ -904,7 +904,7 @@ function openQuickTaskModal(prefill){
       return window.AIConfModule.fetchGitHubDefaultBranch(project).then(function(branch){
         if(String(getProjectSelection().projectId||'')!==String(project.id))throw new Error('Das Projekt hat sich waehrend des Abrufs geaendert.');
         githubDraftDefaultBranch=branch;
-        applyGitHubCommitDrafts(commits,project);
+        applyGitHubCommitDrafts(commits,project,topic);
         githubDraftPreparationFailed=false;
         updateAiStatus(String(githubDraftGroups.length)+' GitHub-Aufgabe(n) vorbereitet. Bitte pruefen und speichern.',false);
       }).catch(function(error){
@@ -912,7 +912,7 @@ function openQuickTaskModal(prefill){
       }).finally(function(){aiState.loading=false;toggleAiButtons(false);});
     }
 
-    function applyGitHubCommitDrafts(commits,project){
+    function applyGitHubCommitDrafts(commits,project,topic){
       githubThematicDraft=false;
       // Zuordnung je Commit: explizite Auswahl oder Vorschlag aus GitHub-Konto/Aliasen
       var sourceCommits=commits.map(function(commit){
@@ -924,6 +924,11 @@ function openQuickTaskModal(prefill){
       var groups=groupGitHubCommitDrafts(sourceCommits,githubDraftDefaultBranch);
       if(!groups.length)throw new Error('Keine Commits ausgewaehlt.');
       var group=groups[0],matches=findGitHubBranchTasks(project,group.branches);
+      if(topic&&!topic.standalone){
+        group.draft.title=topic.title;
+        group.draft.description='DE: '+topic.descriptionDe+'\nEN: '+topic.descriptionEn+'\nEN Titel: '+topic.titleEn+'\n\n'+group.draft.description;
+      }
+      if(topic)applyLabelSuggestions(topic.labelNames);
       githubTargetCandidateIds=matches.map(function(task){return String(task.id);});
       githubTargetTaskId=matches.length===1?String(matches[0].id):'';
       githubDraftGroups=groups;
@@ -977,47 +982,55 @@ function openQuickTaskModal(prefill){
       updateAiStatus(message,true);
     }
 
+    // Mehrere thematische Aufgaben, z. B. aus AI Conf oder aus der QuickTask-Gruppierung.
+    function applyGitHubTopicDrafts(topics,thematicProject){
+      githubThematicDraft=true;
+      githubTargetTaskId='';
+      githubTargetCandidateIds=[];
+      githubDraftProjectId=String(thematicProject.id);
+      githubDraftGroups=topics.map(function(topic){
+        if(!Array.isArray(topic.commits)||!topic.commits.length)throw new Error('Ein Thema enthaelt keine Commits.');
+        var commits=topic.commits.map(function(commit){return Object.assign({},commit,{employeeId:commit.employeeId!==undefined?String(commit.employeeId):findGitHubCommitEmployee(commit,employees)});});
+        var group=groupGitHubCommitDrafts(commits,String(thematicProject.github.defaultBranch||''))[0];
+        group.draft.title=topic.title;
+        group.draft.description='DE: '+topic.descriptionDe+'\nEN: '+topic.descriptionEn+'\nEN Titel: '+topic.titleEn+'\n\n'+group.draft.description;
+        group.labelNames=Array.isArray(topic.labelNames)?topic.labelNames:[];
+        return group;
+      });
+      var first=githubDraftGroups[0];
+      document.getElementById('qtm-title').value=first.draft.title;
+      document.getElementById('qtm-desc').value=first.draft.description;
+      document.getElementById('qtm-subtasks').value=first.draft.subtasks.join('\n');
+      document.getElementById('qtm-attachments').value=first.commits.filter(function(commit){return commit.url;}).map(function(commit){return 'GitHub Commit '+commit.sha+'|'+commit.url;}).join('\n');
+      document.getElementById('qtm-labels').innerHTML=buildGitHubLabelOptions(labels,first.labelNames);
+      document.getElementById('qtm-assignee-picker').classList.add('hidden');
+      document.getElementById('qtm-assignee-help').textContent='Mitarbeiter werden unten pro Commit zugeordnet.';
+      var topicHost=document.getElementById('qtm-github-daily-drafts');
+      topicHost.innerHTML='<h3>Thematische GitHub-Aufgaben</h3><p>Die erste Aufgabe steht oben. Weitere Aufgaben und alle Mitarbeiterzuordnungen bitte hier pruefen.</p>'
+        +githubDraftGroups.map(function(group,index){
+          var fields=index?'<h3>Aufgabe '+(index+1)+'</h3><label for="qtm-topic-title-'+index+'">Titel</label><input id="qtm-topic-title-'+index+'" value="'+escapeAttr(group.draft.title)+'"><label for="qtm-topic-desc-'+index+'">Beschreibung</label><textarea id="qtm-topic-desc-'+index+'" rows="6">'+escapeHtml(group.draft.description)+'</textarea><label for="qtm-topic-subtasks-'+index+'">Teilaufgaben (eine pro Zeile)</label><textarea id="qtm-topic-subtasks-'+index+'" rows="4">'+escapeHtml(group.draft.subtasks.join('\n'))+'</textarea><label for="qtm-topic-labels-'+index+'">Labels</label><select multiple id="qtm-topic-labels-'+index+'">'+buildGitHubLabelOptions(labels,group.labelNames)+'</select>':'<h3>Aufgabe 1: Commit-Zuordnung</h3>';
+          return '<section class="qtm-new-section">'+fields+group.commits.map(function(commit){
+            var id='qtm-github-assignee-'+commit.sha;
+            return '<div class="form-group"><label for="'+escapeAttr(id)+'">'+escapeHtml(commit.title)+' · '+escapeHtml(commit.author)+' ['+escapeHtml(commit.sha.slice(0,7))+']</label><select id="'+escapeAttr(id)+'" required><option value="">-- Mitarbeiter auswaehlen --</option>'
+              +employees.map(function(employee){var employeeId=String(employee&&employee.id||'');return '<option value="'+escapeAttr(employeeId)+'"'+(employeeId===String(commit.employeeId||'')?' selected':'')+'>'+escapeHtml(employee.name||employeeId)+'</option>';}).join('')+'</select>'+window.AIConfModule.renderCommitBranchDetails(commit)+'</div>';
+          }).join('')+'</section>';
+        }).join('')+'<p id="qtm-github-daily-status" role="status" aria-live="polite"></p>';
+      topicHost.classList.remove('hidden');
+      githubDraftGroups.forEach(function(group,index){if(index){
+        document.getElementById('qtm-topic-title-'+index).value=group.draft.title;
+        document.getElementById('qtm-topic-desc-'+index).value=group.draft.description;
+        document.getElementById('qtm-topic-subtasks-'+index).value=group.draft.subtasks.join('\n');
+      }});
+      githubDraftGroups.forEach(function(group){group.commits.forEach(function(commit){document.getElementById('qtm-github-assignee-'+commit.sha).value=String(commit.employeeId||'');});});
+      document.getElementById('qtm-title').readOnly=false;
+      resizeQuickTaskTextareas();
+    }
+
     if(Array.isArray(prefill.githubCommitGroups)&&prefill.githubCommitGroups.length){
       try{
         var thematicProject=projects.find(function(project){return String(project.id)===String(initialTask.projectId||'');});
         if(!thematicProject)throw new Error('Projekt fuer GitHub-Aufgaben nicht gefunden.');
-        githubThematicDraft=true;
-        githubDraftProjectId=String(thematicProject.id);
-        githubDraftGroups=prefill.githubCommitGroups.map(function(topic){
-          if(!Array.isArray(topic.commits)||!topic.commits.length)throw new Error('Ein Thema enthaelt keine Commits.');
-          var commits=topic.commits.map(function(commit){return Object.assign({},commit,{employeeId:commit.employeeId!==undefined?String(commit.employeeId):findGitHubCommitEmployee(commit,employees)});});
-          var group=groupGitHubCommitDrafts(commits,String(thematicProject.github.defaultBranch||''))[0];
-          group.draft.title=topic.title;
-          group.draft.description='DE: '+topic.descriptionDe+'\nEN: '+topic.descriptionEn+'\nEN Titel: '+topic.titleEn+'\n\n'+group.draft.description;
-          group.labelNames=Array.isArray(topic.labelNames)?topic.labelNames:[];
-          return group;
-        });
-        var first=githubDraftGroups[0];
-        document.getElementById('qtm-title').value=first.draft.title;
-        document.getElementById('qtm-desc').value=first.draft.description;
-        document.getElementById('qtm-subtasks').value=first.draft.subtasks.join('\n');
-        document.getElementById('qtm-attachments').value=first.commits.filter(function(commit){return commit.url;}).map(function(commit){return 'GitHub Commit '+commit.sha+'|'+commit.url;}).join('\n');
-        document.getElementById('qtm-labels').innerHTML=buildGitHubLabelOptions(labels,first.labelNames);
-        document.getElementById('qtm-assignee-picker').classList.add('hidden');
-        document.getElementById('qtm-assignee-help').textContent='Mitarbeiter werden unten pro Commit zugeordnet.';
-        var topicHost=document.getElementById('qtm-github-daily-drafts');
-        topicHost.innerHTML='<h3>Thematische GitHub-Aufgaben</h3><p>Die erste Aufgabe steht oben. Weitere Aufgaben und alle Mitarbeiterzuordnungen bitte hier pruefen.</p>'
-          +githubDraftGroups.map(function(group,index){
-            var fields=index?'<h3>Aufgabe '+(index+1)+'</h3><label for="qtm-topic-title-'+index+'">Titel</label><input id="qtm-topic-title-'+index+'" value="'+escapeAttr(group.draft.title)+'"><label for="qtm-topic-desc-'+index+'">Beschreibung</label><textarea id="qtm-topic-desc-'+index+'" rows="6">'+escapeHtml(group.draft.description)+'</textarea><label for="qtm-topic-subtasks-'+index+'">Teilaufgaben (eine pro Zeile)</label><textarea id="qtm-topic-subtasks-'+index+'" rows="4">'+escapeHtml(group.draft.subtasks.join('\n'))+'</textarea><label for="qtm-topic-labels-'+index+'">Labels</label><select multiple id="qtm-topic-labels-'+index+'">'+buildGitHubLabelOptions(labels,group.labelNames)+'</select>':'<h3>Aufgabe 1: Commit-Zuordnung</h3>';
-            return '<section class="qtm-new-section">'+fields+group.commits.map(function(commit){
-              var id='qtm-github-assignee-'+commit.sha;
-              return '<div class="form-group"><label for="'+escapeAttr(id)+'">'+escapeHtml(commit.title)+' · '+escapeHtml(commit.author)+' ['+escapeHtml(commit.sha.slice(0,7))+']</label><select id="'+escapeAttr(id)+'" required><option value="">-- Mitarbeiter auswaehlen --</option>'
-                +employees.map(function(employee){var employeeId=String(employee&&employee.id||'');return '<option value="'+escapeAttr(employeeId)+'"'+(employeeId===String(commit.employeeId||'')?' selected':'')+'>'+escapeHtml(employee.name||employeeId)+'</option>';}).join('')+'</select>'+window.AIConfModule.renderCommitBranchDetails(commit)+'</div>';
-            }).join('')+'</section>';
-          }).join('')+'<p id="qtm-github-daily-status" role="status" aria-live="polite"></p>';
-        topicHost.classList.remove('hidden');
-        githubDraftGroups.forEach(function(group,index){if(index){
-          document.getElementById('qtm-topic-title-'+index).value=group.draft.title;
-          document.getElementById('qtm-topic-desc-'+index).value=group.draft.description;
-          document.getElementById('qtm-topic-subtasks-'+index).value=group.draft.subtasks.join('\n');
-        }});
-        githubDraftGroups.forEach(function(group){group.commits.forEach(function(commit){document.getElementById('qtm-github-assignee-'+commit.sha).value=String(commit.employeeId||'');});});
-        resizeQuickTaskTextareas();
+        applyGitHubTopicDrafts(prefill.githubCommitGroups,thematicProject);
       }catch(error){githubDraftPreparationFailed=true;updateAiStatus('Commit-Zuordnung fehlgeschlagen: '+String(error&&error.message||error),true);}
     }else if(Array.isArray(prefill.githubCommits)&&prefill.githubCommits.length){
       var prefillProject=projects.find(function(project){return String(project.id)===String(initialTask.projectId||'');});
@@ -1125,10 +1138,39 @@ function openQuickTaskModal(prefill){
                   updateAiStatus('Keine neuen Aufgaben ausgewaehlt.',false);
                   return;
                 }
-                try{prepareGitHubCommitDrafts(newCommits,selection.project);}
-                catch(error){updateAiStatus('Aufgabe konnte nicht vorbereitet werden: '+String(error&&error.message||error),true);return;}
-                review.classList.add('hidden');
-                if(!aiState.loading)updateAiStatus(String(githubDraftGroups.length)+' GitHub-Aufgabe(n) vorbereitet. Bitte pruefen und speichern.',false);
+                if(aiState.loading)return;
+                if(!window.AIConfModule||typeof window.AIConfModule.prepareCommitTopics!=='function'){
+                  updateAiStatus('Die thematische Commit-Gruppierung ist nicht verfuegbar.',true);
+                  return;
+                }
+                aiState.loading=true;
+                toggleAiButtons(true);
+                githubProjectSelect.disabled=true;
+                updateAiStatus('Commits werden thematisch gruppiert und zusammengefasst ...',false);
+                return window.AIConfModule.prepareCommitTopics(selection.project,newCommits,function(message){updateAiStatus(message,false);}).then(function(topics){
+                  if(String(getProjectSelection().projectId||'')!==String(selection.project.id))throw new Error('Das Projekt hat sich waehrend der Gruppierung geaendert.');
+                  if(!Array.isArray(topics)||!topics.length)throw new Error('Die Gruppierung hat keine Themen geliefert.');
+                  aiState.loading=false;
+                  review.classList.add('hidden');
+                  if(topics.length>1){
+                    githubDraftPreparationFailed=true;
+                    applyGitHubTopicDrafts(topics,selection.project);
+                    githubDraftPreparationFailed=false;
+                    updateAiStatus(String(topics.length)+' thematische GitHub-Aufgabe(n) vorbereitet. Bitte pruefen und speichern.',false);
+                    return;
+                  }
+                  // Ein Thema: bisheriger Einzelweg, damit bestehende Branch-Aufgaben weiter erweitert werden koennen.
+                  var prepared=prepareGitHubCommitDrafts(newCommits,selection.project,topics[0]);
+                  if(!aiState.loading)updateAiStatus(String(githubDraftGroups.length)+' GitHub-Aufgabe(n) vorbereitet. Bitte pruefen und speichern.',false);
+                  return prepared;
+                }).catch(function(error){
+                  githubDraftPreparationFailed=true;
+                  updateAiStatus('Aufgabe konnte nicht vorbereitet werden: '+String(error&&error.message||error),true);
+                }).finally(function(){
+                  aiState.loading=false;
+                  toggleAiButtons(false);
+                  githubProjectSelect.disabled=false;
+                });
               });
             }).catch(function(error){
               updateAiStatus('GitHub-Commits konnten nicht vorbereitet werden: '+String(error&&error.message||error),true);

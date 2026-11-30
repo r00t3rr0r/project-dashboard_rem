@@ -299,12 +299,20 @@ Uebersetzung zeigt eine Vorschau die Originalnachrichten, Autoren und Zeitpunkte
 Standardmaessig sind die neuesten 20 ausgewaehlt. Mit lokalem Zeitraum und
 Anzahl kann die Auswahl neu gesetzt und danach einzeln angepasst werden; eine
 leere Anzahl bedeutet alle Treffer. Erst die bestaetigte Auswahl wird uebersetzt.
-Alle ausgewaehlten Commits werden als Teilaufgaben einer gemeinsamen Aufgabe
-vorbereitet, unabhaengig von Tag, Autor und Branch. Pro Commit wird der erste
+Nach "Aufgabe entwerfen" durchlaufen die ausgewaehlten Commits dieselbe
+thematische Gruppierung wie in AI Conf (geaenderte Codestellen, KI-Zuordnung,
+Abgleich, Zusammenfassung und Labelvorschlaege). Ergibt sie mehrere Themen,
+werden mehrere thematische Aufgaben ohne Branch-Zielzuordnung vorbereitet.
+Ergibt sie ein Thema, werden alle ausgewaehlten Commits wie folgt als Teilaufgaben
+einer gemeinsamen Aufgabe
+vorbereitet, unabhaengig von Tag, Autor und Branch. Titel und Beschreibung
+stammen dann aus der KI-Zusammenfassung des Themas; vorgeschlagene, bereits
+vorhandene Labels werden vorausgewaehlt. Pro Commit wird der erste
 zugehoerige Feature-Branch in der von GitHub gelieferten Reihenfolge verwendet;
 bei Commits nur auf dem Standard-Branch wird dieser verwendet. Der erste
 Feature-Branch der Auswahl bestimmt den Titel einer neuen Aufgabe; ohne
-Feature-Branch werden uebersetzte Commit-Titel vorgeschlagen. Branch-Zugehoerigkeit
+Feature-Branch wird der zusammengefasste Titel vorgeschlagen (bei einem
+einzelnen, nicht zusammengefassten Commit dessen uebersetzter Titel). Branch-Zugehoerigkeit
 belegt nicht, wo ein Commit urspruenglich erstellt wurde. Spaetere Importe
 verwenden eine passende Aufgabe des Projekts und Repositorys wieder. Passen
 mehrere Aufgaben, muss eine Zielaufgabe gewaehlt werden; Branch-Zuordnungen
@@ -316,7 +324,8 @@ ein Commit belegt keine Arbeitsdauer. Ollama
 uebersetzt die vollstaendige Nachricht unabhaengig von der Ausgangssprache,
 auch aus dem Tuerkischen, nach Deutsch und Englisch. Neue Aufgaben werden als
 erledigt angelegt; Commits werden erledigte Teilaufgaben.
-Der Titelvorschlag ohne Feature-Branch nutzt bis zu zwei verschiedene deutsche
+Ohne Themenzusammenfassung (z. B. bei direkt vorbelegten Commits) nutzt der
+Titelvorschlag ohne Feature-Branch bis zu zwei verschiedene deutsche
 Commit-Titel und verweist gegebenenfalls auf weitere; jede Teilaufgabe muss die
 zugehoerige vollstaendige SHA enthalten. Planung, Aufwand, Labels und
 hochgeladene Dateien gelten fuer neu angelegte Aufgaben. Vor dem

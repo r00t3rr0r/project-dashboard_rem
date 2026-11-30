@@ -213,7 +213,12 @@ function modalHarness() {
     host.innerHTML='Commits vor der Uebersetzung auswaehlen';
     host.selectCommits=selected=>translate(selected||commits,()=>{});
   };
-  return {h,element,created,labels};
+  const grouped=[];
+  h.window.AIConfModule.prepareCommitTopics=async(project,commits)=>{
+    grouped.push(commits);
+    return [{standalone:true,title:commits[0].title,titleEn:commits[0].titleEn,descriptionDe:commits[0].descriptionDe,descriptionEn:commits[0].descriptionEn,labelNames:[],commits}];
+  };
+  return {h,element,created,labels,grouped};
 }
 
 test('new tasks save the selected answer requirement',async()=>{
@@ -552,6 +557,7 @@ test('only selected commits become task metadata after applying the preview',asy
   assert.match(element('qtm-github-commit-review').innerHTML,/EN: Fixed login/);
   element('qtm-github-commit-review').querySelectorAll=()=>[{getAttribute:()=>commit(1).sha}];
   element('qtm-github-create').click();
+  await new Promise(resolve=>setImmediate(resolve));
   element('qtm-github-assignee-'+commit(1).sha).value='alice';
   assert.match(element('qtm-desc').value,/Original: Giriş hatasını düzelt/);
   assert.equal(element('qtm-title').value,'Anmeldung korrigiert');
@@ -562,6 +568,76 @@ test('only selected commits become task metadata after applying the preview',asy
   assert.equal(created[0].title,'Anmeldung korrigiert');
   assert.equal(created[0].sourceCommitShas.join(','),commit(1).sha);
   assert.match(created[0].subtasks[0].title,/DE: Anmeldung korrigiert \| EN: Fixed login/);
+});
+
+async function draftSelectedCommits(element,shas){
+  element('qtm-project').value='p1';
+  element('qtm-github-commits').click();
+  await new Promise(resolve=>setImmediate(resolve));
+  await element('qtm-github-commit-review').selectCommits();
+  element('qtm-github-commit-review').querySelectorAll=()=>shas.map(sha=>({getAttribute:()=>sha}));
+  element('qtm-github-create').click();
+  await new Promise(resolve=>setImmediate(resolve));
+}
+
+test('QuickTask uses the shared topic grouping and its AI summary for a single topic',async()=>{
+  const {h,element,created,labels,grouped}=modalHarness();
+  labels.push({id:'label-frontend',name:'Frontend'});
+  h.sandbox.fetch=async(url)=>githubResponse(url,[commit(1),commit(2)]);
+  h.window.AIConfModule.prepareCommitTopics=async(project,commits)=>{
+    grouped.push(commits);
+    return [{title:'Kalender-Graph mit Legende und Projektfarben erweitert',titleEn:'Extended calendar graph with legend and project colors',descriptionDe:'Legende und Farben ergänzt.',descriptionEn:'Added legend and colors.',labelNames:['Frontend'],commits}];
+  };
+  element('qtm-labels').options=[{value:'label-frontend'}];
+  h.window.QuickTaskModule.open();
+  await draftSelectedCommits(element,[commit(1).sha,commit(2).sha]);
+  assert.equal(grouped.length,1);
+  assert.deepEqual(Array.from(grouped[0],c=>c.sha),[commit(1).sha,commit(2).sha]);
+  assert.equal(element('qtm-title').value,'Kalender-Graph mit Legende und Projektfarben erweitert');
+  assert.match(element('qtm-desc').value,/^DE: Legende und Farben ergänzt\.\nEN: Added legend and colors\.\nEN Titel: Extended calendar graph/);
+  assert.match(element('qtm-desc').value,/Original: Giriş hatasını düzelt/);
+  assert(element('qtm-labels').options[0].selected);
+  element('qtm-github-assignee-'+commit(1).sha).value='alice';
+  element('qtm-github-assignee-'+commit(2).sha).value='alice';
+  element('qt-submit').click();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(created.length,1);
+  assert.equal(created[0].title,'Kalender-Graph mit Legende und Projektfarben erweitert');
+  assert.equal(created[0].subtasks.length,2);
+});
+
+test('QuickTask creates one task per topic when the grouping finds several topics',async()=>{
+  const {h,element,created}=modalHarness();
+  h.sandbox.fetch=async(url)=>githubResponse(url,[commit(1),commit(2),commit(3)]);
+  h.window.AIConfModule.prepareCommitTopics=async(project,commits)=>[
+    {title:'Kalender-Graph mit Legende erweitert',titleEn:'Calendar graph legend extended',descriptionDe:'Graph',descriptionEn:'Graph',labelNames:[],commits:[commits[0],commits[2]]},
+    {standalone:true,title:commits[1].title,titleEn:commits[1].titleEn,descriptionDe:commits[1].descriptionDe,descriptionEn:commits[1].descriptionEn,labelNames:[],commits:[commits[1]]}
+  ];
+  h.window.QuickTaskModule.open();
+  await draftSelectedCommits(element,[commit(1).sha,commit(2).sha,commit(3).sha]);
+  assert.equal(element('qtm-title').value,'Kalender-Graph mit Legende erweitert');
+  assert.match(element('qtm-github-daily-drafts').innerHTML,/Thematische GitHub-Aufgaben/);
+  for(const item of [commit(1),commit(2),commit(3)])element('qtm-github-assignee-'+item.sha).value='alice';
+  element('qt-submit').click();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(created.length,2);
+  assert.equal(created[0].title,'Kalender-Graph mit Legende erweitert');
+  assert.equal(created[0].githubCommitImport.shas.join(','),[commit(1).sha,commit(3).sha].join(','));
+  assert.equal(created[1].githubCommitImport.shas.join(','),commit(2).sha);
+  assert.equal(created[0].githubCommitImport.repository,'acme/app');
+  assert(created.every(task=>task.status==='done'));
+});
+
+test('QuickTask reports grouping failures and blocks saving',async()=>{
+  const {h,element,created}=modalHarness();
+  h.sandbox.fetch=async(url)=>githubResponse(url,[commit(1)]);
+  h.window.AIConfModule.prepareCommitTopics=async()=>{throw new Error('Modell nicht erreichbar');};
+  h.window.QuickTaskModule.open();
+  await draftSelectedCommits(element,[commit(1).sha]);
+  assert.match(element('qtm-ai-status').textContent,/Modell nicht erreichbar/);
+  element('qt-submit').click();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(created.length,0);
 });
 
 test('QuickTask translates only commits confirmed in the preselection',async()=>{
@@ -601,6 +677,7 @@ test('creates one completed task across employees and days with linked chronolog
     await element('qtm-github-commit-review').selectCommits();
     element('qtm-github-commit-review').querySelectorAll=()=>items.slice(0,3).map(item=>({getAttribute:()=>item.sha}));
     element('qtm-github-create').click();
+    await new Promise(resolve=>setImmediate(resolve));
     const assign=(sha,employeeId)=>{
       const select=element('qtm-github-assignee-'+sha);
       select.value=employeeId;
@@ -697,6 +774,7 @@ test('requires a manual selection for commits without a linked author',async()=>
   await element('qtm-github-commit-review').selectCommits();
   element('qtm-github-commit-review').querySelectorAll=()=>[{getAttribute:()=>item.sha}];
   element('qtm-github-create').click();
+  await new Promise(resolve=>setImmediate(resolve));
   element('qt-submit').click();
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(created.length,0);
@@ -779,6 +857,7 @@ test('reports persistence failure without closing the task editor',async()=>{
   await element('qtm-github-commit-review').selectCommits();
   element('qtm-github-commit-review').querySelectorAll=()=>[{getAttribute:()=>item.sha}];
   element('qtm-github-create').click();
+  await new Promise(resolve=>setImmediate(resolve));
   element('qtm-github-assignee-'+item.sha).value='alice';
   element('qt-submit').click();
   await new Promise(resolve=>setImmediate(resolve));
@@ -862,6 +941,7 @@ test('known GitHub logins are assigned to subtasks within one task',async()=>{
   await element('qtm-github-commit-review').selectCommits();
   element('qtm-github-commit-review').querySelectorAll=()=>items.map(item=>({getAttribute:()=>item.sha}));
   element('qtm-github-create').click();
+  await new Promise(resolve=>setImmediate(resolve));
   assert.equal(element('qtm-github-assignee-'+items[1].sha).value,'bob');
   element('qt-submit').click();
   await new Promise(resolve=>setImmediate(resolve));
