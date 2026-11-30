@@ -301,18 +301,21 @@ Anzahl kann die Auswahl neu gesetzt und danach einzeln angepasst werden; eine
 leere Anzahl bedeutet alle Treffer. Erst die bestaetigte Auswahl wird uebersetzt.
 Nach "Aufgabe entwerfen" durchlaufen die ausgewaehlten Commits dieselbe
 thematische Gruppierung wie in AI Conf (geaenderte Codestellen, KI-Zuordnung,
-Abgleich, Zusammenfassung und Labelvorschlaege). Ergibt sie mehrere Themen,
-werden mehrere thematische Aufgaben ohne Branch-Zielzuordnung vorbereitet.
-Ergibt sie ein Thema, werden alle ausgewaehlten Commits wie folgt als Teilaufgaben
-einer gemeinsamen Aufgabe
-vorbereitet, unabhaengig von Tag, Autor und Branch. Titel und Beschreibung
-stammen dann aus der KI-Zusammenfassung des Themas; vorgeschlagene, bereits
-vorhandene Labels werden vorausgewaehlt. Pro Commit wird der erste
+Abgleich, Zusammenfassung und Labelvorschlaege). Jedes Thema, auch ein
+einzelnes, wird als eigene neue Aufgabe vorbereitet. Titel und Beschreibung
+stammen aus der KI-Zusammenfassung, bei einem nicht zusammengefassten
+Einzelcommit aus dessen Uebersetzung; Branch-Namen werden nicht als Titel
+verwendet. Thematische Aufgaben hinterlegen keine Branch-Zuordnung und werden
+nicht an bestehende Branch-Aufgaben angehaengt, weil gemergte Feature-Branches
+die Historie des Standard-Branches enthalten und damit nichts ueber das Thema
+aussagen.
+
+Direkt vorbelegte Commits ohne Themenzusammenfassung werden weiterhin als
+Teilaufgaben einer gemeinsamen Aufgabe
+vorbereitet, unabhaengig von Tag, Autor und Branch. Pro Commit wird der erste
 zugehoerige Feature-Branch in der von GitHub gelieferten Reihenfolge verwendet;
 bei Commits nur auf dem Standard-Branch wird dieser verwendet. Der erste
-Feature-Branch der Auswahl bestimmt den Titel einer neuen Aufgabe; ohne
-Feature-Branch wird der zusammengefasste Titel vorgeschlagen (bei einem
-einzelnen, nicht zusammengefassten Commit dessen uebersetzter Titel). Branch-Zugehoerigkeit
+Feature-Branch der Auswahl bestimmt den Titel einer neuen Aufgabe. Branch-Zugehoerigkeit
 belegt nicht, wo ein Commit urspruenglich erstellt wurde. Spaetere Importe
 verwenden eine passende Aufgabe des Projekts und Repositorys wieder. Passen
 mehrere Aufgaben, muss eine Zielaufgabe gewaehlt werden; Branch-Zuordnungen
@@ -324,7 +327,7 @@ ein Commit belegt keine Arbeitsdauer. Ollama
 uebersetzt die vollstaendige Nachricht unabhaengig von der Ausgangssprache,
 auch aus dem Tuerkischen, nach Deutsch und Englisch. Neue Aufgaben werden als
 erledigt angelegt; Commits werden erledigte Teilaufgaben.
-Ohne Themenzusammenfassung (z. B. bei direkt vorbelegten Commits) nutzt der
+Ohne Themenzusammenfassung nutzt der
 Titelvorschlag ohne Feature-Branch bis zu zwei verschiedene deutsche
 Commit-Titel und verweist gegebenenfalls auf weitere; jede Teilaufgabe muss die
 zugehoerige vollstaendige SHA enthalten. Planung, Aufwand, Labels und

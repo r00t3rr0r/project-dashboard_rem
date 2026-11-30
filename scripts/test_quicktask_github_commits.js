@@ -580,30 +580,33 @@ async function draftSelectedCommits(element,shas){
   await new Promise(resolve=>setImmediate(resolve));
 }
 
-test('QuickTask uses the shared topic grouping and its AI summary for a single topic',async()=>{
+test('QuickTask uses the AI topic title instead of a merged branch name or an existing branch task',async()=>{
   const {h,element,created,labels,grouped}=modalHarness();
   labels.push({id:'label-frontend',name:'Frontend'});
-  h.sandbox.fetch=async(url)=>githubResponse(url,[commit(1),commit(2)]);
+  h.tasks.push({id:'old',projectId:'p1',title:'commit-overview',githubCommitImport:{repository:'acme/app',taskBranch:'commit-overview',taskBranches:['commit-overview','main'],shas:[],commits:[]},subtasks:[]});
+  h.sandbox.fetch=async url=>({ok:true,json:async()=>url.startsWith('/api/github/branches')?[{name:'commit-overview'},{name:'main'}]:[commit(1),commit(2)]});
   h.window.AIConfModule.prepareCommitTopics=async(project,commits)=>{
     grouped.push(commits);
     return [{title:'Kalender-Graph mit Legende und Projektfarben erweitert',titleEn:'Extended calendar graph with legend and project colors',descriptionDe:'Legende und Farben ergänzt.',descriptionEn:'Added legend and colors.',labelNames:['Frontend'],commits}];
   };
-  element('qtm-labels').options=[{value:'label-frontend'}];
   h.window.QuickTaskModule.open();
   await draftSelectedCommits(element,[commit(1).sha,commit(2).sha]);
-  assert.equal(grouped.length,1);
   assert.deepEqual(Array.from(grouped[0],c=>c.sha),[commit(1).sha,commit(2).sha]);
+  assert.deepEqual(Array.from(grouped[0][0].branches),['commit-overview','main']);
   assert.equal(element('qtm-title').value,'Kalender-Graph mit Legende und Projektfarben erweitert');
+  assert.equal(element('qtm-title').readOnly,false);
+  assert.doesNotMatch(element('qtm-github-daily-drafts').innerHTML,/Bestehende Aufgabe/);
   assert.match(element('qtm-desc').value,/^DE: Legende und Farben ergänzt\.\nEN: Added legend and colors\.\nEN Titel: Extended calendar graph/);
-  assert.match(element('qtm-desc').value,/Original: Giriş hatasını düzelt/);
-  assert(element('qtm-labels').options[0].selected);
+  assert.match(element('qtm-labels').innerHTML,/value="label-frontend" selected>Frontend/);
   element('qtm-github-assignee-'+commit(1).sha).value='alice';
   element('qtm-github-assignee-'+commit(2).sha).value='alice';
   element('qt-submit').click();
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(created.length,1);
   assert.equal(created[0].title,'Kalender-Graph mit Legende und Projektfarben erweitert');
+  assert.equal(created[0].githubCommitImport.taskBranches.length,0);
   assert.equal(created[0].subtasks.length,2);
+  assert.equal(h.tasks.find(task=>task.id==='old').subtasks.length,0);
 });
 
 test('QuickTask creates one task per topic when the grouping finds several topics',async()=>{

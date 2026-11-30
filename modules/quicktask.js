@@ -892,11 +892,11 @@ function openQuickTaskModal(prefill){
     });
     resizeQuickTaskTextareas();
 
-    function prepareGitHubCommitDrafts(commits,project,topic){
+    function prepareGitHubCommitDrafts(commits,project){
       githubDraftPreparationFailed=true;
       var configured=String(project.github&&project.github.defaultBranch||'').trim();
       var hasBranches=commits.some(function(commit){return (Array.isArray(commit.branches)&&commit.branches.length)||commit.branch;});
-      if(configured||!hasBranches){githubDraftDefaultBranch=configured;applyGitHubCommitDrafts(commits,project,topic);githubDraftPreparationFailed=false;return;}
+      if(configured||!hasBranches){githubDraftDefaultBranch=configured;applyGitHubCommitDrafts(commits,project);githubDraftPreparationFailed=false;return;}
       if(!window.AIConfModule||typeof window.AIConfModule.fetchGitHubDefaultBranch!=='function')throw new Error('Der Standard-Branch kann nicht ermittelt werden.');
       aiState.loading=true;
       toggleAiButtons(true);
@@ -904,7 +904,7 @@ function openQuickTaskModal(prefill){
       return window.AIConfModule.fetchGitHubDefaultBranch(project).then(function(branch){
         if(String(getProjectSelection().projectId||'')!==String(project.id))throw new Error('Das Projekt hat sich waehrend des Abrufs geaendert.');
         githubDraftDefaultBranch=branch;
-        applyGitHubCommitDrafts(commits,project,topic);
+        applyGitHubCommitDrafts(commits,project);
         githubDraftPreparationFailed=false;
         updateAiStatus(String(githubDraftGroups.length)+' GitHub-Aufgabe(n) vorbereitet. Bitte pruefen und speichern.',false);
       }).catch(function(error){
@@ -912,7 +912,7 @@ function openQuickTaskModal(prefill){
       }).finally(function(){aiState.loading=false;toggleAiButtons(false);});
     }
 
-    function applyGitHubCommitDrafts(commits,project,topic){
+    function applyGitHubCommitDrafts(commits,project){
       githubThematicDraft=false;
       // Zuordnung je Commit: explizite Auswahl oder Vorschlag aus GitHub-Konto/Aliasen
       var sourceCommits=commits.map(function(commit){
@@ -924,11 +924,6 @@ function openQuickTaskModal(prefill){
       var groups=groupGitHubCommitDrafts(sourceCommits,githubDraftDefaultBranch);
       if(!groups.length)throw new Error('Keine Commits ausgewaehlt.');
       var group=groups[0],matches=findGitHubBranchTasks(project,group.branches);
-      if(topic&&!topic.standalone){
-        group.draft.title=topic.title;
-        group.draft.description='DE: '+topic.descriptionDe+'\nEN: '+topic.descriptionEn+'\nEN Titel: '+topic.titleEn+'\n\n'+group.draft.description;
-      }
-      if(topic)applyLabelSuggestions(topic.labelNames);
       githubTargetCandidateIds=matches.map(function(task){return String(task.id);});
       githubTargetTaskId=matches.length===1?String(matches[0].id):'';
       githubDraftGroups=groups;
@@ -1150,19 +1145,13 @@ function openQuickTaskModal(prefill){
                 return window.AIConfModule.prepareCommitTopics(selection.project,newCommits,function(message){updateAiStatus(message,false);}).then(function(topics){
                   if(String(getProjectSelection().projectId||'')!==String(selection.project.id))throw new Error('Das Projekt hat sich waehrend der Gruppierung geaendert.');
                   if(!Array.isArray(topics)||!topics.length)throw new Error('Die Gruppierung hat keine Themen geliefert.');
-                  aiState.loading=false;
                   review.classList.add('hidden');
-                  if(topics.length>1){
-                    githubDraftPreparationFailed=true;
-                    applyGitHubTopicDrafts(topics,selection.project);
-                    githubDraftPreparationFailed=false;
-                    updateAiStatus(String(topics.length)+' thematische GitHub-Aufgabe(n) vorbereitet. Bitte pruefen und speichern.',false);
-                    return;
-                  }
-                  // Ein Thema: bisheriger Einzelweg, damit bestehende Branch-Aufgaben weiter erweitert werden koennen.
-                  var prepared=prepareGitHubCommitDrafts(newCommits,selection.project,topics[0]);
-                  if(!aiState.loading)updateAiStatus(String(githubDraftGroups.length)+' GitHub-Aufgabe(n) vorbereitet. Bitte pruefen und speichern.',false);
-                  return prepared;
+                  // Auch ein einzelnes Thema wird thematisch angelegt: Gemergte Feature-Branches enthalten die Historie von main
+                  // und eignen sich weder als Titel noch als Zielaufgabe.
+                  githubDraftPreparationFailed=true;
+                  applyGitHubTopicDrafts(topics,selection.project);
+                  githubDraftPreparationFailed=false;
+                  updateAiStatus(String(topics.length)+' thematische GitHub-Aufgabe(n) vorbereitet. Bitte pruefen und speichern.',false);
                 }).catch(function(error){
                   githubDraftPreparationFailed=true;
                   updateAiStatus('Aufgabe konnte nicht vorbereitet werden: '+String(error&&error.message||error),true);
