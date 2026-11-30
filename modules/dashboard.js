@@ -443,6 +443,8 @@
     });
 
     wrapper.querySelectorAll('.project-card').forEach(function(card) {
+      var disclosure = card.querySelector('.project-card-disclosure');
+      if (disclosure) disclosure.open = false;
       var panel = card.querySelector('.hosting-live-panel');
       var server = card.querySelector('[data-hosting-server-summary]');
       if (!panel || !server) return;
@@ -533,43 +535,9 @@
         }
       });
 
-      var titleNode = card.querySelector('h3');
-      var title = titleNode ? String(titleNode.textContent || '').trim() : 'Projekt';
-      var timeline = card.querySelector('.project-head-timeline');
-      var scheduleHtml = '';
-      if (timeline) {
-        var timelineClone = timeline.cloneNode(true);
-        var timelineList = timelineClone.querySelector('.project-head-timeline-list');
-        if (timelineList) {
-          var timelineItems = timelineList.querySelectorAll('.project-head-timeline-item');
-          timelineItems.forEach(function(item, index) {
-            if (index > 0) item.remove();
-          });
-        }
-
-        scheduleHtml = '<section class="dashboard-project-schedule-card" aria-label="Timeline '+escapeHtml(title)+'">'
-          +timelineClone.outerHTML
-          +'</section>';
-        if (typeof timeline.remove === 'function') {
-          timeline.remove();
-        } else if (timeline.parentNode) {
-          timeline.parentNode.removeChild(timeline);
-        }
-      }
-
-      var rail = card.querySelector('.project-card-head-rail');
-      if (rail && !rail.children.length) {
-        if (typeof rail.remove === 'function') {
-          rail.remove();
-        } else if (rail.parentNode) {
-          rail.parentNode.removeChild(rail);
-        }
-      }
-
       rows.push(
-        '<div class="dashboard-project-row'+(scheduleHtml ? ' has-schedule' : '')+'">'
+        '<div class="dashboard-project-row">'
           +card.outerHTML
-          +(scheduleHtml ? scheduleHtml : '')
         +'</div>'
       );
     });

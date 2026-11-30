@@ -3940,6 +3940,10 @@ function renderProjectList(){
   var container=byId('project-list');
   if(!container)return;
 
+  var openDetails={};
+  container.querySelectorAll('details[data-project-state-key]').forEach(function(detail){
+    openDetails[detail.getAttribute('data-project-state-key')]=detail.open;
+  });
   var auth=getAuthManager();
   var projects=getVisibleProjects().slice();
   if(projects.length===0){
@@ -3995,12 +3999,26 @@ function renderProjectList(){
     var projectPeriod=[];
     var activityStatus=formatProjectStatusSummary(flow.statusCounts);
     var teamSummary=renderProjectTeamSummary(flow.teamMembers);
+    var headSummary=buildProjectHeadTaskSummary(project);
+    var overviewTask=headSummary.activeTask||headSummary.nextTask;
+    var statusLabels={planning:'Planung',active:'Aktiv',blocked:'Blockiert',done:'Abgeschlossen'};
+    var status=project.blocked?'blocked':String(project.status||'planning').toLowerCase();
     var canResolveProjectBlocker=!(window.DataLayer&&typeof window.DataLayer.canResolveBlocker==='function')||window.DataLayer.canResolveBlocker({
       targetType:'project',
       targetId:project.id
     });
 
     html+='<article class="project-card'+(hasEmployeeWork?' project-card-active-work':'')+'" data-project-id="'+escapeHtml(project.id)+'" data-project-editable="'+(canEdit?'true':'false')+'" data-has-active-work="'+(hasEmployeeWork?'true':'false')+'">';
+    html+='<details class="project-card-disclosure" data-project-state-key="project-card-'+escapeHtml(project.id)+'">';
+    html+='<summary class="project-card-overview">';
+    html+='<span class="project-overview-identity"><strong class="project-overview-title">'+escapeHtml(getProjectTitle(project))+'</strong>'
+      +'<span class="project-overview-status'+(status==='blocked'?' is-blocked':'')+'">'+escapeHtml(statusLabels[status]||status)+'</span></span>';
+    html+='<span class="project-overview-task"><span class="project-overview-label">'+(headSummary.activeTask?'Aktive Aufgabe':'Nächste Aufgabe')+'</span>'
+      +'<span class="project-overview-task-title">'+escapeHtml(overviewTask&&overviewTask.title||'Keine offene Aufgabe')+'</span></span>';
+    html+='<span class="project-overview-progress"><span class="project-overview-label">Fortschritt</span><strong>'+currentProgress+'%</strong>'
+      +'<span class="project-overview-progress-track" aria-hidden="true"><span style="width:'+currentProgress+'%"></span></span></span>';
+    html+='<span class="project-overview-chevron material-symbols-rounded" aria-hidden="true">expand_more</span>';
+    html+='</summary><div class="project-card-expanded">';
     html+='<div class="project-card-head">';
     html+='<div class="project-card-head-main">'+renderProjectStartPlanInline(project,canEdit);
     html+='<p class="text-muted">'+escapeHtml(project.description||'Keine Beschreibung')+'</p>';
@@ -4030,7 +4048,7 @@ function renderProjectList(){
     html+='</details>';
     html+='</div></div>';
 
-    html+='<details class="project-card-sections" data-project-state-key="project-card-sections-'+escapeHtml(project.id)+'">';
+    html+='<details class="project-card-sections" data-project-state-key="project-card-sections-'+escapeHtml(project.id)+'" open>';
     html+='<summary class="project-card-sections-toggle">Projektdetails</summary>';
     html+='<div class="project-card-grid">';
     html+='<div class="project-meta-block project-flow-meta-block">';
@@ -4184,10 +4202,15 @@ function renderProjectList(){
     html+='</details>';
 
     html+=renderInfoHub(project,flow);
+    html+='</div></details>';
     html+='</article>';
   });
 
   container.innerHTML=html;
+  container.querySelectorAll('details[data-project-state-key]').forEach(function(detail){
+    var key=detail.getAttribute('data-project-state-key');
+    if(Object.prototype.hasOwnProperty.call(openDetails,key))detail.open=openDetails[key];
+  });
 }
 
 var projectPageWasActive=false;
@@ -4506,7 +4529,7 @@ function saveProjectPageState(){
   var projectList=byId('project-list');
   var activePage=document.querySelector('.page.active');
   var details=[];
-  var detailEls=document.querySelectorAll('[data-project-state-key]');
+  var detailEls=projectList?projectList.querySelectorAll('[data-project-state-key]'):[];
   detailEls.forEach(function(detail){
     details.push({
       key:detail.getAttribute('data-project-state-key')||'',
@@ -4583,7 +4606,8 @@ function restoreProjectPageState(){
   if(Array.isArray(snapshot.details)){
     snapshot.details.forEach(function(entry){
       if(!entry||!entry.key)return;
-      var detail=document.querySelector('[data-project-state-key="'+String(entry.key).replace(/"/g,'\\\"')+'"]');
+      var list=byId('project-list');
+      var detail=list&&list.querySelector('[data-project-state-key="'+String(entry.key).replace(/"/g,'\\\"')+'"]');
       if(detail){ detail.open=!!entry.open; }
     });
   }
@@ -6729,7 +6753,7 @@ function bindForm(){
   document.addEventListener('toggle',function(evt){
     var target=evt.target;
     if(!target||!target.matches)return;
-    if(target.matches('.project-card-sections, .project-commit-details, .project-infohub')){
+    if(target.matches('.project-card-disclosure, .project-card-sections, .project-commit-details, .project-infohub')&&byId('project-list')&&byId('project-list').contains(target)){
       saveProjectPageState();
     }
   },true);

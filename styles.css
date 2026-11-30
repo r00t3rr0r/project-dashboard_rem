@@ -3097,6 +3097,115 @@ body.projects-modal-open {
   padding: 1rem;
 }
 
+.project-card-overview {
+  display: grid;
+  grid-template-columns: minmax(10rem, 1fr) minmax(10rem, 1.4fr) minmax(5rem, 0.4fr) auto;
+  align-items: center;
+  gap: 1rem;
+  list-style: none;
+  cursor: pointer;
+  border-radius: 0.5rem;
+}
+
+.project-card-overview::-webkit-details-marker {
+  display: none;
+}
+
+.project-card-overview:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 5px;
+}
+
+.project-overview-identity,
+.project-overview-task,
+.project-overview-progress {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.project-overview-title {
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.project-overview-status {
+  color: var(--accent-blue);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.project-overview-status.is-blocked {
+  color: var(--accent-red);
+}
+
+.project-overview-label {
+  color: var(--text-muted);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.project-overview-task-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.85rem;
+}
+
+.project-overview-progress strong {
+  font-size: 0.85rem;
+}
+
+.project-overview-progress-track {
+  height: 0.3rem;
+  overflow: hidden;
+  border-radius: 1rem;
+  background: var(--border-color);
+}
+
+.project-overview-progress-track > span {
+  display: block;
+  height: 100%;
+  background: var(--accent-blue);
+}
+
+.project-overview-chevron {
+  color: var(--text-muted);
+  transition: transform 0.2s ease;
+}
+
+.project-card-disclosure[open] > .project-card-overview .project-overview-chevron {
+  transform: rotate(180deg);
+}
+
+.project-card-expanded {
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border-color);
+}
+
+@container project-card (max-width: 40rem) {
+  .project-card-overview {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.5rem 0.75rem;
+  }
+
+  .project-overview-task {
+    grid-column: 1;
+  }
+
+  .project-overview-progress {
+    grid-column: 1;
+    grid-template-columns: auto auto minmax(3rem, 8rem);
+    align-items: center;
+  }
+
+  .project-overview-chevron {
+    grid-column: 2;
+    grid-row: 1 / 4;
+  }
+}
+
 .project-card-head {
   container-type: inline-size;
   display: flex;
@@ -4584,7 +4693,7 @@ body.light-mode .team-load-done-section button.team-load-done-open:hover {
 }
 
 .project-head-timeline {
-  display: none;
+  display: block;
   border: 1px solid rgba(93, 150, 223, 0.22);
   border-radius: 0.95rem;
   background:

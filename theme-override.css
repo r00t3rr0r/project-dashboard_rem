@@ -2546,10 +2546,6 @@ body.light-mode .nav-menu li a:hover {
   }
 }
 
-.dashboard-project-row > .project-card .project-head-timeline {
-  display: none !important;
-}
-
 .dashboard-project-row > .project-card .project-card-head {
   justify-content: space-between;
 }
