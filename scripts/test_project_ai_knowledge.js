@@ -73,6 +73,9 @@ function harness(provider, tree) {
      window.testSections=buildKnowledgeSections; window.testPrompt=knowledgePrompt;
      window.testBuildKnowledgeContinuationPrompt=buildKnowledgeContinuationPrompt;
      window.testOpenProjectKnowledgeEditor=openProjectKnowledgeEditor;
+     window.testSplitKnowledgeForChat=splitKnowledgeForChat;
+     window.testKnowledgeChatPrompt=knowledgeChatPrompt;
+     window.testParseKnowledgeChatAnswer=parseKnowledgeChatAnswer;
      window[NAMESPACE]={`
   );
   const sandbox={window,document,URL,URLSearchParams,Date,console,TextEncoder,AbortController,
@@ -488,4 +491,130 @@ test('Der Wissenseditor bleibt Nicht-Admins verborgen',()=>{
   h.window.testOpenProjectKnowledgeEditor('p1');
   assert.equal(h.dialogs.length,0);
   assert.match(h.notifications[0],/Nur Administratoren/);
+});
+
+test('Dialogabschnitte bewahren den gesamten Unicode-Inhalt und Quellzeilen',()=>{
+  const h=harness('ollama',{tree:[]});
+  const text=('Überschrift 🧑‍💻\n'+'Fakten und Details\n'.repeat(150)).repeat(3);
+  const chunks=h.window.testSplitKnowledgeForChat(text);
+  assert(chunks.length>1);
+  assert.equal(chunks.map(chunk=>chunk.text).join(''),text);
+  for(const chunk of chunks){
+    assert(Buffer.byteLength(chunk.text,'utf8')<=3000);
+    const before=text.slice(0,text.indexOf(chunk.text));
+    if(text.indexOf(chunk.text)===text.lastIndexOf(chunk.text))assert.equal(chunk.line,1+(before.match(/\n/g)||[]).length);
+  }
+  const answer=h.window.testParseKnowledgeChatAnswer(JSON.stringify({found:true,answer:'Fakt',quotes:['Fakten und Details']}),chunks[0]);
+  assert.equal(answer.quotes[0].line,2);
+  assert.throws(()=>h.window.testParseKnowledgeChatAnswer(JSON.stringify({found:true,answer:'Fakt',quotes:['erfunden']}),chunks[0]),/nicht nachgewiesen/);
+  assert.throws(()=>h.window.testParseKnowledgeChatAnswer(JSON.stringify({found:true,answer:'Fakt',quotes:[]}),chunks[0]),/Quellenangabe/);
+});
+
+test('Dialogbudget berücksichtigt JSON-Escaping und Gesprächskontext',()=>{
+  const h=harness('ollama',{tree:[]});
+  const history=[{frage:'Ä'.repeat(200),antwort:'"'.repeat(400)}];
+  const question='Frage '.repeat(100);
+  const available=8192-2048-1024-Buffer.byteLength(h.window.testKnowledgeChatPrompt(question,history,''),'utf8');
+  const text='"\n\\'.repeat(3000);
+  const chunks=h.window.testSplitKnowledgeForChat(text,available);
+  assert.equal(chunks.map(chunk=>chunk.text).join(''),text);
+  for(const chunk of chunks){
+    const prompt=h.window.testKnowledgeChatPrompt(question,history,chunk.text);
+    assert(Buffer.byteLength(prompt,'utf8')+2048+1024<=8192);
+  }
+});
+
+test('Projektwissen-Dialog belegt Antworten, führt Anschlussfragen und schützt geänderten Editorstand',async()=>{
+  const h=harness('ollama',{tree:[]});
+  const prompts=[];
+  h.window.LocalOllama.generate=async(path,payload)=>{
+    prompts.push(payload.knowledgePrompt);
+    return {markdown:JSON.stringify({found:true,answer:'Die Entscheidung war A.',quotes:['Entscheidung A']})};
+  };
+  h.window.testOpenProjectKnowledgeEditor('p1');
+  const dialog=h.dialogs[0], markdown=dialog.querySelector('[data-knowledge-markdown]');
+  const question=dialog.querySelector('[data-knowledge-chat-question]');
+  const messages=dialog.querySelector('[data-knowledge-chat-messages]');
+  const status=dialog.querySelector('[data-knowledge-chat-status]');
+  const click=action=>dialog.listeners.click({target:{closest:()=>({getAttribute:()=>action})}});
+  markdown.value='# Wissen\nEntscheidung A\n';
+  question.value='Was wurde entschieden?';
+  click('chat-send');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(messages.innerHTML,/Entscheidung A/);
+  assert.match(messages.innerHTML,/Zeile 2/);
+  let selection;
+  markdown.focus=()=>{};
+  markdown.setSelectionRange=(start,end)=>{selection=[start,end];};
+  markdown.scrollIntoView=()=>{};
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>({
+    'data-knowledge-editor-action':'chat-source','data-start':'9','data-length':'14'
+  })[name]})}});
+  assert.deepEqual(selection,[9,23]);
+  assert.match(status.textContent,/Alle 1 Abschnitte/);
+  assert.equal(h.saved.length,0);
+  question.value='Warum?';
+  click('chat-send');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(prompts[1],/Was wurde entschieden/);
+  markdown.value+='Neuer Fakt';
+  question.value='Und jetzt?';
+  click('chat-send');
+  assert.match(status.textContent,/neues Gespräch/);
+  assert.equal(prompts.length,2);
+  click('chat-clear');
+  question.value='Was nun?';
+  click('chat-send');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(prompts.length,3);
+  assert.doesNotMatch(prompts[2],/Was wurde entschieden/);
+});
+
+test('Projektwissen-Dialog prüft alle Abschnitte und verknüpft belegte Quellen',async()=>{
+  const h=harness('ollama',{tree:[]});
+  const requests=[];
+  h.window.LocalOllama.generate=async(path,payload)=>{
+    requests.push(payload.knowledgePrompt);
+    const data=JSON.parse(payload.knowledgePrompt.slice(payload.knowledgePrompt.indexOf('\n{')+1));
+    const both=data.ausschnitt.includes('Entscheidung A')&&data.ausschnitt.includes('Grund B');
+    const quote=both?['Entscheidung A','Grund B']:data.ausschnitt.includes('Entscheidung A')?['Entscheidung A']:['Grund B'];
+    return {markdown:JSON.stringify({found:true,answer:both?'A hängt mit B zusammen.':'Fundstelle',quotes:quote})};
+  };
+  h.window.testOpenProjectKnowledgeEditor('p1');
+  const dialog=h.dialogs[0], markdown=dialog.querySelector('[data-knowledge-markdown]');
+  markdown.value='Entscheidung A\n'+'x'.repeat(2800)+'\n'+'y'.repeat(400)+' Grund B';
+  dialog.querySelector('[data-knowledge-chat-question]').value='Warum A?';
+  dialog.listeners.click({target:{closest:()=>({getAttribute:()=> 'chat-send'})}});
+  await new Promise(resolve=>setImmediate(resolve));
+  const html=dialog.querySelector('[data-knowledge-chat-messages]').innerHTML;
+  assert.equal(requests.length,3);
+  assert.match(html,/A hängt mit B zusammen/);
+  assert.match(html,/Zeile 3/);
+  assert.match(html,/Im Editor anzeigen/);
+  assert(requests.every(prompt=>Buffer.byteLength(prompt,'utf8')+2048+1024<=8192));
+});
+
+test('Projektwissen-Dialog verwirft unbelegte und abgebrochene Antworten',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.window.testOpenProjectKnowledgeEditor('p1');
+  const dialog=h.dialogs[0], markdown=dialog.querySelector('[data-knowledge-markdown]');
+  const question=dialog.querySelector('[data-knowledge-chat-question]');
+  const messages=dialog.querySelector('[data-knowledge-chat-messages]');
+  const status=dialog.querySelector('[data-knowledge-chat-status]');
+  const click=action=>dialog.listeners.click({target:{closest:()=>({getAttribute:()=>action})}});
+  markdown.value='Nur dieser Fakt.'; question.value='Was ist bekannt?';
+  h.window.LocalOllama.generate=async()=>({markdown:JSON.stringify({found:true,answer:'Falsch',quotes:['Erfunden']})});
+  click('chat-send');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(status.textContent,/nicht nachgewiesen/);
+  assert.doesNotMatch(messages.innerHTML,/Falsch/);
+  let finish;
+  h.window.LocalOllama.generate=()=>new Promise(resolve=>{finish=resolve;});
+  click('chat-send');
+  await new Promise(resolve=>setImmediate(resolve));
+  click('chat-stop');
+  finish({markdown:JSON.stringify({found:true,answer:'Fakt',quotes:['Nur dieser Fakt.']})});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(status.textContent,/Abgebrochen/);
+  assert.doesNotMatch(messages.innerHTML,/Fakt/);
 });

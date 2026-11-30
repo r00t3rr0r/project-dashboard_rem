@@ -6051,6 +6051,32 @@ body.light-mode .team-load-done-section button.team-load-done-open:hover {
 .kw-field input, .kw-field textarea { width: 100%; box-sizing: border-box; }
 .kw-wide { width: 100%; justify-content: center; }
 .kw-main { display: grid; gap: 0.75rem; min-width: 0; }
+.kw-chat {
+  display: grid; gap: 0.75rem; min-width: 0; padding: 1rem;
+  border: 1px solid var(--border-color); border-radius: 0.75rem;
+  background: var(--bg-secondary);
+}
+.kw-chat-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; }
+.kw-chat-header h3 { margin: 0; font-size: 1rem; }
+.kw-chat-header p, .kw-chat-notice { margin: 0.35rem 0 0; color: var(--text-secondary); font-size: 0.8rem; }
+.kw-chat-messages { display: grid; gap: 0.85rem; max-height: 24rem; overflow-y: auto; overflow-wrap: anywhere; }
+.kw-chat-turn { display: grid; gap: 0.5rem; }
+.kw-chat-question, .kw-chat-answer {
+  margin: 0; padding: 0.75rem; border: 1px solid var(--border-color);
+  border-radius: 0.65rem; background: var(--bg-card); white-space: pre-wrap;
+}
+.kw-chat-question { border-left: 3px solid var(--accent-blue); }
+.kw-chat-answer { border-left: 3px solid var(--accent-purple); }
+.kw-chat-result p, .kw-chat-answer > p { margin: 0.45rem 0; }
+.kw-chat-result details { font-size: 0.85rem; }
+.kw-chat-result summary { cursor: pointer; color: var(--accent-blue); }
+.kw-chat-result blockquote {
+  margin: 0.5rem 0; padding: 0.5rem 0.75rem; border-left: 2px solid var(--accent-blue);
+  background: var(--bg-secondary); white-space: pre-wrap;
+}
+.kw-chat-result blockquote small { color: var(--text-muted); }
+.kw-chat-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+.kw-chat-actions span { color: var(--text-secondary); font-size: 0.8rem; }
 .kw-main textarea[data-knowledge-markdown] {
   min-height: min(52vh, 34rem);
   font-family: var(--font-mono, monospace); line-height: 1.55; resize: vertical;
@@ -6085,6 +6111,7 @@ body.light-mode .team-load-done-section button.team-load-done-open:hover {
 }
 
 @media (max-width: 600px) {
+  .kw-chat-header { flex-direction: column; }
   .project-knowledge-grid {
     grid-template-columns: minmax(0, 1fr);
   }
