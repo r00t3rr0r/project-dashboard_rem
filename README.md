@@ -368,7 +368,7 @@ Die Datei enthält den vollständigen Dateibaum, den Commit und Hinweise auf nic
 
 ### Projektwissen und Hosting
 
-Auf dem Dashboard und der Projektseite zeigt jede Projektkarte bereits geschlossen Titel, Beschreibung, Planung, Aufgabenübersicht, Ansprechpartner und Fortschritt sowie gegebenenfalls Branches und GitHub-Matrix. „Weitere Informationen anzeigen“ öffnet die zugehörigen Funktionen und die Timeline; der Bereich „Projektdetails“ ist zunächst geschlossen und lässt sich separat aufklappen. Das Dashboard bleibt dabei eine Leseansicht, Änderungen erfolgen auf der Projektseite.
+Auf dem Dashboard und der Projektseite zeigt jede Projektkarte bereits geschlossen Titel, Beschreibung, Planung, Aufgabenübersicht, Ansprechpartner, Fortschritt und Termine samt Wochenkalender sowie gegebenenfalls Branches und GitHub-Matrix. Bei genügend Platz stehen die Termine neben der Projektübersicht, sonst darunter. „Weitere Informationen anzeigen“ öffnet die zugehörigen Funktionen; der Bereich „Projektdetails“ ist zunächst geschlossen und lässt sich separat aufklappen. Das Dashboard bleibt dabei eine Leseansicht, Änderungen erfolgen auf der Projektseite.
 
 In den Projektdetails sind Planung, Bewertung und Team sowie Umfang, Fristen, Aufwand und Aufgabenstatus getrennt gruppiert. Die Aufgabenliste lässt sich darunter öffnen; Aufgaben, Termine, Meilensteine und Fristen verwenden die entsprechenden Farben des Teamkalenders.
 

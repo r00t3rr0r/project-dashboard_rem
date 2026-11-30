@@ -3995,6 +3995,7 @@ function renderProjectList(){
     });
 
     html+='<article class="project-card'+(hasEmployeeWork?' project-card-active-work':'')+'" data-project-id="'+escapeHtml(project.id)+'" data-project-editable="'+(canEdit?'true':'false')+'" data-has-active-work="'+(hasEmployeeWork?'true':'false')+'">';
+    html+='<div class="project-card-visible-layout">';
     html+='<div class="project-card-head-main project-card-visible">';
     html+=renderProjectStartPlanInline(project,canEdit);
     html+='<span class="project-overview-status'+(status==='blocked'?' is-blocked':'')+'">Status: '+escapeHtml(statusLabels[status]||status)+'</span>';
@@ -4003,7 +4004,7 @@ function renderProjectList(){
       html+='<p class="project-active-work-note">Mitarbeiter arbeitet aktuell an einer Aufgabe.</p>';
     }
     html+=renderProjectCardHeadSummary(project);
-    html+='</div>';
+    html+='</div>'+renderProjectCardHeadTimeline(project)+'</div>';
     html+='<details class="project-card-disclosure" data-project-state-key="project-card-'+escapeHtml(project.id)+'">';
     html+='<summary class="project-card-overview" aria-label="Weitere Informationen zu '+escapeHtml(getProjectTitle(project))+'">';
     html+='<span class="project-overview-open-label">Weitere Informationen anzeigen</span><span class="project-overview-close-label">Weitere Informationen ausblenden</span>';
@@ -4012,9 +4013,6 @@ function renderProjectList(){
     html+='<div class="project-card-head">';
     html+='<div class="project-card-head-main">';
     html+=renderProjectHeadResources(project,flow,canEdit);
-    html+='</div>';
-    html+='<div class="project-card-head-rail">';
-    html+=renderProjectCardHeadTimeline(project);
     html+='</div>';
     html+='<div class="project-card-head-actions">';
     html+='<details class="project-card-menu">';

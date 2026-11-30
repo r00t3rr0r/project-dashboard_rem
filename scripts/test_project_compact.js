@@ -4,7 +4,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const {test} = require('node:test');
 
-function harness(projects, tasks) {
+function harness(projects, tasks, events = []) {
   const list = {
     html: '',
     details: [],
@@ -32,8 +32,10 @@ function harness(projects, tasks) {
   const window = {
     location: {origin: 'http://localhost'},
     localStorage: {getItem() { return null; }},
+    CalendarModule: {getTimelineEventMeta: () => ({color: 'var(--accent-blue)'})},
     DataLayer: {
       getProjects: () => projects, getTasks: () => tasks, getEvents: () => [],
+      getCalendarEvents: () => events,
       getReleases: () => [], getEmployees: () => [],
       isTaskLinkedToProject: (task, id) => task.projectId === id
     }
@@ -85,6 +87,22 @@ test('collapsed project exposes the title, description, task summary, contact, p
   }
   assert.doesNotMatch(expanded, /project-card-head-summary|project-card-head-titlebar/);
   assert.match(expanded, /Weitere Informationen anzeigen/);
+});
+
+test('each collapsed project shows its own timeline and interactive weekly calendar once', () => {
+  const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+  const h = harness([{id: 'one', title: 'Alpha'}, {id: 'two', title: 'Beta'}], [], [
+    {projectId: 'one', title: 'Alpha Termin', type: 'meeting', date: tomorrow}
+  ]);
+  h.render();
+  const cards = h.list.html.split('<article class="project-card').slice(1);
+  const [firstVisible, firstExpanded] = cards[0].split('<details class="project-card-disclosure"');
+  const [secondVisible] = cards[1].split('<details class="project-card-disclosure"');
+  assert.match(firstVisible, /Termine & Meilensteine[\s\S]*Alpha Termin[\s\S]*Wochenkalender/);
+  assert.match(firstVisible, /<details class="project-head-timeline-week-day/);
+  assert.doesNotMatch(firstExpanded, /<aside class="project-head-timeline"/);
+  assert.match(secondVisible, /Keine Termine oder Meilensteine geplant/);
+  assert.doesNotMatch(secondVisible, /Alpha Termin/);
 });
 
 test('project details group counts, status and effort without losing the task action', () => {

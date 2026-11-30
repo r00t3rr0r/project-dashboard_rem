@@ -3097,8 +3097,30 @@ body.projects-modal-open {
   padding: 1rem;
 }
 
-.project-card-visible {
+.project-card-visible-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.8rem;
   margin-bottom: 0.8rem;
+  align-items: start;
+}
+
+.project-card-visible-layout > .project-head-timeline {
+  min-width: 0;
+}
+
+.project-card-visible-layout > .project-card-head-main {
+  grid-column: auto;
+  grid-row: auto;
+}
+
+@container project-card (min-width: 56rem) {
+  .project-card-visible-layout {
+    grid-template-columns: minmax(0, 1fr) minmax(19rem, 22rem);
+  }
+}
+
+.project-card-visible {
   overflow-wrap: anywhere;
 }
 
