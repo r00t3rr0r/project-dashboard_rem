@@ -90,7 +90,7 @@ test('projects get legend colors by position and legend keys filter graph rows o
   assert.match(rows[0].children[0].innerHTML,/is-project" style="--entity-color:var\(--accent-blue\)"[^>]*>Projekt &lt;Atlas&gt;/);
   assert.match(rows.find(r=>/Projekt Beta/.test(r.children[0].innerHTML)).children[0].innerHTML,/--entity-color:var\(--accent-red\)/);
   const legend=()=>list.children.find(c=>c.className==='calendar-gitgraph-wrap').children[0];
-  const key=k=>legend().children.find(c=>c.dataset&&c.dataset.filterKey===k);
+  const key=k=>findAll(legend(),c=>c.dataset&&c.dataset.filterKey===k)[0];
   assert.match(key('project:p1').innerHTML,/key-count">2</);
   try { key('project:p1').listeners.click(); } catch (e) { /* renderCalendar needs the full DOM */ }
   list.children=[];
@@ -104,6 +104,62 @@ test('projects get legend colors by position and legend keys filter graph rows o
   api.renderActivityList(month,entries);
   assert.equal(graphBodies(list).length,2);
   assert.doesNotMatch(graphBodies(list).map(r=>r.children[2].innerHTML).join(''),/Erledigt/);
+});
+
+function findAll(node,pred,out=[]) {
+  (node.children||[]).forEach(child=>{ if(pred(child)) out.push(child); findAll(child,pred,out); });
+  return out;
+}
+
+function click(node,type='click') {
+  try { node.listeners[type](); } catch (e) { /* renderCalendar needs the full DOM; filter state is already updated */ }
+}
+
+test('legend quick filters hide everything, restore all projects and filter by employee',()=>{
+  const {api,list}=harness();
+  const month=new Date(2020,0,1);
+  const entries=[{...activity('p1'),assigneeIds:['alice']},{...activity('p2'),assigneeIds:['bob']},{...activity('p1'),assigneeIds:['alice','bob'],type:'completed'}];
+  const render=()=>{ list.children=[]; api.renderActivityList(month,entries); return list.children.find(c=>c.className==='calendar-gitgraph-wrap'); };
+  const quick=(wrap,label)=>findAll(wrap.children[0],c=>c.className==='calendar-gitgraph-quick'&&c.innerHTML.includes(label))[0];
+  const select=wrap=>findAll(wrap.children[0],c=>c.className==='calendar-gitgraph-employee-select')[0];
+
+  let wrap=render();
+  assert.match(select(wrap).innerHTML,/>Nur Alice</);
+  select(wrap).value='employee:bob';
+  click(select(wrap),'change');
+  wrap=render();
+  // Gemeinsame Eintraege bleiben sichtbar, solange ein beteiligter Mitarbeiter eingeblendet ist
+  assert.equal(graphBodies(list).length,2);
+  assert.equal(select(wrap).value,'employee:bob');
+  assert.ok(graphBodies(list).every(r=>/Bob/.test(r.children[0].innerHTML)));
+
+  click(findAll(wrap.children[0],c=>c.dataset&&c.dataset.filterKey==='project:p2')[0]);
+  wrap=render();
+  assert.equal(graphBodies(list).length,1);
+  click(quick(wrap,'Alle Projekte'));
+  wrap=render();
+  assert.equal(graphBodies(list).length,2);
+
+  click(quick(wrap,'Alle ausblenden'));
+  wrap=render();
+  assert.equal(graphBodies(list).length,0);
+  assert.equal(wrap.children[1].textContent,'Keine Eintraege fuer die gewaehlten Legendenfilter.');
+  assert.match(wrap.children[0].children[0].children[0].innerHTML,/ausgeblendet/);
+  click(quick(wrap,'Alle anzeigen'));
+  render();
+  assert.equal(graphBodies(list).length,3);
+});
+
+test('legend section collapses and expands without re-rendering',()=>{
+  const {api,list}=harness();
+  api.renderActivityList(new Date(2020,0,1),[activity('p1')]);
+  const legend=list.children.find(c=>c.className==='calendar-gitgraph-wrap').children[0];
+  const toggled=[];
+  legend.classList.toggle=(cls,state)=>toggled.push([cls,state]);
+  const toggle=legend.children[0].children[0];
+  toggle.listeners.click();
+  toggle.listeners.click();
+  assert.deepEqual(toggled,[['is-collapsed',true],['is-collapsed',false]]);
 });
 
 test('unchanged workflow data reuses the cached graph node',()=>{

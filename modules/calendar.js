@@ -2132,6 +2132,17 @@
   var GRAPH_ENTITY_COLORS = ['var(--accent-blue)', 'var(--accent-red)', 'var(--accent-green)', 'var(--accent-purple)', 'var(--accent-cyan, #22b8cf)', 'var(--accent-yellow)'];
   var GRAPH_TYPE_ORDER = ['created', 'started', 'progress', 'status-change', 'reassigned', 'updated', 'completed'];
   var graphHiddenKeys = new Set();
+  var graphLegendCollapsed = false;
+
+  // Mitarbeiter: Eintrag bleibt sichtbar, solange mindestens ein beteiligter Mitarbeiter eingeblendet ist
+  function isGraphRowHidden(row) {
+    var employeeKeys = [];
+    var hidden = row.filters.some(function (key) {
+      if (key.indexOf('employee:') === 0) { employeeKeys.push(key); return false; }
+      return graphHiddenKeys.has(key);
+    });
+    return hidden || (employeeKeys.length > 0 && employeeKeys.every(function (key) { return graphHiddenKeys.has(key); }));
+  }
 
   function graphEntityColor(key) {
     var str = String(key || '');
@@ -2241,7 +2252,7 @@
             var commitPid = item.projectId || '';
             rows.push({
               laneArgs: [event.taskId, item.projectId], color: getActivityTypeMeta('github-commit').color, commit: true,
-              filters: ['kind:commit', 'project:' + commitPid],
+              filters: ['kind:commit', 'project:' + commitPid, 'employee:' + (event.commitEmployeeId || '')],
               title: String(event.title || 'GitHub-Commit').replace(/^GitHub-Commit:\s*/, ''),
               badge: 'Commit', meta: graphMetaParts(event.startTime, event.commitEmployeeId ? [event.commitEmployeeId] : [], item.projectId, ''),
               labels: getGraphTaskLabels(commitTask),
@@ -2255,7 +2266,8 @@
         var total = clampProgress(item.progress);
         rows.push({
           laneArgs: [item.taskId, item.projectId, item.taskTitle], color: typeMeta.color,
-          filters: ['kind:activity', 'type:' + (item.type || 'updated'), 'project:' + (item.projectId || '')],
+          filters: ['kind:activity', 'type:' + (item.type || 'updated'), 'project:' + (item.projectId || '')]
+            .concat(ids.length ? ids.map(function (id) { return 'employee:' + id; }) : ['employee:']),
           title: item.taskTitle || 'Aufgabe', badge: typeMeta.label,
           meta: graphMetaParts(item.calendarTime || getDisplayTime(item.updatedAt), ids, item.projectId, getTaskStatusLabel(item.status)),
           labels: getGraphTaskLabels(item.taskId ? getTasks().find(function (t) { return String(t.id) === String(item.taskId); }) : null),
@@ -2269,9 +2281,7 @@
     rows.forEach(function (row) {
       if (!row.head) row.filters.forEach(function (key) { stats[key] = (stats[key] || 0) + 1; });
     });
-    var visibleRows = rows.filter(function (row) {
-      return row.head || !row.filters.some(function (key) { return graphHiddenKeys.has(key); });
-    });
+    var visibleRows = rows.filter(function (row) { return row.head || !isGraphRowHidden(row); });
     // Tageskoepfe ohne sichtbare Eintraege entfallen
     rows = visibleRows.filter(function (row, i) { return !row.head || (visibleRows[i + 1] && !visibleRows[i + 1].head); });
     rows.forEach(function (row) {
@@ -2387,12 +2397,67 @@
 
   var workflowGraphCache = null;
 
+  function sortedGraphKeys(stats, prefix, nameFor) {
+    var keys = Object.keys(stats).filter(function (key) { return key.indexOf(prefix) === 0; });
+    graphHiddenKeys.forEach(function (key) { if (key.indexOf(prefix) === 0 && keys.indexOf(key) < 0) keys.push(key); });
+    return keys.sort(function (a, b) {
+      var an = a === prefix ? '\uffff' : nameFor(a.slice(prefix.length));
+      var bn = b === prefix ? '\uffff' : nameFor(b.slice(prefix.length));
+      return String(an).localeCompare(String(bn));
+    });
+  }
+
   function buildGraphLegend(stats) {
     stats = stats || {};
     var legend = document.createElement('div');
-    legend.className = 'calendar-gitgraph-legend';
+    legend.className = 'calendar-gitgraph-legend' + (graphLegendCollapsed ? ' is-collapsed' : '');
+    var allFilterKeys = [];
 
-    function addFilterKey(key, label, demoHtml, color) {
+    function applyFilter() { renderCalendar(currentViewDate); }
+
+    var header = document.createElement('div');
+    header.className = 'calendar-gitgraph-legend-header';
+    var toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'calendar-gitgraph-legend-toggle';
+    toggle.setAttribute('aria-expanded', graphLegendCollapsed ? 'false' : 'true');
+    toggle.innerHTML = '<span class="material-symbols-rounded" aria-hidden="true">expand_more</span><span>Legende &amp; Filter</span>' +
+      (graphHiddenKeys.size ? '<span class="calendar-gitgraph-legend-badge" title="Ausgeblendete Keys">' + graphHiddenKeys.size + ' ausgeblendet</span>' : '');
+    toggle.addEventListener('click', function () {
+      graphLegendCollapsed = !graphLegendCollapsed;
+      legend.classList.toggle('is-collapsed', graphLegendCollapsed);
+      toggle.setAttribute('aria-expanded', graphLegendCollapsed ? 'false' : 'true');
+    });
+    header.appendChild(toggle);
+    legend.appendChild(header);
+
+    var body = document.createElement('div');
+    body.className = 'calendar-gitgraph-legend-body';
+    legend.appendChild(body);
+
+    function addGroup(title) {
+      var group = document.createElement('div');
+      group.className = 'calendar-gitgraph-legend-group';
+      var heading = document.createElement('span');
+      heading.className = 'calendar-gitgraph-legend-group-title';
+      heading.textContent = title;
+      group.appendChild(heading);
+      body.appendChild(group);
+      return group;
+    }
+
+    function addQuickButton(parent, label, icon, onClick, disabled) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'calendar-gitgraph-quick';
+      btn.innerHTML = '<span class="material-symbols-rounded" aria-hidden="true">' + icon + '</span>' + escapeHtml(label);
+      if (disabled) btn.disabled = true;
+      btn.addEventListener('click', onClick);
+      parent.appendChild(btn);
+    }
+
+    function addFilterKey(parent, key, label, demoHtml, color) {
+      allFilterKeys.push(key);
       var isActive = !graphHiddenKeys.has(key);
       var btn = document.createElement('button');
       btn.type = 'button';
@@ -2405,20 +2470,23 @@
       btn.addEventListener('click', function () {
         if (graphHiddenKeys.has(key)) graphHiddenKeys.delete(key);
         else graphHiddenKeys.add(key);
-        renderCalendar(currentViewDate);
+        applyFilter();
       });
-      legend.appendChild(btn);
+      parent.appendChild(btn);
     }
 
-    function addStaticKey(html) {
+    function addStaticKey(parent, html) {
       var span = document.createElement('span');
       span.className = 'calendar-gitgraph-key';
       span.innerHTML = html;
-      legend.appendChild(span);
+      parent.appendChild(span);
     }
 
-    addFilterKey('kind:activity', 'Aktivitaet', '<i class="calendar-gitgraph-node-demo"></i>', 'var(--accent-blue)');
-    addFilterKey('kind:commit', 'Commit', '<i class="calendar-gitgraph-node-demo is-commit"></i>', 'var(--accent-green)');
+    var quick = addGroup('Schnellfilter');
+
+    var typeGroup = addGroup('Eintraege');
+    addFilterKey(typeGroup, 'kind:activity', 'Aktivitaet', '<i class="calendar-gitgraph-node-demo"></i>', 'var(--accent-blue)');
+    addFilterKey(typeGroup, 'kind:commit', 'Commit', '<i class="calendar-gitgraph-node-demo is-commit"></i>', 'var(--accent-green)');
     var types = GRAPH_TYPE_ORDER.slice();
     Object.keys(stats).forEach(function (key) {
       var type = key.indexOf('type:') === 0 ? key.slice(5) : null;
@@ -2428,39 +2496,65 @@
       var key = 'type:' + type;
       if (!stats[key] && !graphHiddenKeys.has(key) && ['created', 'started', 'progress', 'completed'].indexOf(type) < 0) return;
       var meta = getActivityTypeMeta(type);
-      addFilterKey(key, meta.label, '<i class="calendar-gitgraph-node-demo" style="--node-color:' + meta.color + '"></i>', meta.color);
+      addFilterKey(typeGroup, key, meta.label, '<i class="calendar-gitgraph-node-demo" style="--node-color:' + meta.color + '"></i>', meta.color);
     });
 
-    var projectKeys = Object.keys(stats).filter(function (key) { return key.indexOf('project:') === 0; });
-    graphHiddenKeys.forEach(function (key) { if (key.indexOf('project:') === 0 && projectKeys.indexOf(key) < 0) projectKeys.push(key); });
-    projectKeys.sort(function (a, b) {
-      var an = a === 'project:' ? '\uffff' : getProjectLabel(a.slice(8), 'Unbekanntes Projekt');
-      var bn = b === 'project:' ? '\uffff' : getProjectLabel(b.slice(8), 'Unbekanntes Projekt');
-      return String(an).localeCompare(String(bn));
-    }).forEach(function (key) {
+    var projectGroup = addGroup('Projekte');
+    var projectKeys = sortedGraphKeys(stats, 'project:', function (id) { return getProjectLabel(id, 'Unbekanntes Projekt'); });
+    projectKeys.forEach(function (key) {
       var pid = key.slice(8);
-      var name = pid ? getProjectLabel(pid, 'Unbekanntes Projekt') : 'Ohne Projekt';
       var color = getGraphProjectColor(pid);
-      addFilterKey(key, name, '<i class="calendar-gitgraph-project-demo" style="--entity-color:' + color + '"></i>', color);
+      addFilterKey(projectGroup, key, pid ? getProjectLabel(pid, 'Unbekanntes Projekt') : 'Ohne Projekt', '<i class="calendar-gitgraph-project-demo" style="--entity-color:' + color + '"></i>', color);
     });
 
-    if (graphHiddenKeys.size) {
-      var reset = document.createElement('button');
-      reset.type = 'button';
-      reset.className = 'calendar-legend-reset';
-      reset.textContent = 'Alle anzeigen';
-      reset.addEventListener('click', function () {
-        graphHiddenKeys.clear();
-        renderCalendar(currentViewDate);
-      });
-      legend.appendChild(reset);
-    }
+    var employeeGroup = addGroup('Mitarbeiter');
+    var employeeKeys = sortedGraphKeys(stats, 'employee:', getEmployeeName);
+    employeeKeys.forEach(function (key) {
+      var eid = key.slice(9);
+      var color = eid ? graphEntityColor('emp-' + eid) : 'var(--text-muted)';
+      addFilterKey(employeeGroup, key, eid ? getEmployeeName(eid) : 'Nicht zugewiesen', '<i class="calendar-gitgraph-employee-demo" style="--entity-color:' + color + '"></i>', color);
+    });
 
-    addStaticKey('<i class="calendar-gitgraph-lane-demo"></i> Spur');
-    addStaticKey('<span class="calendar-gitgraph-entity is-employee" style="--entity-color:var(--accent-blue)">Mitarbeiter</span>');
-    addStaticKey('<span class="calendar-gitgraph-label" style="--label-color:var(--accent-green)">Label</span>');
-    addStaticKey('<span class="calendar-gitgraph-progress calendar-gitgraph-progress-demo"><span></span></span> Fortschrittsbalken');
-    addStaticKey('Neueste oben &middot; Spur = laufende Aufgabe &middot; Klick auf Key = filtern');
+    addQuickButton(quick, 'Alle anzeigen', 'visibility', function () {
+      graphHiddenKeys.clear();
+      applyFilter();
+    }, !graphHiddenKeys.size);
+    addQuickButton(quick, 'Alle ausblenden', 'visibility_off', function () {
+      allFilterKeys.forEach(function (key) { graphHiddenKeys.add(key); });
+      applyFilter();
+    }, allFilterKeys.every(function (key) { return graphHiddenKeys.has(key); }));
+    addQuickButton(quick, 'Alle Projekte', 'folder_open', function () {
+      Array.from(graphHiddenKeys).forEach(function (key) { if (key.indexOf('project:') === 0) graphHiddenKeys.delete(key); });
+      applyFilter();
+    }, !projectKeys.some(function (key) { return graphHiddenKeys.has(key); }));
+
+    var visibleEmployees = employeeKeys.filter(function (key) { return !graphHiddenKeys.has(key); });
+    var selectedEmployeeKey = visibleEmployees.length === 1 && employeeKeys.length > 1 ? visibleEmployees[0] : '';
+    var select = document.createElement('select');
+    select.className = 'calendar-gitgraph-employee-select';
+    select.setAttribute('aria-label', 'Nach Mitarbeiter filtern');
+    select.innerHTML = '<option value="">Alle Mitarbeiter</option>' + employeeKeys.map(function (key) {
+      var eid = key.slice(9);
+      return '<option value="' + escapeHtml(key) + '"' + (key === selectedEmployeeKey ? ' selected' : '') + '>Nur ' + escapeHtml(eid ? getEmployeeName(eid) : 'Nicht zugewiesen') + '</option>';
+    }).join('');
+    select.value = selectedEmployeeKey;
+    select.addEventListener('change', function () {
+      var chosen = select.value;
+      Array.from(graphHiddenKeys).forEach(function (key) { if (key.indexOf('employee:') === 0) graphHiddenKeys.delete(key); });
+      if (chosen) employeeKeys.forEach(function (key) { if (key !== chosen) graphHiddenKeys.add(key); });
+      applyFilter();
+    });
+    var selectWrap = document.createElement('label');
+    selectWrap.className = 'calendar-gitgraph-quick-select';
+    selectWrap.innerHTML = '<span class="material-symbols-rounded" aria-hidden="true">person_search</span>';
+    selectWrap.appendChild(select);
+    quick.appendChild(selectWrap);
+
+    var info = addGroup('Darstellung');
+    addStaticKey(info, '<i class="calendar-gitgraph-lane-demo"></i> Spur');
+    addStaticKey(info, '<span class="calendar-gitgraph-label" style="--label-color:var(--accent-green)">Label</span>');
+    addStaticKey(info, '<span class="calendar-gitgraph-progress calendar-gitgraph-progress-demo"><span></span></span> Fortschrittsbalken');
+    addStaticKey(info, 'Neueste oben &middot; Klick auf Key = filtern');
     return legend;
   }
 
