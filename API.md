@@ -386,7 +386,11 @@ gemeinsame Fachbegriffe enthalten (etwa "Graph" und "Graphansicht"), werden
 dafuer vorab ohne KI als Kandidaten markiert; die KI prueft diese Hinweise
 anhand der Commit-Inhalte. Die KI erstellt
 pro Thema einen zusammenfassenden Titel und eine Beschreibung auf Deutsch und
-Englisch. Die Vorschau zeigt die vorgeschlagene Zuordnung; Themen koennen
+Englisch. Ist der Titel zu knapp (weniger als vier Woerter; Bindestrich-Komposita
+wie "Kalender-Graph-Legende" zaehlen nach ihren Teilen) oder liefert die KI
+mehrere Eintraege, wird einmal mit dem konkreten Ablehnungsgrund nachgefragt.
+Bleibt der Titel danach knapp, wird er mit einem Hinweis uebernommen statt die
+Gruppierung abzubrechen. Die Vorschau zeigt die vorgeschlagene Zuordnung; Themen koennen
 abgewaehlt und Zusammenfassungen sowie Commit-Uebersetzungen bearbeitet werden.
 Eine falsche Zuordnung kann durch eine andere Commit-Auswahl und erneute
 Ausfuehrung korrigiert werden. Fuer Commits ohne eindeutiges Thema, etwa bei

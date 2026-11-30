@@ -303,6 +303,38 @@ test('retries short task titles and accepts a descriptive correction',async()=>{
   assert.equal(groups[0].titleEn,'Improved security checks for API access');
 });
 
+test('summary titles count hyphenated German compounds and keep a short complete title instead of aborting',async()=>{
+  const commits=[{sha:'a'.repeat(40),message:'Graph legend',title:'Graph-Legende'},{sha:'b'.repeat(40),message:'Graph colors',title:'Graph-Farben'}];
+  async function run(answers){
+    const h=makeHarness(),prompts=[],messages=[];
+    h.window.LocalOllama.generate=async(_path,payload)=>{
+      const data=JSON.parse(payload.draftInput);
+      if(data.commits)return {draft:{taskSuggestions:data.commits.map(c=>({note:c.id,titleDe:'Graph',titleEn:'new:graph'}))}};
+      if(data.labelTopics)return {draft:{taskSuggestions:aiSuggestions(payload)}};
+      prompts.push(payload.promptConfig.prompt);
+      return {draft:{taskSuggestions:answers[prompts.length-1]}};
+    };
+    const groups=await h.api.groupCommitTopics(h.project,commits,message=>messages.push(message));
+    return {group:groups[0],prompts,messages};
+  }
+  const compound={titleDe:'Kalender-Graph-Legende überarbeitet',titleEn:'Calendar graph legend reworked',descriptionDe:'Graph',descriptionEn:'Graph'};
+  let result=await run([[compound]]);
+  assert.equal(result.prompts.length,1);
+  assert.equal(result.group.title,compound.titleDe);
+
+  const short={titleDe:'Kalender-Graph',titleEn:'Graph',descriptionDe:'Graph überarbeitet',descriptionEn:'Graph reworked'};
+  result=await run([[compound,short],[short]]);
+  assert.equal(result.prompts.length,2);
+  assert.match(result.prompts[1],/rejected: 2 entries were returned instead of one/);
+  assert.equal(result.group.title,compound.titleDe);
+
+  result=await run([[short],[short]]);
+  assert.match(result.prompts[1],/"Kalender-Graph" \/ "Graph" have fewer than 4 words/);
+  assert.equal(result.group.title,'Kalender-Graph');
+  assert.equal(result.group.commits.length,2);
+  assert(result.messages.some(message=>message.includes('bleibt knapp')&&message.includes('Vorschau')));
+});
+
 test('cached translations survive a failed grouping and an unknown topic imports as one commit task',async()=>{
   const h=makeHarness(),sha='a'.repeat(40),message='Fix AI configuration';
   h.window.localStorage={};
