@@ -120,7 +120,7 @@ test('reconciles early single commits with later related topics and labels the r
   assert.equal(new Set(groups.flatMap(group=>Array.from(group.commits,c=>c.sha))).size,6);
 });
 
-test('ignores ambiguous, forward and unknown reconciliation targets without losing commits',async()=>{
+test('merges forward reconciliation targets and ignores ambiguous or unknown targets without losing commits',async()=>{
   const h=makeHarness();
   const commits=Array.from({length:4},(_,i)=>({sha:String(i+1).repeat(40),message:'Commit '+i,title:'Titel '+i,titleEn:'Title',descriptionDe:'Beschreibung',descriptionEn:'Description'}));
   h.window.LocalOllama.generate=async(_path,payload)=>{
@@ -135,9 +135,53 @@ test('ignores ambiguous, forward and unknown reconciliation targets without losi
     return {draft:{taskSuggestions:aiSuggestions(payload)}};
   };
   const groups=await h.api.groupCommitTopics(h.project,commits);
-  assert.equal(groups.length,4);
-  assert(groups.every(group=>group.standalone&&group.commits.length===1));
-  assert.equal(new Set(groups.map(group=>group.commits[0].sha)).size,4);
+  assert.equal(groups.length,3);
+  assert.deepEqual(Array.from(groups[0].commits,c=>c.sha),[commits[0].sha,commits[1].sha]);
+  assert.equal(groups[0].standalone,false);
+  assert(groups.slice(1).every(group=>group.standalone&&group.commits.length===1));
+  assert.equal(groups.reduce((sum,group)=>sum+group.commits.length,0),4);
+});
+
+test('later commits can join a single-commit topic from an earlier batch',async()=>{
+  const h=makeHarness();
+  const commits=Array.from({length:17},(_,i)=>({sha:i.toString(16).padStart(2,'0').repeat(20),message:i%8===0?'Graph change '+i:'Other '+i,title:i%8===0?'Graph '+i:'Sonstiges '+i,titleEn:'Title'}));
+  h.window.LocalOllama.generate=async(_path,payload)=>{
+    const data=JSON.parse(payload.draftInput);
+    if(data.reconcileTopics||data.labelTopics)return {draft:{taskSuggestions:aiSuggestions(payload)}};
+    if(data.commits)return {draft:{taskSuggestions:data.commits.map(c=>{
+      const graph=data.existingTopics.find(topic=>topic.topic.startsWith('Graph'));
+      return {note:c.id,titleDe:c.title,titleEn:c.message.startsWith('Graph')&&graph?graph.id:'none'};
+    })}};
+    return {draft:{taskSuggestions:[{titleDe:'Graphdarstellung im Dashboard schrittweise erweitert',titleEn:'Extended the dashboard graph rendering step by step',descriptionDe:'Graph',descriptionEn:'Graph'}]}};
+  };
+  const groups=await h.api.groupCommitTopics(h.project,commits);
+  const graph=groups.find(group=>group.commits.some(c=>c.sha===commits[0].sha));
+  assert.deepEqual(Array.from(graph.commits,c=>c.sha),[commits[0].sha,commits[8].sha,commits[16].sha]);
+  assert.equal(graph.standalone,false);
+  assert.equal(graph.title,'Graphdarstellung im Dashboard schrittweise erweitert');
+});
+
+test('marks topics with shared technical terms as reconciliation candidates without AI',async()=>{
+  const h=makeHarness();
+  const titles=['Graph-Legende ergänzt','Kalenderexport korrigiert','Graphansicht verbessert','Anmeldung abgesichert','Graph Achsen skaliert'];
+  const commits=titles.map((title,i)=>({sha:String(i+1).repeat(40),message:title,title,titleEn:'Title'}));
+  let hints;
+  h.window.LocalOllama.generate=async(_path,payload)=>{
+    const data=JSON.parse(payload.draftInput);
+    if(data.labelTopics)return {draft:{taskSuggestions:aiSuggestions(payload)}};
+    if(data.commits)return {draft:{taskSuggestions:data.commits.map(c=>({note:c.id,titleDe:c.title,titleEn:'none'}))}};
+    if(data.reconcileTopics){
+      hints=Object.fromEntries(data.reconcileTopics.map(topic=>[topic.topic,topic.sharedTermCandidates]));
+      return {draft:{taskSuggestions:data.reconcileTopics.map(topic=>({note:topic.id,titleDe:topic.topic,titleEn:topic.sharedTermCandidates[0]?.id||'none'}))}};
+    }
+    return {draft:{taskSuggestions:[{titleDe:'Graphdarstellung mit Legende und Achsen überarbeitet',titleEn:'Reworked graph display with legend and axes',descriptionDe:'Graph',descriptionEn:'Graph'}]}};
+  };
+  const groups=await h.api.groupCommitTopics(h.project,commits);
+  assert.deepEqual(hints['Graph-Legende ergänzt'].map(c=>Array.from(c.sharedTerms)),[['graph'],['graph']]);
+  assert.equal(hints['Kalenderexport korrigiert'].length,0);
+  assert.equal(hints['Anmeldung abgesichert'].length,0);
+  assert.equal(groups.length,3);
+  assert.deepEqual(Array.from(groups[0].commits,c=>c.message),['Graph-Legende ergänzt','Graphansicht verbessert','Graph Achsen skaliert']);
 });
 
 test('unassigned or ambiguous commits become separate tasks using their existing translations',async()=>{

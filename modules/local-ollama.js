@@ -231,8 +231,9 @@ function resolvedPayload(payload){
   var next=Object.assign({},payload||{});
   var supplied=next.promptConfig&&typeof next.promptConfig==='object'?next.promptConfig:{};
   var global=globalConfig();
+  var suppliedTemperature=supplied.temperature===''||supplied.temperature===null?NaN:Number(supplied.temperature);
   next.promptConfig=Object.assign({},supplied,{
-    temperature:global.temperature,
+    temperature:isFinite(suppliedTemperature)?suppliedTemperature:global.temperature,
     maxTokens:global.maxTokens
   });
   if(next.knowledgePrompt){

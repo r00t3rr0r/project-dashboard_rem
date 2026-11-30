@@ -425,3 +425,14 @@ for(const provider of ['claude','openai']){
     assert(result.bytes>0);
   });
 }
+test('a temperature supplied by the caller is not replaced by the global temperature',async()=>{
+  const client=makeClient('127.0.0.1',{primaryModel:'text-a',temperature:0.9});
+  client.sandbox.fetch=async(url,init)=>{
+    client.calls.push(JSON.parse(init.body));
+    return {ok:true,json:async()=>({response:'{"taskSuggestions":[]}'})};
+  };
+  await client.api.generate('/api/ai/meeting-task-draft',{draftInput:'x',promptConfig:{prompt:'p',temperature:0.1}});
+  await client.api.generate('/api/ai/meeting-task-draft',{draftInput:'x',promptConfig:{prompt:'p'}});
+  assert.equal(client.calls[0].options.temperature,0.1);
+  assert.equal(client.calls[1].options.temperature,0.9);
+});

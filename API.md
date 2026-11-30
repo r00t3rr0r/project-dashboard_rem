@@ -363,9 +363,14 @@ beim Speichern angelegt. Ist der Browserspeicher nicht verfuegbar, erscheint
 eine Warnung und die Ergebnisse bleiben nur bis zum Neuladen im Arbeitsspeicher.
 Erst nach Pruefung und Auswahl oeffnet sich der vorausgefuellte Dialog
 "Neue Aufgabe". Die KI ordnet die ausgewaehlten Commits anhand ihrer Inhalte
-themenbezogen zu, auch ueber Autoren, Tage und Branches hinweg. Ein zweiter
-Abgleich kann zusammengehoerige Themen und Einzelcommits aus verschiedenen
-Batches zusammenfuehren; unsichere Vorschlaege bleiben getrennt. Die KI erstellt
+themenbezogen zu, auch ueber Autoren, Tage und Branches hinweg. Massgeblich ist
+dasselbe Feature, dieselbe Komponente oder dasselbe Arbeitspaket, nicht nur
+exakt dieselbe Aenderung. Spaetere Batches koennen Commits auch einem bisher
+einzelnen Commit-Thema zuordnen. Ein zweiter Abgleich fuehrt zusammengehoerige
+Themen und Einzelcommits aus verschiedenen Batches zusammen. Themen, deren Titel
+gemeinsame Fachbegriffe enthalten (etwa "Graph" und "Graphansicht"), werden
+dafuer vorab ohne KI als Kandidaten markiert; die KI prueft diese Hinweise
+anhand der Commit-Inhalte. Die KI erstellt
 pro Thema einen zusammenfassenden Titel und eine Beschreibung auf Deutsch und
 Englisch. Die Vorschau zeigt die vorgeschlagene Zuordnung; Themen koennen
 abgewaehlt und Zusammenfassungen sowie Commit-Uebersetzungen bearbeitet werden.
