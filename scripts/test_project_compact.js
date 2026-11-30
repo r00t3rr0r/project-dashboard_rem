@@ -51,18 +51,52 @@ test('compact cards show project-specific status and task, with details initiall
   ], [{id: 't', projectId: 'one', title: 'Aktive <Aufgabe>', status: 'in-progress'}]);
   h.render();
   assert.match(h.list.html, /&lt;Alpha&gt;[\s\S]*Aktive &lt;Aufgabe&gt;[\s\S]*45%/);
-  assert.match(h.list.html, /Beta[\s\S]*Planung[\s\S]*Keine offene Aufgabe/);
+  assert.match(h.list.html, /Beta[\s\S]*Planung[\s\S]*Keine aktive Aufgabe/);
   assert.equal(h.list.details.find(d => d.key === 'project-card-one').open, false);
-  assert.equal(h.list.details.find(d => d.key === 'project-card-sections-one').open, true);
+  assert.equal(h.list.details.find(d => d.key === 'project-card-sections-one').open, false);
 });
 
 test('rerender preserves each project and nested section disclosure independently', () => {
   const h = harness([{id: 'one', title: 'Alpha'}, {id: 'two', title: 'Beta'}], []);
   h.render();
   h.list.details.find(d => d.key === 'project-card-one').open = true;
-  h.list.details.find(d => d.key === 'project-card-sections-one').open = false;
+  h.list.details.find(d => d.key === 'project-card-sections-one').open = true;
   h.render();
   assert.equal(h.list.details.find(d => d.key === 'project-card-one').open, true);
   assert.equal(h.list.details.find(d => d.key === 'project-card-two').open, false);
-  assert.equal(h.list.details.find(d => d.key === 'project-card-sections-one').open, false);
+  assert.equal(h.list.details.find(d => d.key === 'project-card-sections-one').open, true);
+});
+
+test('collapsed project exposes the title, description, task summary, contact, progress and GitHub matrix', () => {
+  const project = {
+    id: 'one', title: 'Alpha', status: 'active', progress: 45, description: 'Projektbeschreibung',
+    github: {url: 'https://github.com/example/repo', owner: 'example', repo: 'repo'},
+    githubCommits: [{sha: 'abc', date: new Date().toISOString(), message: 'Test'}]
+  };
+  const h = harness([project], [
+    {id: 'done', projectId: 'one', title: 'Erledigte Aufgabe', status: 'done'},
+    {id: 'active', projectId: 'one', title: 'Aktive Aufgabe', status: 'in-progress'},
+    {id: 'next', projectId: 'one', title: 'Nächste Aufgabe', status: 'todo'}
+  ]);
+  h.render();
+  const [visible, expanded] = h.list.html.split('<details class="project-card-disclosure"');
+  for (const text of ['Alpha', 'Projektbeschreibung', 'Erledigte Aufgabe', 'Aktive Aufgabe', 'Nächste Aufgabe', 'Ansprechpartner', '45%', 'GitHub Matrix', 'data-project-branches="one"']) {
+    assert.ok(visible.includes(text), text);
+  }
+  assert.doesNotMatch(expanded, /project-card-head-summary|project-card-head-titlebar/);
+  assert.match(expanded, /Weitere Informationen anzeigen/);
+});
+
+test('project details group counts, status and effort without losing the task action', () => {
+  const h = harness([{id: 'one', title: 'Alpha', status: 'active'}], [
+    {id: 't1', projectId: 'one', title: 'Aktive Aufgabe', status: 'in-progress', dueDate: '2000-01-01'},
+    {id: 't2', projectId: 'one', title: 'Weitere Aufgabe', status: 'blocked'}
+  ]);
+  h.render();
+  const html = h.list.html;
+  assert.match(html, /Zeitraum & Planung[\s\S]*Projektbewertung[\s\S]*Projektteam/);
+  assert.match(html, /Umfang & Fristen[\s\S]*Überfällig<\/span><span class="project-meta-value">1/);
+  assert.match(html, /Aufgabenstatus[\s\S]*In Arbeit<\/span><strong>1<\/strong>[\s\S]*Weitere<\/span><strong>1<\/strong>/);
+  assert.match(html, /Aufwand & Zeitraum[\s\S]*Restaufwand[\s\S]*Arbeitszeit/);
+  assert.match(html, /data-action="open-task" data-id="one" data-task-id="t1"/);
 });

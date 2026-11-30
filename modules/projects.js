@@ -1282,17 +1282,6 @@ function getProjectTaskStatusLabel(status){
   return status||'Unbekannt';
 }
 
-function formatProjectStatusSummary(statusCounts){
-  var counts=statusCounts&&typeof statusCounts==='object'?statusCounts:{};
-  return [
-    'Backlog '+Number(counts.backlog||0),
-    'To Do '+Number(counts.todo||0),
-    'In Arbeit '+Number(counts['in-progress']||0),
-    'Review '+Number(counts.review||0),
-    'Erledigt '+Number(counts.done||0)
-  ].join(' · ');
-}
-
 function getEmployeeNameById(employeeId){
   var id=String(employeeId||'').trim();
   if(!id||!window.DataLayer||typeof window.DataLayer.getEmployees!=='function')return '';
@@ -3997,10 +3986,7 @@ function renderProjectList(){
     var gm=project.githubMetrics||{};
     var commitPreview=(project.githubCommits||[]).slice(0,5);
     var projectPeriod=[];
-    var activityStatus=formatProjectStatusSummary(flow.statusCounts);
     var teamSummary=renderProjectTeamSummary(flow.teamMembers);
-    var headSummary=buildProjectHeadTaskSummary(project);
-    var overviewTask=headSummary.activeTask||headSummary.nextTask;
     var statusLabels={planning:'Planung',active:'Aktiv',blocked:'Blockiert',done:'Abgeschlossen'};
     var status=project.blocked?'blocked':String(project.status||'planning').toLowerCase();
     var canResolveProjectBlocker=!(window.DataLayer&&typeof window.DataLayer.canResolveBlocker==='function')||window.DataLayer.canResolveBlocker({
@@ -4009,23 +3995,22 @@ function renderProjectList(){
     });
 
     html+='<article class="project-card'+(hasEmployeeWork?' project-card-active-work':'')+'" data-project-id="'+escapeHtml(project.id)+'" data-project-editable="'+(canEdit?'true':'false')+'" data-has-active-work="'+(hasEmployeeWork?'true':'false')+'">';
-    html+='<details class="project-card-disclosure" data-project-state-key="project-card-'+escapeHtml(project.id)+'">';
-    html+='<summary class="project-card-overview">';
-    html+='<span class="project-overview-identity"><strong class="project-overview-title">'+escapeHtml(getProjectTitle(project))+'</strong>'
-      +'<span class="project-overview-status'+(status==='blocked'?' is-blocked':'')+'">'+escapeHtml(statusLabels[status]||status)+'</span></span>';
-    html+='<span class="project-overview-task"><span class="project-overview-label">'+(headSummary.activeTask?'Aktive Aufgabe':'Nächste Aufgabe')+'</span>'
-      +'<span class="project-overview-task-title">'+escapeHtml(overviewTask&&overviewTask.title||'Keine offene Aufgabe')+'</span></span>';
-    html+='<span class="project-overview-progress"><span class="project-overview-label">Fortschritt</span><strong>'+currentProgress+'%</strong>'
-      +'<span class="project-overview-progress-track" aria-hidden="true"><span style="width:'+currentProgress+'%"></span></span></span>';
-    html+='<span class="project-overview-chevron material-symbols-rounded" aria-hidden="true">expand_more</span>';
-    html+='</summary><div class="project-card-expanded">';
-    html+='<div class="project-card-head">';
-    html+='<div class="project-card-head-main">'+renderProjectStartPlanInline(project,canEdit);
+    html+='<div class="project-card-head-main project-card-visible">';
+    html+=renderProjectStartPlanInline(project,canEdit);
+    html+='<span class="project-overview-status'+(status==='blocked'?' is-blocked':'')+'">Status: '+escapeHtml(statusLabels[status]||status)+'</span>';
     html+='<p class="text-muted">'+escapeHtml(project.description||'Keine Beschreibung')+'</p>';
     if(hasEmployeeWork){
       html+='<p class="project-active-work-note">Mitarbeiter arbeitet aktuell an einer Aufgabe.</p>';
     }
     html+=renderProjectCardHeadSummary(project);
+    html+='</div>';
+    html+='<details class="project-card-disclosure" data-project-state-key="project-card-'+escapeHtml(project.id)+'">';
+    html+='<summary class="project-card-overview" aria-label="Weitere Informationen zu '+escapeHtml(getProjectTitle(project))+'">';
+    html+='<span class="project-overview-open-label">Weitere Informationen anzeigen</span><span class="project-overview-close-label">Weitere Informationen ausblenden</span>';
+    html+='<span class="project-overview-chevron material-symbols-rounded" aria-hidden="true">expand_more</span>';
+    html+='</summary><div class="project-card-expanded">';
+    html+='<div class="project-card-head">';
+    html+='<div class="project-card-head-main">';
     html+=renderProjectHeadResources(project,flow,canEdit);
     html+='</div>';
     html+='<div class="project-card-head-rail">';
@@ -4048,31 +4033,32 @@ function renderProjectList(){
     html+='</details>';
     html+='</div></div>';
 
-    html+='<details class="project-card-sections" data-project-state-key="project-card-sections-'+escapeHtml(project.id)+'" open>';
+    html+='<details class="project-card-sections" data-project-state-key="project-card-sections-'+escapeHtml(project.id)+'">';
     html+='<summary class="project-card-sections-toggle">Projektdetails</summary>';
     html+='<div class="project-card-grid">';
     html+='<div class="project-meta-block project-flow-meta-block">';
     html+='<h4>Projektablauf & Fortschritt</h4>';
-    html+='<div class="project-badges">';
-    html+='<span class="badge badge-blue">Status: '+escapeHtml(project.status||'active')+'</span>';
-    html+='<span class="badge '+(currentProgress>=70?'badge-green':'badge-blue')+'">Fortschritt: '+currentProgress+'%</span>';
-    html+='<span class="badge '+(flow.overdue>0?'badge-red':'badge-green')+'">'+escapeHtml(progressLabel)+'</span>';
-    if(showQueuedPlan)html+='<span class="badge badge-blue">Startvorlage: '+queuedTaskCount+' Tasks · '+queuedEventCount+' Termine · '+queuedMilestoneCount+' Meilensteine</span>';
-    if(runningSummary.hasWork)html+='<span class="badge badge-green">Restaufwand: '+escapeHtml(formatHoursCompact(runningSummary.totalRemainingEffortHours,'geplant'))+'</span>';
+    html+='<div class="project-detail-highlights">';
+    html+='<span class="project-detail-highlight"><span>Status</span><strong>'+escapeHtml(statusLabels[status]||status)+'</strong></span>';
+    html+='<span class="project-detail-highlight"><span>Fortschritt</span><strong>'+currentProgress+'%</strong></span>';
+    html+='<span class="project-detail-highlight"><span>Verlauf</span><strong>'+escapeHtml(progressLabel)+'</strong></span>';
     html+='</div>';
     if(project.startDate)projectPeriod.push('Start '+formatDate(project.startDate));
     if(project.endDate)projectPeriod.push('Ende '+formatDate(project.endDate));
+    html+='<div class="project-detail-groups">';
+    html+='<section class="project-detail-group is-plan"><h5>Zeitraum & Planung</h5>';
     html+=renderProjectMetaGrid([
       {label:'Zeitraum', value:projectPeriod.length?projectPeriod.join(' · '):'Nicht terminiert'},
-      {label:'Delivery-Score', value:flow.deliveryScore+'/100'},
-      {label:'Rhythmus-Score', value:flow.rhythmScore+'/100'},
-      {label:'Startvorlage', value:showQueuedPlan?(queuedTaskCount+' Aufgaben · '+queuedEventCount+' Termine · '+queuedMilestoneCount+' Meilensteine'):'Nur bei nicht gestarteten Projekten'},
-      {label:'Restaufwand', value:runningSummary.hasWork?formatHoursCompact(runningSummary.totalRemainingEffortHours,'geplant'):''},
-      {label:'Arbeitszeit', value:runningSummary.hasWork?formatHoursCompact(runningSummary.trackedHours,'gebucht'):''},
       {label:'Ist-Zeitraum', value:runningSummary.hasWork?runningSummary.periodLabel:''},
-      {label:'Projektteam', value:teamSummary, html:true, className:'project-meta-team-item'}
+      {label:'Startvorlage', value:showQueuedPlan?(queuedTaskCount+' Aufgaben · '+queuedEventCount+' Termine · '+queuedMilestoneCount+' Meilensteine'):'Nur bei nicht gestarteten Projekten'}
     ]);
-    html+='</div>';
+    html+='</section><section class="project-detail-group is-scores"><h5>Projektbewertung</h5>';
+    html+=renderProjectMetaGrid([
+      {label:'Delivery-Score', value:flow.deliveryScore+'/100'},
+      {label:'Rhythmus-Score', value:flow.rhythmScore+'/100'}
+    ]);
+    html+='</section><section class="project-detail-group is-team"><h5>Projektteam</h5>'+teamSummary+'</section>';
+    html+='</div></div>';
 
     html+='<div class="project-meta-block project-github-meta-block">';
     html+='<h4>GitHub Verknuepfung</h4>';
@@ -4103,18 +4089,36 @@ function renderProjectList(){
 
     html+='<div class="project-meta-block project-tasks-meta-block">';
     html+='<h4>Aufgaben, Termine, Aufwand</h4>';
+    html+='<div class="project-detail-groups">';
+    html+='<section class="project-detail-group is-activity"><h5>Umfang & Fristen</h5>';
     html+=renderProjectMetaGrid([
-      {label:'Aufgaben', value:runningSummary.taskCount},
-      {label:'Status', value:activityStatus},
-      {label:'Due soon', value:flow.dueSoon},
-      {label:'Overdue', value:flow.overdue},
-      {label:'Termine', value:runningSummary.appointmentCount},
-      {label:'Meilensteine', value:runningSummary.milestoneCount},
-      {label:'Restaufwand', value:formatHoursCompact(runningSummary.totalRemainingEffortHours,'geplant')},
-      {label:'Arbeitszeit', value:formatHoursCompact(runningSummary.trackedHours,'gebucht')},
-      {label:'Zeitraum', value:runningSummary.periodLabel},
+      {label:'Aufgaben', value:runningSummary.taskCount, className:'is-task'},
+      {label:'Termine', value:runningSummary.appointmentCount, className:'is-event'},
+      {label:'Meilensteine', value:runningSummary.milestoneCount, className:'is-milestone'},
+      {label:'Bald fällig', value:flow.dueSoon, className:'is-deadline'},
+      {label:'Überfällig', value:flow.overdue, className:'is-deadline'},
       {label:'Aktive Bearbeiter', value:flow.assignees.length}
     ]);
+    html+='</section><section class="project-detail-group is-workload"><h5>Aufwand & Zeitraum</h5>';
+    html+=renderProjectMetaGrid([
+      {label:'Restaufwand', value:formatHoursCompact(runningSummary.totalRemainingEffortHours,'geplant')},
+      {label:'Arbeitszeit', value:formatHoursCompact(runningSummary.trackedHours,'gebucht')},
+      {label:'Zeitraum', value:runningSummary.periodLabel}
+    ]);
+    html+='</section><section class="project-detail-group is-status"><h5>Aufgabenstatus</h5><ul class="project-detail-status-list">';
+    [
+      {key:'backlog',label:'Backlog'},
+      {key:'todo',label:'To Do'},
+      {key:'in-progress',label:'In Arbeit'},
+      {key:'review',label:'Review'},
+      {key:'done',label:'Erledigt'},
+      {key:'other',label:'Weitere'}
+    ].forEach(function(item){
+      var count=flow.statusCounts[item.key]||0;
+      if(item.key==='other'&&!count)return;
+      html+='<li class="project-detail-status is-'+item.key+'"><span>'+item.label+'</span><strong>'+count+'</strong></li>';
+    });
+    html+='</ul></section></div>';
     html+=renderProjectTaskList(project);
     html+='</div>';
 

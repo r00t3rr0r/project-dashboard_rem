@@ -368,7 +368,9 @@ Die Datei enthält den vollständigen Dateibaum, den Commit und Hinweise auf nic
 
 ### Projektwissen und Hosting
 
-Auf dem Dashboard und der Projektseite zeigt jede kompakte Projektzeile Status, aktive beziehungsweise nächste Aufgabe und Fortschritt. Ein Klick auf die Zeile öffnet die zugehörigen Informationen, Timeline und Funktionen; weitere Bereiche lassen sich innerhalb des Projekts auf- und zuklappen. Das Dashboard bleibt dabei eine Leseansicht, Änderungen erfolgen auf der Projektseite.
+Auf dem Dashboard und der Projektseite zeigt jede Projektkarte bereits geschlossen Titel, Beschreibung, Planung, Aufgabenübersicht, Ansprechpartner und Fortschritt sowie gegebenenfalls Branches und GitHub-Matrix. „Weitere Informationen anzeigen“ öffnet die zugehörigen Funktionen und die Timeline; der Bereich „Projektdetails“ ist zunächst geschlossen und lässt sich separat aufklappen. Das Dashboard bleibt dabei eine Leseansicht, Änderungen erfolgen auf der Projektseite.
+
+In den Projektdetails sind Planung, Bewertung und Team sowie Umfang, Fristen, Aufwand und Aufgabenstatus getrennt gruppiert. Die Aufgabenliste lässt sich darunter öffnen; Aufgaben, Termine, Meilensteine und Fristen verwenden die entsprechenden Farben des Teamkalenders.
 
 Im rechten Bereich der Projektkarte führen Verwalten-Schaltfläche und Projektinformationen direkt zu den übrigen Projektinformationen. Im Dashboard öffnet die Schaltfläche eine Leseansicht mit Anhängen, Secrets, Notizen, Links, Schmierzettel und .env-Inhalt; sensible Werte werden erst auf Wunsch angezeigt. Die Bearbeitung dieser Projektinformationen und der Hosting-Daten erfolgt auf der Projektseite. Hosting-Daten sind nach Server, Domain und DNS, SSL sowie Vertrag und Abrechnung gegliedert. Dort lassen sich unter anderem Anbieter, Tarif, Umgebung, Server, Registrar, Nameserver, DNS-Hinweise, Zertifikatsanbieter, Verlängerung, bezahlter Zeitraum, Rechnungsdatum, Betrag und Intervall manuell hinterlegen. Manuelle Termine werden innerhalb von 30 Tagen und nach Ablauf hervorgehoben.
 
