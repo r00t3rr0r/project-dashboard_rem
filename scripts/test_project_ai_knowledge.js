@@ -86,9 +86,13 @@ function harness(provider, tree) {
      window.testKnowledgeChatSources=knowledgeChatSources;
      window.testParseKnowledgeChatAnswer=parseKnowledgeChatAnswer;
      window.testRemoveAttachment=removeAttachment;
+     window.testBuildKnowledgeWorkbenchPrompt=buildKnowledgeWorkbenchPrompt;
+     window.testParseKnowledgeInsights=parseKnowledgeInsights;
+     window.testStoreKnowledgeInsights=storeKnowledgeInsights;
+     window.testCollectKnowledgeContextSources=collectKnowledgeContextSources;
      window[NAMESPACE]={`
   );
-  const sandbox={window,document,URL,URLSearchParams,Date,console,TextEncoder,AbortController,
+  const sandbox={window,document,URL,URLSearchParams,Date,console,TextEncoder,TextDecoder,atob,AbortController,
     fetch:(url,options)=>{
       if(url.startsWith('/api/project-knowledge/document-history'))return window.testOverrides.backupFetch(url);
       if(url.startsWith('/api/project-knowledge/history'))return window.testOverrides.historyFetch(url);
@@ -800,4 +804,105 @@ test('Projektwissen-Dialog verwirft unbelegte und abgebrochene Antworten',async(
   await new Promise(resolve=>setImmediate(resolve));
   assert.match(status.textContent,/Abgebrochen/);
   assert.doesNotMatch(messages.innerHTML,/Fakt/);
+});
+
+test('KI-Werkbank verteilt das Kontextbudget fair und überträgt keine Secrets',()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.infoHub={
+    attachments:[
+      {id:'a1',name:'deploy.md',type:'text/markdown',size:20,dataUrl:'data:text/markdown;base64,'+Buffer.from('# Deploy\nÜber SSH').toString('base64')},
+      {id:'a2',name:'bild.png',type:'image/png',size:10,dataUrl:'data:image/png;base64,AAAA'}
+    ],
+    notes:[{id:'n1',title:'Merker',text:'Port 8080'}],links:[],secrets:[{id:'s1',label:'Token',value:'geheim'}],
+    scratchpad:'',envText:'API_KEY=geheim'
+  };
+  const sources=h.window.testCollectKnowledgeContextSources(h.project);
+  assert.deepEqual(Array.from(sources,source=>source.id),['attachment:a1','note:n1']);
+  assert.equal(sources[0].read(),'# Deploy\nÜber SSH');
+  const built=h.window.testBuildKnowledgeWorkbenchPrompt({project:h.project,instruction:'Fasse zusammen',
+    input:{label:'Editor',text:'x'.repeat(20000)},contexts:[{label:'deploy.md',text:sources[0].read()}],maxBytes:5120});
+  assert(new TextEncoder().encode(built.prompt).length<=5120);
+  assert.match(built.prompt,/# Deploy\nÜber SSH/);
+  assert.deepEqual(Array.from(built.truncated),['Arbeitsgrundlage: Editor']);
+  assert.doesNotMatch(built.prompt,/geheim/);
+  assert.throws(()=>h.window.testBuildKnowledgeWorkbenchPrompt({project:h.project,instruction:'x',input:null,contexts:[]}),/Arbeitsgrundlage/);
+});
+
+test('Eingesortierte Erkenntnisse landen geprüft in den Projektablagen',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.infoHub={attachments:[],notes:[],links:[{id:'l0',url:'https://alt.example'}],secrets:[],scratchpad:'Alt',envText:'PORT=1\nDEBUG=0\n'};
+  const items=h.window.testParseKnowledgeInsights('```json\n'+JSON.stringify({items:[
+    {target:'note',title:'Server',text:'Läuft auf Hetzner'},
+    {target:'link',title:'Prod',url:'https://app.example',kind:'deployment'},
+    {target:'link',title:'Kaputt',url:'ftp://x'},
+    {target:'link',title:'Doppelt',url:'https://alt.example'},
+    {target:'env',key:'PORT',value:'8080'},
+    {target:'env',key:'NAME',value:'mit leerzeichen'},
+    {target:'secret',title:'DB',value:'pw',kind:'login'},
+    {target:'scratchpad',text:'Backup klären'},
+    {target:'unbekannt',text:'x'}
+  ]})+'\n```');
+  assert.deepEqual(Array.from(items,item=>item.target),['note','link','link','env','env','secret','scratchpad']);
+  const counts=await h.window.testStoreKnowledgeInsights('p1',items);
+  const hub=h.project.infoHub;
+  assert.equal(hub.notes[0].text,'Läuft auf Hetzner');
+  assert.deepEqual(Array.from(hub.links,link=>link.url),['https://alt.example','https://app.example']);
+  assert.equal(hub.envText,'PORT=8080\nDEBUG=0\nNAME="mit leerzeichen"\n');
+  assert.equal(hub.secrets[0].category,'login');
+  assert.match(hub.scratchpad,/^Alt\n\n--- KI-Erkenntnisse .*\nBackup klären$/);
+  assert.equal(counts.link,1);
+  assert.equal(counts.env,2);
+  assert.throws(()=>h.window.testParseKnowledgeInsights('keine Daten'),/keine gueltige Einsortierung/);
+});
+
+test('KI-Werkbank nutzt gewählte Dateien, verkettet Antworten und legt Ergebnisse ab',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen');
+  h.project.infoHub={attachments:[{id:'a1',name:'notizen.txt',type:'text/plain',size:12,dataUrl:'data:text/plain,Kontextinhalt'}],
+    notes:[],links:[],secrets:[],scratchpad:'',envText:''};
+  h.window.testOpenProjectKnowledgeEditor('p1');
+  await new Promise(resolve=>setImmediate(resolve));
+  const dialog=h.dialogs[0];
+  const q=selector=>dialog.querySelector(selector);
+  const click=(action,extra={})=>dialog.listeners.click({target:{closest:()=>({
+    getAttribute:name=>name==='data-knowledge-editor-action'?action:extra[name]})}});
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  assert.match(q('[data-knowledge-context-list]').innerHTML,/notizen\.txt/);
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-knowledge-context',
+    getAttribute:()=> 'attachment:a1',checked:true}});
+  q('[data-knowledge-workbench-instruction]').value='Fasse zusammen';
+  click('workbench-run');
+  await flush();
+  assert.match(h.requests[0].payload.knowledgePrompt,/# Rohwissen/);
+  assert.match(h.requests[0].payload.knowledgePrompt,/Kontextdatei: notizen\.txt ===\nKontextinhalt/);
+  const answer=q('[data-knowledge-answer]');
+  assert.equal(answer.value,'Dokumentierter Abschnitt 1');
+  click('answer-continue');
+  assert.equal(q('[data-knowledge-workbench-source]').value,'answer');
+  q('[data-knowledge-workbench-instruction]').value='Kürzen';
+  click('workbench-run');
+  await flush();
+  assert.match(h.requests[1].payload.knowledgePrompt,/Vorherige KI-Antwort ===\nDokumentierter Abschnitt 1/);
+  assert.equal(answer.value,'Dokumentierter Abschnitt 2');
+  click('answer-back');
+  assert.equal(answer.value,'Dokumentierter Abschnitt 1');
+  q('[data-knowledge-store-target]').value='note';
+  q('[data-knowledge-store-name]').value='Kurzfassung';
+  click('store-answer');
+  await flush();
+  assert.equal(h.project.infoHub.notes[0].title,'Kurzfassung');
+  assert.equal(h.project.infoHub.notes[0].text,'Dokumentierter Abschnitt 1');
+  assert.equal(h.saved.length,0);
+
+  h.window.LocalOllama.generate=async()=>({markdown:JSON.stringify({items:[
+    {target:'knowledge',title:'Hosting',text:'Läuft auf Hetzner'},{target:'secret',title:'DB',value:'pw'}]})});
+  click('answer-insights');
+  await flush();
+  assert.match(q('[data-knowledge-insights]').innerHTML,/Hosting/);
+  assert.doesNotMatch(q('[data-knowledge-insights]').innerHTML,/>pw</);
+  click('insights-store');
+  await flush();
+  assert.match(q('[data-knowledge-markdown]').value,/## KI-Erkenntnisse .*\n\n### Hosting\n\nLäuft auf Hetzner/);
+  assert.equal(h.project.infoHub.secrets.length,0);
 });
