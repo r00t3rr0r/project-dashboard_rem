@@ -66,11 +66,16 @@
   var remoteSyncTimer = null;
   var remoteSyncInFlight = false;
   var remoteStreamSource = null;
+  var REMOTE_STREAM_LOCK = 'pd-kv-stream-leader';
+  var REMOTE_STREAM_CHANNEL = 'pd-kv-stream';
+  var remoteStreamChannel = null;
+  var remoteStreamLeaderState = 'none';
   var remoteStreamReconnectTimer = null;
   var remoteStreamEventQueued = false;
   var remoteStreamQueuedKeys = Object.create(null);
   var REMOTE_SYNC_INTERVAL_MS = 8000;
   var REMOTE_STREAM_RETRY_MS = 3000;
+  var REMOTE_KV_WRITE_TIMEOUT_MS = 45000;
   var pendingLocalWritesCount = 0;
   var dirtyRemoteSyncKeys = Object.create(null);
   var DIRTY_REMOTE_SYNC_STATE_KEY = '__pd_remote_dirty_sync_v1';
@@ -231,7 +236,17 @@
       var requestEndpoint = queryString
         ? endpoint + (endpoint.indexOf('?') === -1 ? '?' : '&') + queryString
         : endpoint;
-      return fetch(requestEndpoint, requestOptions)
+      var attemptOptions = requestOptions;
+      var timeoutId = null;
+      if (method !== 'GET' && typeof AbortController === 'function') {
+        var controller = new AbortController();
+        attemptOptions = Object.assign({}, requestOptions, { signal: controller.signal });
+        timeoutId = setTimeout(function () { controller.abort(); }, REMOTE_KV_WRITE_TIMEOUT_MS);
+      }
+      return fetch(requestEndpoint, attemptOptions)
+        .finally(function () {
+          if (timeoutId) clearTimeout(timeoutId);
+        })
         .then(function (res) {
           receivedEtag = res.headers && typeof res.headers.get === 'function'
             ? String(res.headers.get('ETag') || '')
@@ -1011,15 +1026,16 @@
     }, REMOTE_STREAM_RETRY_MS);
   }
 
-  function startRemoteKvStream() {
-    if (!remoteKvEnabled || typeof window.EventSource !== 'function') return;
-    if (remoteStreamSource) return;
-
-    if (!window.AuthManager || !window.AuthManager.getCurrentUser()) {
-      scheduleRemoteKvStreamReconnect();
+  function handleRemoteKvStreamMessage(payload) {
+    if (!payload || payload.action === 'clear' || !payload.key) {
+      runRemoteSyncTick();
       return;
     }
+    runRemoteKeySync(String(payload.key));
+  }
 
+  function openRemoteKvStream() {
+    if (remoteStreamSource) return;
     var streamCandidates = getRemoteKvStreamCandidates();
     if (!streamCandidates.length) {
       scheduleRemoteKvStreamReconnect();
@@ -1034,12 +1050,10 @@
       try {
         payload = JSON.parse(String(event && event.data ? event.data : ''));
       } catch (_err) {}
-
-      if (!payload || payload.action === 'clear' || !payload.key) {
-        runRemoteSyncTick();
-        return;
+      if (remoteStreamChannel) {
+        try { remoteStreamChannel.postMessage(payload || { action: 'clear' }); } catch (_errPost) {}
       }
-      runRemoteKeySync(String(payload.key));
+      handleRemoteKvStreamMessage(payload);
     }
 
     source.addEventListener('ready', function () { runRemoteSyncTick(); });
@@ -1049,6 +1063,50 @@
       closeRemoteKvStream();
       scheduleRemoteKvStreamReconnect();
     };
+  }
+
+  // Browsers allow only ~6 parallel HTTP/1.1 connections per host across all tabs. Every open EventSource keeps one of
+  // them busy, so with several dashboard tabs further requests (e.g. saving) would queue forever. Only one tab (the lock
+  // holder) keeps the stream open and relays change events to the other tabs via BroadcastChannel.
+  function startRemoteKvStream() {
+    if (!remoteKvEnabled || typeof window.EventSource !== 'function') return;
+    if (remoteStreamSource || remoteStreamLeaderState === 'waiting') return;
+
+    if (!window.AuthManager || !window.AuthManager.getCurrentUser()) {
+      scheduleRemoteKvStreamReconnect();
+      return;
+    }
+
+    var locks = window.navigator && window.navigator.locks;
+    if (!locks || typeof locks.request !== 'function' || typeof window.BroadcastChannel !== 'function') {
+      openRemoteKvStream();
+      return;
+    }
+    if (remoteStreamLeaderState === 'leader') {
+      openRemoteKvStream();
+      return;
+    }
+    if (!remoteStreamChannel) {
+      remoteStreamChannel = new window.BroadcastChannel(REMOTE_STREAM_CHANNEL);
+      remoteStreamChannel.onmessage = function (event) {
+        if (remoteStreamLeaderState !== 'leader') handleRemoteKvStreamMessage(event && event.data);
+      };
+    }
+    remoteStreamLeaderState = 'waiting';
+    locks.request(REMOTE_STREAM_LOCK, function () {
+      remoteStreamLeaderState = 'leader';
+      runRemoteSyncTick();
+      openRemoteKvStream();
+      return new Promise(function (release) {
+        window.addEventListener('pagehide', function () {
+          closeRemoteKvStream();
+          release();
+        });
+      });
+    }).catch(function () {
+      remoteStreamLeaderState = 'none';
+      openRemoteKvStream();
+    });
   }
 
   function startRemoteSyncLoop() {

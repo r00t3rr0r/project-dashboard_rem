@@ -8,6 +8,7 @@ var NAMESPACE='ProjectsModule';
 var REPO_URL_RE=/(?:^|\/\/)(?:www\.)?github\.com\/([^\/#?]+)\/([^\/#?]+)(?:[\/#?]|$)/i;
 var MAX_ATTACHMENT_SIZE=100*1024*1024;
 var MAX_TOTAL_ATTACHMENT_SIZE=100*1024*1024;
+var BACKEND_POST_TIMEOUT_MS=45000;
 var AI_BACKEND_URL=(window.location&&/^https?:/i.test(window.location.origin||''))?window.location.origin.replace(/\/$/,''):'';
 var DEFAULT_OLLAMA_MODEL='hf.co/HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4_K_M';
 var GITHUB_TOKEN_SESSION_KEY='projektDashboard.githubApiToken';
@@ -1024,7 +1025,11 @@ function postBackendJson(path,payload){
   function tryBase(index,lastError){
     if(index>=bases.length)return Promise.reject(lastError||new Error('Kein Backend erreichbar.'));
     var endpoint=bases[index]+path;
-    return fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload||{})}).then(function(res){
+    var controller=typeof AbortController==='function'?new AbortController():null;
+    var timer=controller?setTimeout(function(){controller.abort();},BACKEND_POST_TIMEOUT_MS):null;
+    return fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload||{}),
+      signal:controller?controller.signal:undefined}).then(function(res){
+      if(timer)clearTimeout(timer);
       return res.json().catch(function(){return {};}).then(function(body){
         if(!res.ok){
           var error=new Error(body&&body.error?body.error:'HTTP '+res.status+' an '+endpoint);
@@ -1034,6 +1039,11 @@ function postBackendJson(path,payload){
         return body;
       });
     }).catch(function(error){
+      if(timer)clearTimeout(timer);
+      if(error&&error.name==='AbortError'){
+        throw new Error('Der Server hat nicht innerhalb von '+Math.round(BACKEND_POST_TIMEOUT_MS/1000)+' Sekunden geantwortet ('+path+'). '
+          +'Häufige Ursache: zu viele geöffnete Dashboard-Tabs blockieren die Verbindungen zum Server.');
+      }
       if(error&&error.retryable&&index+1<bases.length)return tryBase(index+1,error);
       throw error;
     });
@@ -6205,12 +6215,12 @@ function saveKnowledgeBuildout(projectId,buildout){
   ensureProjectAiKnowledge(latest).buildout=JSON.parse(JSON.stringify(buildout));
   if(!window.DataLayer.updateProject(latest))return Promise.reject(new Error('Projekt konnte nicht aktualisiert werden.'));
   return Promise.resolve(window.DataLayer.waitForProjectSave?window.DataLayer.waitForProjectSave():true).then(function(saved){
-    if(!saved)throw new Error('Der Server hat den Fortschritt nicht bestätigt. Bitte erneut versuchen.');
+    if(!saved)throw new Error('Der Server hat den Fortschritt nicht bestätigt (Zeitüberschreitung oder Verbindungsfehler). Bitte erneut versuchen.');
   });
 }
 
 // Creates or updates a KI document; the previous version is kept in the server-side document history.
-function upsertKnowledgeDocument(projectId,documentId,name,markdown){
+function upsertKnowledgeDocument(projectId,documentId,name,markdown,onPhase){
   var project=window.DataLayer.getProjectById(projectId);
   if(!project)return Promise.reject(new Error('Projekt nicht gefunden.'));
   var hub=ensureProjectInfoHub(project);
@@ -6226,9 +6236,11 @@ function upsertKnowledgeDocument(projectId,documentId,name,markdown){
     try{previous=decodeKnowledgeDataUrl(existing.dataUrl);}catch(_errDecode){previous=null;}
   }
   var id=existing?existing.id:window.DataLayer.generateId();
+  if(onPhase)onPhase('history');
   return postBackendJson('/api/project-knowledge/document-history',{
     projectId:projectId,documentId:id,name:fileName,previousMarkdown:previous,markdown:markdown
   }).then(function(){
+    if(onPhase)onPhase('project');
     var latest=window.DataLayer.getProjectById(projectId);
     if(!latest)throw new Error('Projekt nicht gefunden.');
     var latestHub=ensureProjectInfoHub(latest);
@@ -6245,7 +6257,7 @@ function upsertKnowledgeDocument(projectId,documentId,name,markdown){
     if(!window.DataLayer.updateProject(latest))throw new Error('Projekt konnte nicht aktualisiert werden.');
     return window.DataLayer.waitForProjectSave();
   }).then(function(saved){
-    if(!saved)throw new Error('Server hat das Dokument nicht gespeichert. Bitte erneut versuchen.');
+    if(!saved)throw new Error('Der Server hat das Speichern des Projekts nicht bestätigt (Zeitüberschreitung oder Verbindungsfehler). Bitte erneut versuchen.');
     return {id:id,name:fileName};
   });
 }
@@ -6400,6 +6412,7 @@ function openProjectKnowledgeEditor(projectId,options){
     +'<p>Die KI arbeitet das Projektwissen Bereich für Bereich auf, legt je Bereich ein strukturiertes Dokument (Wissensbasis-01 … 10) sowie einen Index an und fragt fehlende Informationen bei dir nach. Der Fortschritt wird im Projekt gespeichert; beim nächsten Öffnen geht es dort weiter.</p></div></div>'
     +'<p class="kw-chat-notice">Übertragen werden Rohprojektwissen, bisherige Bereichsdokumente, deine Antworten und Projektdaten (ohne Secret- und .env-Werte). Bei Claude und ChatGPT sind das externe Dienste.</p></section>'
     +'<section class="kw-chat kw-buildout-step" data-buildout-current aria-live="polite"></section>'
+    +'<section class="kw-chat kw-buildout-process" data-buildout-process hidden></section>'
     +'<div class="kw-chat-actions"><p class="kw-status text-muted kw-grow" data-buildout-status role="status" aria-live="polite">Bereich wählen oder fortsetzen.</p>'
     +'<button type="button" class="btn btn-secondary" data-knowledge-editor-action="buildout-stop" hidden>Abbrechen</button></div>'
     +'</section></div>'
@@ -6826,7 +6839,7 @@ function openProjectKnowledgeEditor(projectId,options){
     });
   }
   function currentProvider(){return window.LocalOllama.getProvider();}
-  function requestKnowledgeAi(prompt,temperature){
+  function requestKnowledgeAi(prompt,temperature,onProgress){
     var provider=currentProvider();
     var modelInput=byId('ai-model-'+projectId);
     var model=modelInput&&modelInput.value?modelInput.value.trim():aiState.preferredModel;
@@ -6835,7 +6848,9 @@ function openProjectKnowledgeEditor(projectId,options){
     if(provider==='ollama'&&model)payload.model=model;
     var signal=state.controller.signal;
     return Promise.resolve().then(function(){
-      return window.LocalOllama.generate('/api/ai/project-knowledge',payload,{provider:provider,signal:signal});
+      var aiOptions={provider:provider,signal:signal};
+      if(typeof onProgress==='function')aiOptions.onProgress=onProgress;
+      return window.LocalOllama.generate('/api/ai/project-knowledge',payload,aiOptions);
     }).then(function(result){
       if(signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});
       return String(result&&result.markdown||'').trim();
@@ -7073,6 +7088,7 @@ function openProjectKnowledgeEditor(projectId,options){
     assign:dialog.querySelector('[data-knowledge-editor-action="buildout-assign"]'),
     repo:dialog.querySelector('[data-knowledge-editor-action="buildout-repo"]'),
     current:dialog.querySelector('[data-buildout-current]'),
+    process:dialog.querySelector('[data-buildout-process]'),
     status:dialog.querySelector('[data-buildout-status]'),
     stop:dialog.querySelector('[data-knowledge-editor-action="buildout-stop"]')
   };
@@ -7179,23 +7195,119 @@ function openProjectKnowledgeEditor(projectId,options){
     buildoutEls.assign.disabled=state.busy;
     buildoutEls.repo.disabled=state.busy||!(currentProject().github&&currentProject().github.url);
     buildoutEls.current.innerHTML=renderBuildoutCurrent();
+    renderBuildoutProcess();
     buildoutEls.stop.hidden=!(state.busy&&state.controller&&state.buildoutRunning);
   }
-  function updateBuildoutIndex(){
-    return upsertKnowledgeDocument(projectId,state.buildout.indexDocumentId,'Wissensbasis-00-Index.md',
-      renderKnowledgeBuildoutIndex(currentProject(),state.buildout)).then(function(doc){state.buildout.indexDocumentId=doc.id;});
+  var BUILDOUT_PHASES=[
+    {id:'repo',icon:'cloud_download',label:'Repository einlesen'},
+    {id:'sources',icon:'hub',label:'Quellen zuordnen'},
+    {id:'prompt',icon:'edit_note',label:'KI-Auftrag erstellen'},
+    {id:'ai',icon:'smart_toy',label:'KI-Antwort abwarten'},
+    {id:'parse',icon:'rule',label:'Antwort prüfen'},
+    {id:'history',icon:'history',label:'Dokumentversion auf dem Server sichern'},
+    {id:'document',icon:'save',label:'Bereichsdokument im Projekt speichern'},
+    {id:'index',icon:'list_alt',label:'Index-Dokument aktualisieren'},
+    {id:'progress',icon:'flag',label:'Fortschritt speichern'}
+  ];
+  function startBuildoutProcess(step){
+    state.buildoutProcess={stepId:step.id,stepTitle:step.title,startedAt:Date.now(),finishedAt:0,result:'',
+      phases:BUILDOUT_PHASES.map(function(phase){return {id:phase.id,status:'pending',detail:'',startedAt:0,endedAt:0};})};
+    if(state.buildoutTicker)clearInterval(state.buildoutTicker);
+    state.buildoutTicker=setInterval(function(){
+      if(!dialog.open||!state.buildoutProcess||state.buildoutProcess.finishedAt){clearInterval(state.buildoutTicker);state.buildoutTicker=null;return;}
+      renderBuildoutProcess();
+    },1000);
+    renderBuildoutProcess();
   }
-  function persistBuildout(){
-    return updateBuildoutIndex().then(function(){return saveKnowledgeBuildout(projectId,state.buildout);}).then(function(){
+  function buildoutPhase(id){
+    var process=state.buildoutProcess;
+    return process?process.phases.find(function(phase){return phase.id===id;}):null;
+  }
+  function setBuildoutPhase(id,status,detail){
+    var phase=buildoutPhase(id);
+    if(!phase)return;
+    var now=Date.now();
+    if(status==='active'&&!phase.startedAt)phase.startedAt=now;
+    if((status==='done'||status==='error'||status==='skipped')&&!phase.endedAt){
+      if(!phase.startedAt)phase.startedAt=now;
+      phase.endedAt=now;
+    }
+    phase.status=status;
+    if(detail!==undefined)phase.detail=detail;
+    var label=(BUILDOUT_PHASES.find(function(entry){return entry.id===id;})||{}).label||id;
+    if(status==='active')setBuildoutStatus('„'+state.buildoutProcess.stepTitle+'“ · '+label+' …'+(phase.detail?' '+phase.detail:''));
+    renderBuildoutProcess();
+  }
+  function finishBuildoutProcess(result,error){
+    var process=state.buildoutProcess;
+    if(!process)return;
+    process.phases.forEach(function(phase){
+      if(phase.status==='active'){
+        phase.status=error?'error':'done';
+        phase.endedAt=Date.now();
+        if(error)phase.detail=String(error.name==='AbortError'?'Abgebrochen':(error.message||error));
+      }else if(phase.status==='pending'){
+        phase.status='skipped';
+      }
+    });
+    process.finishedAt=Date.now();
+    process.result=result;
+    renderBuildoutProcess();
+  }
+  function formatBuildoutDuration(ms){
+    var seconds=Math.max(0,Math.round(ms/1000));
+    return seconds<60?seconds+' s':Math.floor(seconds/60)+' min '+(seconds%60)+' s';
+  }
+  function renderBuildoutProcess(){
+    var target=buildoutEls.process;
+    var process=state.buildoutProcess;
+    if(!target)return;
+    if(!process||state.uiMode!=='buildout'){target.hidden=!process;if(!process)target.innerHTML='';return;}
+    target.hidden=false;
+    var icons={pending:'radio_button_unchecked',active:'progress_activity',done:'check_circle',error:'error',skipped:'remove_circle_outline'};
+    var now=Date.now();
+    var total=(process.finishedAt||now)-process.startedAt;
+    var headline=process.finishedAt
+      ?(process.result==='error'?'Abgebrochen mit Fehler':(process.result==='aborted'?'Vom Nutzer abgebrochen':'Abgeschlossen'))
+      :'Läuft';
+    target.innerHTML='<header class="kw-process-head"><h4><span class="material-symbols-rounded" aria-hidden="true">account_tree</span>Ablauf: '+escapeHtml(process.stepTitle)+'</h4>'
+      +'<span class="ai-health-pill '+(process.finishedAt?(process.result==='error'?'error':(process.result==='aborted'?'warning':'ok')):'unknown')+'">'+headline+' · '+formatBuildoutDuration(total)+'</span></header>'
+      +'<ol class="kw-process">'+process.phases.map(function(phase){
+        var meta=BUILDOUT_PHASES.find(function(entry){return entry.id===phase.id;});
+        var duration=phase.startedAt?formatBuildoutDuration((phase.endedAt||now)-phase.startedAt):'';
+        return '<li class="kw-phase is-'+phase.status+'"'+(phase.status==='active'?' aria-current="step"':'')+'>'
+          +'<span class="material-symbols-rounded kw-phase-icon" aria-hidden="true">'+icons[phase.status]+'</span>'
+          +'<span class="kw-phase-body"><strong><span class="material-symbols-rounded" aria-hidden="true">'+meta.icon+'</span>'+escapeHtml(meta.label)+'</strong>'
+          +(phase.detail?'<small>'+escapeHtml(phase.detail)+'</small>':'')+'</span>'
+          +'<span class="kw-phase-time">'+(phase.status==='skipped'?'übersprungen':duration)+'</span></li>';
+      }).join('')+'</ol>';
+  }
+  function updateBuildoutIndex(onPhase){
+    return upsertKnowledgeDocument(projectId,state.buildout.indexDocumentId,'Wissensbasis-00-Index.md',
+      renderKnowledgeBuildoutIndex(currentProject(),state.buildout),onPhase).then(function(doc){state.buildout.indexDocumentId=doc.id;});
+  }
+  function persistBuildout(tracked){
+    if(tracked)setBuildoutPhase('index','active','Wissensbasis-00-Index.md');
+    return updateBuildoutIndex(tracked?function(phase){
+      setBuildoutPhase('index','active',phase==='history'?'Index-Version wird gesichert …':'Index wird im Projekt gespeichert …');
+    }:null).then(function(){
+      if(tracked){
+        setBuildoutPhase('index','done','Wissensbasis-00-Index.md aktualisiert');
+        setBuildoutPhase('progress','active','Status, Antworten und Verlauf');
+      }
+      return saveKnowledgeBuildout(projectId,state.buildout);
+    }).then(function(){
+      if(tracked)setBuildoutPhase('progress','done','Im Projekt gespeichert – der Modus setzt beim nächsten Öffnen hier fort');
       renderDocuments();
     });
   }
-  function ensureBuildoutRepository(force){
+  function ensureBuildoutRepository(force,onMessage){
     var github=currentProject().github||{};
     if(!github.url)return Promise.resolve(null);
     if(state.buildoutRepo&&!force)return Promise.resolve(state.buildoutRepo);
-    setBuildoutStatus('Repository wird eingelesen …');
-    return loadRepoKnowledge(github,function(message){setBuildoutStatus(message);}).then(function(repo){
+    var report=onMessage||function(message){setBuildoutStatus(message);};
+    report('Repository wird eingelesen …');
+    return loadRepoKnowledge(github,report).then(function(repo){
       state.buildoutRepo=repo;
       return repo;
     }).catch(function(error){
@@ -7222,24 +7334,79 @@ function openProjectKnowledgeEditor(projectId,options){
     var retryNote='\n\nHalte dich exakt an das Ausgabeformat mit ===DOKUMENT===, ===ZUSAMMENFASSUNG===, ===STATUS=== und ===RÜCKFRAGEN===.';
     var sources=[];
     var built;
+    var provider=currentProvider();
+    var providerLabel=provider==='ollama'?'Ollama (lokal)':(provider==='claude'?'Claude':'ChatGPT');
+    var abortCheck=function(){if(state.controller.signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});};
+    function askAi(prompt,temperature,attempt){
+      var received=0;
+      setBuildoutPhase('ai','active',providerLabel+(attempt>1?' · Versuch '+attempt:'')+' · Anfrage gesendet');
+      return requestKnowledgeAi(prompt,temperature,function(text){
+        received=String(text||'').length;
+        var phase=buildoutPhase('ai');
+        if(phase){phase.detail=providerLabel+(attempt>1?' · Versuch '+attempt:'')+' · '+received.toLocaleString('de-DE')+' Zeichen empfangen';renderBuildoutProcess();}
+      }).then(function(raw){
+        setBuildoutPhase('ai','done',providerLabel+(attempt>1?' · Versuch '+attempt:'')+' · '+String(raw||'').length.toLocaleString('de-DE')+' Zeichen erhalten');
+        return raw;
+      });
+    }
     state.buildoutStep=step.id;
     state.controller=new AbortController();
     state.buildoutRunning=true;
     setBusy(true);
-    return ensureBuildoutRepository(false).then(function(){
-      if(state.controller.signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});
+    startBuildoutProcess(step);
+    var github=currentProject().github||{};
+    var repoPromise;
+    if(!github.url){
+      setBuildoutPhase('repo','skipped','Kein Repository verknüpft');
+      repoPromise=Promise.resolve(null);
+    }else if(state.buildoutRepo&&!state.buildoutRepo.error){
+      setBuildoutPhase('repo','done','Bereits eingelesen: '+state.buildoutRepo.files.length+' Wissensdateien, '+state.buildoutRepo.entries.length+' Pfade');
+      repoPromise=Promise.resolve(state.buildoutRepo);
+    }else{
+      setBuildoutPhase('repo','active','');
+      repoPromise=ensureBuildoutRepository(!!state.buildoutRepo,function(message){setBuildoutPhase('repo','active',message);}).then(function(repo){
+        if(repo&&repo.error)setBuildoutPhase('repo','error','Nicht lesbar: '+repo.error+' – es wird ohne Repository fortgefahren');
+        else setBuildoutPhase('repo','done',repo.files.length+' Wissensdateien, '+repo.entries.length+' Pfade (Branch '+repo.branch+')');
+        return repo;
+      });
+    }
+    return repoPromise.then(function(){
+      abortCheck();
+      setBuildoutPhase('sources','active','');
       sources=selectKnowledgeBuildoutSources(currentBuildoutCatalog(),step.id,buildoutSourceLimit());
+      setBuildoutPhase('sources','done',sources.length?sources.length+' Quelle(n): '+sources.map(function(source){return source.label;}).join(' · ')
+        :'Keine passenden Quellen gefunden – die KI wird Rückfragen stellen');
+      setBuildoutPhase('prompt','active','');
       built=buildKnowledgeBuildoutPrompt({project:currentProject(),step:step,buildout:state.buildout,stepDocument:stepDocument,
-        sources:sources,maxBytes:knowledgeWorkbenchBudget(currentProvider())-knowledgeBytes(retryNote)});
-      setBuildoutStatus('KI bearbeitet „'+step.title+'“ mit '+sources.length+' zugeordneten Quelle(n) …'
-        +(built.truncated.length?' (gekürzt: '+built.truncated.length+' Teil(e))':''));
-      return requestKnowledgeAi(built.prompt,0.2);
+        sources:sources,maxBytes:knowledgeWorkbenchBudget(provider)-knowledgeBytes(retryNote)});
+      setBuildoutPhase('prompt','done',formatBytes(knowledgeBytes(built.prompt))+(stepDocument?' · inkl. bisherigem Bereichsdokument':'')
+        +(item.answers.length?' · '+item.answers.length+' Antwort(en)':'')
+        +(built.truncated.length?' · gekürzt: '+built.truncated.join(', '):''));
+      return askAi(built.prompt,0.2,1);
     }).then(function(raw){
+      abortCheck();
+      setBuildoutPhase('parse','active','Format wird geprüft');
       try{return parseKnowledgeBuildoutResult(raw);}
-      catch(_errFormat){return requestKnowledgeAi(built.prompt+retryNote,0).then(parseKnowledgeBuildoutResult);}
+      catch(formatError){
+        setBuildoutPhase('parse','active','Format ungültig ('+formatError.message+') – KI wird erneut angefragt');
+        return askAi(built.prompt+retryNote,0,2).then(function(retryRaw){
+          setBuildoutPhase('parse','active','Zweite Antwort wird geprüft');
+          return parseKnowledgeBuildoutResult(retryRaw);
+        });
+      }
     }).then(function(result){
-      setBuildoutStatus('Dokument für „'+step.title+'“ wird gespeichert …');
-      return upsertKnowledgeDocument(projectId,doc?doc.id:'',knowledgeBuildoutFileName(step),result.document).then(function(saved){
+      abortCheck();
+      setBuildoutPhase('parse','done',formatBytes(knowledgeBytes(result.document))+' Dokument · '
+        +(result.questions.length?result.questions.length+' Rückfrage(n)':'keine Rückfragen')+' · '+(result.complete?'vollständig':'unvollständig'));
+      var fileName=doc?doc.name:knowledgeBuildoutFileName(step);
+      setBuildoutPhase('history','active',fileName);
+      return upsertKnowledgeDocument(projectId,doc?doc.id:'',knowledgeBuildoutFileName(step),result.document,function(phase){
+        if(phase==='project'){
+          setBuildoutPhase('history','done',fileName+(doc?' · vorherige Version bleibt in der Historie':''));
+          setBuildoutPhase('document','active',fileName+' · Projekt wird an den Server übertragen');
+        }
+      }).then(function(saved){
+        setBuildoutPhase('document','done',saved.name+' ('+formatBytes(knowledgeBytes(result.document))+')');
         item.documentId=saved.id;
         item.fileName=saved.name;
         item.summary=result.summary;
@@ -7251,16 +7418,21 @@ function openProjectKnowledgeEditor(projectId,options){
         state.buildout.currentStep=step.id;
         delete state.buildoutDrafts[step.id];
         pushBuildoutLog(step.id,step.title+': '+(item.status==='done'?'erledigt':(item.status==='questions'?result.questions.length+' Rückfrage(n)':'Dokument aktualisiert')));
-        return persistBuildout();
+        return persistBuildout(true);
       }).then(function(){
+        finishBuildoutProcess('done');
         setBuildoutStatus(item.status==='questions'?'Die KI benötigt Informationen von dir. Bitte die Rückfragen beantworten.'
           :(item.status==='done'?'„'+step.title+'“ ist erledigt und als '+item.fileName+' abgelegt.'
             :'„'+step.title+'“ ist noch unvollständig. Schritt fortsetzen oder als erledigt markieren.'));
         return {status:item.status};
       });
     }).catch(function(error){
-      setBuildoutStatus(error&&error.name==='AbortError'?'Abgebrochen. Der zuletzt gespeicherte Stand bleibt erhalten.'
-        :'Schritt fehlgeschlagen: '+String(error&&error.message||error),true);
+      var aborted=error&&error.name==='AbortError';
+      finishBuildoutProcess(aborted?'aborted':'error',error);
+      var failed=state.buildoutProcess&&state.buildoutProcess.phases.find(function(phase){return phase.status==='error';});
+      var failedLabel=failed?(BUILDOUT_PHASES.find(function(entry){return entry.id===failed.id;})||{}).label:'';
+      setBuildoutStatus(aborted?'Abgebrochen. Der zuletzt gespeicherte Stand bleibt erhalten.'
+        :'Schritt fehlgeschlagen'+(failedLabel?' bei „'+failedLabel+'“':'')+': '+String(error&&error.message||error),true);
       return null;
     }).then(function(outcome){
       state.controller=null;

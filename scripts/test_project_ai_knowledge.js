@@ -1058,3 +1058,43 @@ test('Wissensaufbau legt Dateien an, fragt nach, arbeitet weiter und setzt nach 
   assert.match(reopened,/Welche Datenbank\?/);
   assert.equal(h.dialogs[1].querySelector('[data-buildout-tab-count]').textContent,'1/10');
 });
+
+test('Wissensaufbau zeigt jede Phase eines Schritts und meldet einen fehlgeschlagenen Speichervorgang statt zu hängen',async()=>{
+  const h=harness('ollama',{tree:[]});
+  delete h.project.github;
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen');
+  let id=0;
+  h.window.DataLayer.generateId=()=> 'doc-'+(++id);
+  h.window.LocalOllama.generate=async(path,payload,options)=>{
+    options.onProgress?.('===DOKUMENT===\n# Teil');
+    return {markdown:'===DOKUMENT===\n# Projektziel & Umfang\nInhalt\n===ZUSAMMENFASSUNG===\nOk.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'};
+  };
+  const flush=async()=>{for(let i=0;i<40;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  const click=action=>dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?action:null})}});
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  click('buildout-run');
+  await flush();
+  const process=dialog.querySelector('[data-buildout-process]').innerHTML;
+  for(const phase of ['Quellen zuordnen','KI-Auftrag erstellen','KI-Antwort abwarten','Antwort prüfen','Dokumentversion auf dem Server sichern',
+    'Bereichsdokument im Projekt speichern','Index-Dokument aktualisieren','Fortschritt speichern']){
+    assert.match(process,new RegExp('kw-phase is-done[^]*?'+phase.replace(/[-]/g,'\\-')),phase);
+  }
+  assert.match(process,/kw-phase is-skipped[^]*?Repository einlesen[^]*?Kein Repository verknüpft/);
+  assert.match(process,/Abgeschlossen/);
+
+  h.window.DataLayer.waitForProjectSave=()=>Promise.resolve(false);
+  click('buildout-select');
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-select':(name==='data-step'?'stack':null)})}});
+  click('buildout-run');
+  await flush();
+  const failed=dialog.querySelector('[data-buildout-process]').innerHTML;
+  assert.match(failed,/kw-phase is-error[^]*?Bereichsdokument im Projekt speichern[^]*?nicht bestätigt/);
+  assert.match(failed,/Abgebrochen mit Fehler/);
+  assert.match(dialog.querySelector('[data-buildout-status]').textContent,/fehlgeschlagen bei „Bereichsdokument im Projekt speichern“/);
+  assert.equal(dialog.querySelector('[data-knowledge-editor-action="buildout-stop"]').hidden,true);
+  assert.equal(h.project.aiKnowledge.buildout.steps.stack.status,'open');
+});

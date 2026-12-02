@@ -6104,6 +6104,31 @@ body.light-mode .team-load-done-section button.team-load-done-open:hover {
 .kw-buildout-answers li { display: grid; gap: 0.15rem; }
 .kw-buildout-answers span { color: var(--text-secondary); white-space: pre-wrap; }
 .kw-grow { flex: 1; min-width: 0; }
+.kw-buildout-process[hidden] { display: none; }
+.kw-process-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
+.kw-process-head h4 { display: flex; align-items: center; gap: 0.4rem; margin: 0; font-size: 0.92rem; }
+.kw-process-head h4 .material-symbols-rounded { color: var(--accent-blue); font-size: 1.15rem; }
+.kw-process { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.15rem; }
+.kw-phase {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 0.6rem;
+  padding: 0.45rem 0.55rem; border-radius: 0.6rem; border: 1px solid transparent;
+}
+.kw-phase-icon { font-size: 1.15rem; color: var(--text-muted); margin-top: 0.05rem; }
+.kw-phase-body { display: grid; gap: 0.1rem; min-width: 0; }
+.kw-phase-body strong { display: flex; align-items: center; gap: 0.35rem; font-size: 0.84rem; font-weight: 600; }
+.kw-phase-body strong .material-symbols-rounded { font-size: 1rem; color: var(--text-muted); }
+.kw-phase-body small { color: var(--text-secondary); font-size: 0.76rem; overflow-wrap: anywhere; }
+.kw-phase-time { color: var(--text-muted); font-size: 0.74rem; font-variant-numeric: tabular-nums; white-space: nowrap; margin-top: 0.15rem; }
+.kw-phase.is-pending { opacity: 0.55; }
+.kw-phase.is-active { border-color: color-mix(in srgb, var(--accent-blue) 45%, var(--border-color)); background: color-mix(in srgb, var(--accent-blue) 9%, var(--bg-card)); }
+.kw-phase.is-active .kw-phase-icon { color: var(--accent-blue); animation: kw-spin 1.1s linear infinite; }
+.kw-phase.is-done .kw-phase-icon { color: var(--accent-green); }
+.kw-phase.is-error { border-color: color-mix(in srgb, var(--accent-red) 45%, var(--border-color)); background: color-mix(in srgb, var(--accent-red) 8%, var(--bg-card)); }
+.kw-phase.is-error .kw-phase-icon,
+.kw-phase.is-error small { color: var(--accent-red); }
+.kw-phase.is-skipped { opacity: 0.5; }
+@keyframes kw-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .kw-phase.is-active .kw-phase-icon { animation: none; } }
 .kw-buildout-sources li { padding: 0.4rem 0.55rem; }
 .kw-buildout-sources strong { display: flex; align-items: center; gap: 0.3rem; white-space: normal; }
 .kw-buildout-sources strong .material-symbols-rounded { font-size: 1rem; color: var(--accent-blue); }
