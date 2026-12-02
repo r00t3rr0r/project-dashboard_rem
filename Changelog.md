@@ -9,6 +9,9 @@ die Versionierung folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+- Projektkarte: Bereich "Projektwissen" neu gegliedert — kompakte Kopfzeile mit Kennzahlen, Reiter (Übersicht, Dateien, Links, Notizen, Schmierzettel, Sensible Daten, .env, KI-Wissen) statt einer langen Kartenliste, Übersichtskacheln mit Kurzstatus, einheitliche Einträge mit Icon-Aktionen, Datei-Dropzone mit Speicherbalken, Formulare unterhalb der Listen und ein gegliederter KI-Bereich (Wissensdatei, Verbindung, einklappbarer Datenschutz-/Kontext-Hinweis); zuletzt gewählter Reiter bleibt pro Projekt erhalten (`modules/projects.js`, `styles.css`)
+
 ### Added
 - KI-Projektwissen-Editor: neue "KI-Werkbank" — Kontextdateien auswaehlen (textbasierte Anhaenge, KI-Dokumente, Notizen, Schmierzettel, Links sowie lokale Dateien nur fuer die Sitzung; Sensible Daten und .env werden nie uebertragen), freie Auftraege mit Vorlagen auf Editorinhalt, Markierung oder vorheriger KI-Antwort ausfuehren, Antworten versioniert weiterbearbeiten (Weiter bearbeiten, Zurueck/Vor) und direkt ablegen als KI-Dokument, Dateianhang, Notiz, Schmierzettel, Links (URLs), .env (KEY=VALUE-Zusammenfuehrung), Sensible Daten oder im Editor; "Erkenntnisse einsortieren" laesst die KI Inhalte den Ablagen zuordnen, die vor dem Speichern geprueft und ausgewaehlt werden (Secrets standardmaessig abgewaehlt). Dialogantworten lassen sich in die Werkbank uebernehmen (`modules/projects.js`)
 - Projekte-Seite: Schalter "Auf Dashboard anzeigen" je Projektkarte legt fest, welche Projekte in der Dashboard-Projektübersicht erscheinen (Feld `showOnDashboard`, standardmäßig sichtbar; nur mit Bearbeitungsrecht änderbar)
