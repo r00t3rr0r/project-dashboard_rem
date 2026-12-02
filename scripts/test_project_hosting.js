@@ -4,6 +4,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 const {test} = require('node:test');
 
+const flow = (counts={}) => Object.assign({attachmentCount:0,secretCount:0,noteCount:0,linkCount:0,tasksTotal:0,
+  teamMembers:[],releases:0,events:0,envSummary:{keyCount:0,sample:[]}}, counts);
+
 function harness(mode='admin') {
   const nodes = {};
   const document = {
@@ -136,9 +139,11 @@ test('knowledge and hosting data are grouped and editable', () => {
   const html = api.renderProjectHeadResources({
     id:'p1', aiKnowledge:{filePath:'data/project-knowledge/p1.md',lastGeneratedAt:'2030-01-01'},
     hosting:{url:'https://example.com/',domainExpiry:'2000-01-01',nameServers:'ns1.example.com',paidUntil:'2000-01-01',billingInterval:'jährlich'}
-  }, {attachmentCount:1,secretCount:2,noteCount:3,linkCount:4}, true);
+  }, flow({attachmentCount:1,secretCount:2,noteCount:3,linkCount:4}), true);
   assert.match(html, /Wissensdatei öffnen/);
-  assert.match(html, /1 Anhänge · 2 Secrets · 3 Notizen · 4 Links/);
+  assert.match(html, /class="project-infohub infohub-shell"/);
+  assert.match(html, /class="infohub-shell project-hosting-hub"/);
+  assert.match(html, /data-hosting-edit/);
   assert.match(html, /abgelaufen/);
   assert.match(html, /Hosting speichern/);
   for (const label of ['Hosting & Server', 'Domain & DNS', 'SSL / TLS', 'Vertrag & Abrechnung', 'Nameserver', 'Bezahlt bis', 'Nächste Rechnung']) {
@@ -155,7 +160,7 @@ test('AI project knowledge is hidden from non-admin project cards', () => {
   const html = api.renderProjectHeadResources({
     id:'p1', aiKnowledge:{filePath:'data/project-knowledge/p1.md'},
     hosting:{url:'https://example.com/'}
-  }, {attachmentCount:0,secretCount:0,noteCount:0,linkCount:0}, false);
+  }, flow(), false);
   assert.doesNotMatch(html, /Wissensdatei öffnen/);
   assert.match(html, /Hosting &amp; Live-Status/);
 });
@@ -164,7 +169,7 @@ test('legacy knowledge paths with a leading slash remain accessible to admins', 
   const api = harness();
   const html = api.renderProjectHeadResources({
     id:'p1', aiKnowledge:{filePath:'/data/project-knowledge/p1.md'}, hosting:{}
-  }, {attachmentCount:0,secretCount:0,noteCount:0,linkCount:0}, true);
+  }, flow(), true);
   assert.match(html, /\/api\/ai\/project-knowledge\?projectId=p1/);
 });
 

@@ -443,44 +443,30 @@
     });
 
     wrapper.querySelectorAll('.project-card').forEach(function(card) {
-      var disclosure = card.querySelector('.project-card-disclosure');
-      if (disclosure) disclosure.open = false;
-      // Projektwissen bleibt bedienbar und steht ohne Aufklappen der Karte direkt unter dem Kartenkopf.
-      var infohub = card.querySelector('.project-infohub');
-      if (infohub && disclosure) disclosure.parentNode.insertBefore(infohub, disclosure.nextSibling);
-      var panel = card.querySelector('.hosting-live-panel');
-      var server = card.querySelector('[data-hosting-server-summary]');
-      if (!panel || !server) return;
-      var grid = server.parentNode;
-      var status = panel.querySelector('[data-hosting-status]');
-      var screenshot = panel.querySelector('.hosting-screenshot');
-      var links = panel.querySelector('.hosting-quick-links');
-      var certificate = card.querySelector('[data-hosting-certificate-summary]');
-      var project = window.DataLayer.getProjectById(server.getAttribute('data-hosting-server-summary'));
+      var hostingHub = card.querySelector('.project-hosting-hub');
+      var project = window.DataLayer.getProjectById(card.getAttribute('data-project-id'));
       var projects = window.ProjectsModule;
+      if (!hostingHub) return;
       if (project && projects) {
-        if (status) status.innerHTML = projects.renderDashboardHostingStatus(project);
-        server.innerHTML = projects.renderDashboardHostingServer(project);
-        if (certificate) certificate.innerHTML = projects.renderDashboardHostingCertificate(project);
+        hostingHub.querySelectorAll('[data-hosting-status]').forEach(function(node) { node.innerHTML = projects.renderDashboardHostingStatus(project); });
+        hostingHub.querySelectorAll('[data-hosting-server-summary]').forEach(function(node) { node.innerHTML = projects.renderDashboardHostingServer(project); });
+        hostingHub.querySelectorAll('[data-hosting-certificate-summary]').forEach(function(node) { node.innerHTML = projects.renderDashboardHostingCertificate(project); });
       }
-      if (status) {
-        var monitoring = document.createElement('section');
-        monitoring.className = 'hosting-summary-card dashboard-hosting-monitoring';
-        monitoring.innerHTML = '<h5><span class="material-symbols-rounded" aria-hidden="true">monitor_heart</span>Live-Überwachung</h5>';
-        monitoring.appendChild(status);
-        if (links) monitoring.appendChild(links);
-        grid.insertBefore(monitoring, server);
-      }
-      if (screenshot) {
-        screenshot.className = 'hosting-summary-card dashboard-hosting-screenshot';
-        var heading = screenshot.querySelector('.hosting-panel-kicker');
-        if (heading) heading.outerHTML = '<h5><span class="material-symbols-rounded" aria-hidden="true">image</span>Live-URL Screenshot</h5>';
-        grid.appendChild(screenshot);
-      }
-      panel.remove();
-      grid.querySelectorAll('[data-action="refresh-hosting-screenshot"]').forEach(function(button) {
+      hostingHub.querySelectorAll('[data-action="refresh-hosting-screenshot"]').forEach(function(button) {
         button.remove();
       });
+      // Bearbeitung bleibt der Projektseite vorbehalten; ein dort aktiver Reiter faellt auf die Uebersicht zurueck.
+      var editActive = !!hostingHub.querySelector('.infohub-panel[data-hosting-edit]:not([hidden])');
+      hostingHub.querySelectorAll('[data-hosting-edit]').forEach(function(node) { node.remove(); });
+      if (editActive) {
+        var overviewPanel = hostingHub.querySelector('[data-infohub-panel="overview"]');
+        var overviewTab = hostingHub.querySelector('.infohub-tab[data-tab="overview"]');
+        if (overviewPanel) overviewPanel.removeAttribute('hidden');
+        if (overviewTab) {
+          overviewTab.classList.add('active');
+          overviewTab.setAttribute('aria-selected', 'true');
+        }
+      }
     });
 
     // Duplicate IDs wuerden Inputs/Labels in zwei Seitenbereichen kollidieren.
@@ -491,7 +477,7 @@
     // Dashboard zeigt die Projekte als Uebersicht im Lesemodus.
     wrapper.querySelectorAll('input, select, textarea, button').forEach(function(node) {
       if (node.hasAttribute('data-project-task-dialog')) return;
-      if (node.closest('.project-infohub') || node.matches('button[data-action="open-infohub"]')) return;
+      if (node.closest('.project-infohub') || node.matches('[data-action="infohub-tab"]')) return;
       if (node.matches('button[data-action="view-hosting-screenshot"]')) {
         node.setAttribute('data-dashboard-hosting-screenshot', node.getAttribute('data-id'));
         node.removeAttribute('data-action');
@@ -504,7 +490,7 @@
     });
 
     wrapper.querySelectorAll('[data-action]').forEach(function(node) {
-      if (node.closest('.project-infohub') || node.matches('button[data-action="open-infohub"]')) return;
+      if (node.closest('.project-infohub') || node.matches('[data-action="infohub-tab"]')) return;
       node.removeAttribute('data-action');
     });
 

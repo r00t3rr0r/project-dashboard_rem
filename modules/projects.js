@@ -2019,7 +2019,7 @@ function calculateProjectStartProjection(project){
   };
 }
 
-function renderProjectStartPlanInline(project,canEdit){
+function renderProjectStartPlanInline(project,canEdit,menuHtml){
   var projection=calculateProjectStartProjection(project);
   var showStartTemplate=shouldShowProjectStartTemplate(project,projection);
   var runningSummary=calculateRunningProjectSummary(project);
@@ -2059,6 +2059,7 @@ function renderProjectStartPlanInline(project,canEdit){
       +(chips.length?'<div class="project-card-head-inline-chips">'+chips.join('')+'</div>':'')
       +actions
     +'</div>'
+    +(menuHtml||'')
   +'</div>';
 }
 
@@ -3533,6 +3534,41 @@ function renderInfoHubAiPanel(project,flow,aiState,run){
     +'</details>';
 }
 
+function infohubBadgeHtml(tab){
+  if(tab.status)return '<span class="ai-health-pill '+tab.status.cls+'"'+(tab.pillAttr||'')+'>'+escapeHtml(tab.status.text)+'</span>';
+  if(tab.dot)return '<span class="infohub-tab-dot" title="Enthält Inhalt"></span>';
+  return tab.count===null||tab.count===undefined?'':'<span class="infohub-tab-count">'+tab.count+'</span>';
+}
+
+function infohubTabsHtml(tabs,active,projectId,prefix,label){
+  var id=escapeHtml(projectId);
+  return '<div class="infohub-tabs" role="tablist" aria-label="'+escapeHtml(label)+'">'+tabs.map(function(tab){
+    var on=tab.id===active;
+    return '<button type="button" role="tab" class="infohub-tab'+(on?' active':'')+'" id="'+prefix+'-tab-'+id+'-'+tab.id+'" aria-controls="'+prefix+'-panel-'+id+'-'+tab.id+'" aria-selected="'+on+'" data-action="infohub-tab" data-id="'+id+'" data-tab="'+tab.id+'"'+(tab.attrs||'')+'>'
+      +'<span class="material-symbols-rounded" aria-hidden="true">'+tab.icon+'</span>'+escapeHtml(tab.label)+infohubBadgeHtml(tab)+'</button>';
+  }).join('')+'</div>';
+}
+
+function infohubPanelHtml(tabId,active,projectId,prefix,content,attrs){
+  var id=escapeHtml(projectId);
+  return '<section class="infohub-panel" role="tabpanel" id="'+prefix+'-panel-'+id+'-'+tabId+'" aria-labelledby="'+prefix+'-tab-'+id+'-'+tabId+'" data-infohub-panel="'+tabId+'"'+(attrs||'')+(tabId===active?'':' hidden')+'>'+content+'</section>';
+}
+
+function infohubTilesHtml(tabs,projectId){
+  var id=escapeHtml(projectId);
+  return '<div class="infohub-tiles">'+tabs.map(function(tab){
+    return '<button type="button" class="infohub-tile" data-action="infohub-tab" data-id="'+id+'" data-tab="'+tab.id+'">'
+      +'<span class="infohub-tile-head"><span class="material-symbols-rounded" aria-hidden="true">'+tab.icon+'</span>'+escapeHtml(tab.label)
+      +(tab.status?'<span class="ai-health-pill '+tab.status.cls+'"'+(tab.pillAttr||'')+'>'+escapeHtml(tab.status.text)+'</span>':(tab.count===undefined||tab.count===null?'':'<strong>'+tab.count+'</strong>'))+'</span>'
+      +'<small>'+escapeHtml(tab.summary||'')+'</small></button>';
+  }).join('')+'</div>';
+}
+
+function infohubActiveTab(tabs,key){
+  var active=INFOHUB_TAB_STATE[key];
+  return tabs.some(function(tab){return tab.id===active;})?active:'overview';
+}
+
 function renderInfoHub(project,flow){
   var hub=ensureProjectInfoHub(project);
   var aiState=ensureProjectAiKnowledge(project);
@@ -3563,17 +3599,8 @@ function renderInfoHub(project,flow){
   ];
   if(isAdmin)tabs.push({id:'ai',icon:'auto_awesome',label:'KI-Wissen',status:aiStatus,
     summary:aiState.lastGeneratedAt?'Letzter Lauf: '+formatDateTime(aiState.lastGeneratedAt):(aiState.filePath?'Wissensdatei vorhanden':'Noch nicht erzeugt')});
-  var active=INFOHUB_TAB_STATE[project.id];
-  if(!tabs.some(function(tab){return tab.id===active;}))active='overview';
-
-  function panel(tabId,content){
-    return '<section class="infohub-panel" role="tabpanel" id="infohub-panel-'+id+'-'+tabId+'" aria-labelledby="infohub-tab-'+id+'-'+tabId+'" data-infohub-panel="'+tabId+'"'+(tabId===active?'':' hidden')+'>'+content+'</section>';
-  }
-  function badge(tab){
-    if(tab.status)return '<span class="ai-health-pill '+tab.status.cls+'">'+escapeHtml(tab.status.text)+'</span>';
-    if(tab.dot)return '<span class="infohub-tab-dot" title="Enthält Inhalt"></span>';
-    return tab.count===null||tab.count===undefined?'':'<span class="infohub-tab-count">'+tab.count+'</span>';
-  }
+  var active=infohubActiveTab(tabs,project.id);
+  function panel(tabId,content){return infohubPanelHtml(tabId,active,project.id,'infohub',content);}
 
   var stats=[
     {icon:'attach_file',value:hub.attachments.length,label:'Dateien'},
@@ -3582,12 +3609,7 @@ function renderInfoHub(project,flow){
     {icon:'lock',value:hub.secrets.length,label:'Sensible Daten'}
   ];
 
-  var overview='<div class="infohub-tiles">'+tabs.filter(function(tab){return tab.id!=='overview';}).map(function(tab){
-    return '<button type="button" class="infohub-tile" data-action="infohub-tab" data-id="'+id+'" data-tab="'+tab.id+'">'
-      +'<span class="infohub-tile-head"><span class="material-symbols-rounded" aria-hidden="true">'+tab.icon+'</span>'+escapeHtml(tab.label)
-      +(tab.status?'<span class="ai-health-pill '+tab.status.cls+'">'+escapeHtml(tab.status.text)+'</span>':(tab.count===undefined?'':'<strong>'+tab.count+'</strong>'))+'</span>'
-      +'<small>'+escapeHtml(tab.summary)+'</small></button>';
-  }).join('')+'</div>';
+  var overview=infohubTilesHtml(tabs.filter(function(tab){return tab.id!=='overview';}),project.id);
 
   var files=infohubPanelHead('attach_file','Dateianhänge','Dokumente, Exporte und KI-Dokumente des Projekts.',hub.attachments.length+' Datei(en)')
     +'<div class="infohub-usage" title="'+usage+'% des Projektlimits belegt"><div class="infohub-usage-bar"><span style="width:'+usage+'%"></span></div>'
@@ -3635,7 +3657,7 @@ function renderInfoHub(project,flow){
       +renderInfoHubAiPanel(project,flow,aiState,run)):'');
 
   return ''
-    +'<details class="project-infohub" data-project-state-key="project-infohub-'+id+'">'
+    +'<details class="project-infohub infohub-shell" data-hub-key="'+id+'" data-project-state-key="project-infohub-'+id+'">'
     +'<summary class="infohub-summary">'
     +'<span class="infohub-summary-icon" aria-hidden="true"><span class="material-symbols-rounded">inventory_2</span></span>'
     +'<span class="infohub-summary-text"><strong>Projektwissen</strong><small>Dateien, Links, Notizen, Zugangsdaten'+(isAdmin?' und KI-Wissen':'')+'</small></span>'
@@ -3645,11 +3667,7 @@ function renderInfoHub(project,flow){
     +'<span class="material-symbols-rounded infohub-chevron" aria-hidden="true">expand_more</span>'
     +'</summary>'
     +'<div class="infohub-body">'
-    +'<div class="infohub-tabs" role="tablist" aria-label="Bereiche des Projektwissens">'+tabs.map(function(tab){
-      var on=tab.id===active;
-      return '<button type="button" role="tab" class="infohub-tab'+(on?' active':'')+'" id="infohub-tab-'+id+'-'+tab.id+'" aria-controls="infohub-panel-'+id+'-'+tab.id+'" aria-selected="'+on+'" data-action="infohub-tab" data-id="'+id+'" data-tab="'+tab.id+'">'
-        +'<span class="material-symbols-rounded" aria-hidden="true">'+tab.icon+'</span>'+escapeHtml(tab.label)+badge(tab)+'</button>';
-    }).join('')+'</div>'
+    +infohubTabsHtml(tabs,active,project.id,'infohub','Bereiche des Projektwissens')
     +'<div class="infohub-panels">'+panels+'</div>'
     +'</div>'
     +'</details>';
@@ -3951,43 +3969,174 @@ function openHostingScreenshot(project){
   dialog.showModal();
 }
 
-function renderProjectHeadResources(project,flow,canEdit){
-  var ai=ensureProjectAiKnowledge(project);
-  var showAiKnowledge=isProjectKnowledgeAdmin();
+function hostingStatusInfo(project){
   var hosting=project.hosting||{};
-  var knowledgePath=/^\/?data\/project-knowledge\/[A-Za-z0-9._-]+\.md$/.test(ai.filePath)?ai.filePath:'';
+  if(!hosting.url)return {cls:'unknown',text:'Keine Live-URL',detail:'Live-URL im Reiter „Bearbeiten“ hinterlegen'};
+  if(HOSTING_CHECKS_ERROR)return {cls:'error',text:'Überwachung n. v.',detail:HOSTING_CHECKS_ERROR};
+  var check=getLatestHostingCheck(project);
+  if(!check)return {cls:'unknown',text:'Ungeprüft',detail:'Automatische Prüfung alle 5 Minuten'};
+  var age=Date.now()-Date.parse(check.checkedAt);
+  var detail='HTTP '+(check.httpStatus||'–')+' · '+check.responseMs+' ms · '+formatDateTime(check.checkedAt);
+  if(!isFinite(age)||age>12*60*1000)return {cls:'warning',text:'Prüfung veraltet',detail:'Letzte Prüfung: '+formatDateTime(check.checkedAt)};
+  if(check.status==='up')return {cls:'ok',text:'Erreichbar',detail:detail};
+  if(check.status==='redirect')return {cls:'warning',text:'Weiterleitung',detail:detail};
+  return {cls:'error',text:'Nicht erreichbar',detail:detail};
+}
+
+function hostingSslInfo(project){
+  var check=getLatestHostingCheck(project);
+  var notAfter=check&&check.certificate&&check.certificate.notAfter;
+  var timestamp=Date.parse(notAfter||'');
+  if(!isFinite(timestamp))return null;
+  var days=Math.ceil((timestamp-Date.now())/86400000);
+  return {cls:days<0?'error':(days<=30?'warning':'ok'),text:days<0?'Abgelaufen':days+' Tage',detail:'Läuft ab: '+formatDate(notAfter)};
+}
+
+function hostingDeadlines(hosting){
+  return [['Domain',hosting.domainExpiry,false],['SSL (manuell)',hosting.certificateExpiry,false],['Bezahlt bis',hosting.paidUntil,false],['Nächste Rechnung',hosting.nextInvoiceDate,true]]
+    .filter(function(item){return item[1];}).map(function(item){
+      var end=new Date(item[1]+'T23:59:59').getTime();
+      var days=isFinite(end)?Math.ceil((end-Date.now())/86400000):null;
+      return {label:item[0],value:item[1],invoice:item[2],days:days,urgent:days===null||days<=30};
+    }).sort(function(a,b){return (a.days===null?-Infinity:a.days)-(b.days===null?-Infinity:b.days);});
+}
+
+function renderHostingHub(project,canEdit){
+  var hosting=project.hosting||{};
+  var id=escapeHtml(project.id);
+  var key=project.id+'::hosting';
   var liveUrl=safeHostingUrl(hosting.url);
   var adminUrl=safeHostingUrl(hosting.adminUrl);
-  var html='<section class="project-head-resources" aria-label="Projektwissen und Hosting">'
-    +(showAiKnowledge?'<div class="project-resources-heading"><span class="material-symbols-rounded" aria-hidden="true">folder_open</span><strong>KI-Projektwissen</strong></div>'
-    +(knowledgePath?'<a href="/api/ai/project-knowledge?projectId='+encodeURIComponent(project.id)+'" target="_blank" rel="noopener noreferrer">Wissensdatei öffnen</a><p>Aktualisiert: '+escapeHtml(formatDateTime(ai.lastEditedAt||ai.lastGeneratedAt))+'</p>':'<p>Noch keine Wissensdatei verfügbar.</p>'):'')
-    +'<button type="button" class="project-resources-link" data-action="open-infohub" data-id="'+escapeHtml(project.id)+'">Verwalten · '+flow.attachmentCount+' Anhänge · '+flow.secretCount+' Secrets · '+flow.noteCount+' Notizen · '+flow.linkCount+' Links</button>'
-    +'<div class="project-resources-heading hosting-heading"><span class="material-symbols-rounded" aria-hidden="true">dns</span><div><strong>Hosting &amp; Live-Status</strong><small>Projektbetrieb im Überblick</small></div></div>'
-    +'<div class="hosting-live-panel"><div class="hosting-panel-kicker">Live-Überwachung</div><div data-hosting-status="'+escapeHtml(project.id)+'">'+renderHostingStatus(project)+'</div>'
-    +'<div class="hosting-screenshot"><div class="hosting-panel-kicker">Live-URL Screenshot</div><div data-hosting-screenshot="'+escapeHtml(project.id)+'">'+renderHostingScreenshot(project,canEdit)+'</div></div>'
-    +'<div class="hosting-quick-links">'+(liveUrl?'<a href="'+escapeHtml(liveUrl)+'" target="_blank" rel="noopener noreferrer">Live-Projekt ↗</a>':'')
-    +(adminUrl?'<a href="'+escapeHtml(adminUrl)+'" target="_blank" rel="noopener noreferrer">Verwaltung ↗</a>':'')+'</div></div>'
-    +'<div class="hosting-summary-grid">'
-    +'<div data-hosting-server-summary="'+escapeHtml(project.id)+'">'+renderHostingServerSummary(project)+'</div>'
-    +renderHostingSummary('Domain & DNS','language',[
-      ['Domain',hosting.domain],['Registrar',hosting.registrar],['DNS-Anbieter',hosting.dnsProvider],['Nameserver',hosting.nameServers],['DNS-Hinweise',hosting.dnsRecords]])
-    +'<div data-hosting-certificate-summary="'+escapeHtml(project.id)+'">'+renderHostingCertificateSummary(project)+'</div>'
-    +renderHostingSummary('Vertrag & Abrechnung','receipt_long',[
-      ['Betrag',hosting.billingAmount?[hosting.billingAmount,hosting.billingCurrency].filter(Boolean).join(' '):''],
-      ['Intervall',hosting.billingInterval],
-      ['Autom. Verlängerung',hostingYesNo(hosting.autoRenew)],['Vertrag / Kunde',hosting.contractId],['Hinweise',hosting.billingNotes]])
-    +'</div><div class="hosting-deadlines"><span class="hosting-panel-kicker">Termine · manuell gepflegt</span>'
-    +(hosting.domainExpiry?renderHostingExpiry('Domain',hosting.domainExpiry):'')
-    +(hosting.certificateExpiry?renderHostingExpiry('SSL (manuell)',hosting.certificateExpiry):'')
-    +(hosting.paidUntil?renderHostingExpiry('Bezahlt bis',hosting.paidUntil):'')
-    +(hosting.nextInvoiceDate?renderHostingExpiry('Nächste Rechnung',hosting.nextInvoiceDate,true):'')
-    +(!hosting.domainExpiry&&!hosting.certificateExpiry&&!hosting.paidUntil&&!hosting.nextInvoiceDate?'<p>Keine Termine hinterlegt.</p>':'')+'</div>'
-    +'<details class="hosting-editor" data-project-state-key="hosting-editor-'+escapeHtml(project.id)+'"><summary>Hosting-Daten '+(canEdit?'bearbeiten':'anzeigen')+'</summary>'
+  var host='';
+  try{host=liveUrl?new URL(liveUrl).host:'';}catch(_errHost){host='';}
+  var status=hostingStatusInfo(project);
+  var ssl=hostingSslInfo(project);
+  var deadlines=hostingDeadlines(hosting);
+  var urgent=deadlines.filter(function(item){return item.urgent;}).length;
+  var pillAttr=' data-hosting-pill="'+id+'"';
+  var amount=hosting.billingAmount?[hosting.billingAmount,hosting.billingCurrency].filter(Boolean).join(' '):'';
+
+  var tabs=[
+    {id:'overview',icon:'space_dashboard',label:'Übersicht'},
+    {id:'live',icon:'monitor_heart',label:'Live-Status',status:status,pillAttr:pillAttr,summary:status.detail},
+    {id:'server',icon:'dns',label:'Server',summary:[hosting.provider,hosting.plan,hosting.environment].filter(Boolean).join(' · ')||'Keine Angaben'},
+    {id:'domain',icon:'language',label:'Domain & DNS',summary:[hosting.domain,hosting.dnsProvider].filter(Boolean).join(' · ')||'Keine Angaben'},
+    {id:'ssl',icon:'verified_user',label:'SSL / TLS',status:ssl,summary:ssl?ssl.detail:(hosting.certificateProvider||'Keine Prüfdaten')},
+    {id:'billing',icon:'receipt_long',label:'Vertrag',summary:[amount,hosting.billingInterval].filter(Boolean).join(' · ')||'Keine Angaben'},
+    {id:'deadlines',icon:'event',label:'Termine',count:deadlines.length,
+      summary:deadlines.length?deadlines[0].label+': '+formatDate(deadlines[0].value):'Keine Termine hinterlegt'},
+    {id:'edit',icon:canEdit?'edit':'description',label:canEdit?'Bearbeiten':'Alle Angaben',attrs:' data-hosting-edit'}
+  ];
+  var active=infohubActiveTab(tabs,key);
+  function panel(tabId,content,attrs){return infohubPanelHtml(tabId,active,project.id,'hosting',content,attrs);}
+
+  var quickLinks=(liveUrl||adminUrl)?'<div class="infohub-actions hosting-quick-links">'
+    +(liveUrl?'<a class="btn btn-secondary" href="'+infohubAttr(liveUrl)+'" target="_blank" rel="noopener noreferrer"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>Live-Projekt</a>':'')
+    +(adminUrl?'<a class="btn btn-secondary" href="'+infohubAttr(adminUrl)+'" target="_blank" rel="noopener noreferrer"><span class="material-symbols-rounded" aria-hidden="true">admin_panel_settings</span>Verwaltung</a>':'')
+    +'</div>':'';
+
+  var overview=infohubTilesHtml(tabs.filter(function(tab){return tab.id!=='overview'&&tab.id!=='edit';}),project.id)+quickLinks;
+
+  var live=infohubPanelHead('monitor_heart','Live-Überwachung',liveUrl?escapeHtml(liveUrl):'Noch keine Live-URL hinterlegt.','')
+    +'<div class="hosting-block" data-hosting-status="'+id+'">'+renderHostingStatus(project)+'</div>'
+    +'<section class="infohub-subsection"><h5><span class="material-symbols-rounded" aria-hidden="true">image</span>Live-URL Screenshot</h5>'
+    +'<div class="hosting-block" data-hosting-screenshot="'+id+'">'+renderHostingScreenshot(project,canEdit)+'</div></section>'
+    +quickLinks;
+
+  var server=infohubPanelHead('dns','Hosting &amp; Server','Anbieter, Tarif, Umgebung und DNS-Auflösung der Live-URL.','')
+    +'<div class="hosting-block" data-hosting-server-summary="'+id+'">'+renderHostingServerSummary(project)+'</div>';
+
+  var domain=infohubPanelHead('language','Domain &amp; DNS','Registrierung, DNS-Anbieter und Nameserver.','')
+    +'<div class="hosting-block">'+renderHostingSummary('Domain & DNS','language',[
+      ['Domain',hosting.domain],['Registrar',hosting.registrar],['DNS-Anbieter',hosting.dnsProvider],['Nameserver',hosting.nameServers],['DNS-Hinweise',hosting.dnsRecords]])+'</div>';
+
+  var certificate=infohubPanelHead('verified_user','SSL / TLS','Zertifikat der Live-URL (automatisch geprüft) und manuelle Angaben.',ssl?'<span class="ai-health-pill '+ssl.cls+'">'+escapeHtml(ssl.text)+'</span>':'')
+    +'<div class="hosting-block" data-hosting-certificate-summary="'+id+'">'+renderHostingCertificateSummary(project)+'</div>';
+
+  var billing=infohubPanelHead('receipt_long','Vertrag &amp; Abrechnung','Konditionen und Vertragsreferenzen – keine Zahlungsdaten speichern.','')
+    +'<div class="hosting-block">'+renderHostingSummary('Vertrag & Abrechnung','receipt_long',[
+      ['Betrag',amount],['Intervall',hosting.billingInterval],
+      ['Autom. Verlängerung',hostingYesNo(hosting.autoRenew)],['Vertrag / Kunde',hosting.contractId],['Hinweise',hosting.billingNotes]])+'</div>';
+
+  var dates=infohubPanelHead('event','Termine','Manuell gepflegte Fristen; Warnung ab 30 Tagen vor Ablauf.',deadlines.length+' Termin(e)')
+    +(deadlines.length?'<ul class="infohub-list">'+deadlines.map(function(item){
+      return '<li class="infohub-item"><span class="infohub-item-icon'+(item.urgent?' is-warning':'')+'" aria-hidden="true"><span class="material-symbols-rounded">'+(item.invoice?'request_quote':'event')+'</span></span>'
+        +'<div class="infohub-item-body hosting-block">'+renderHostingExpiry(item.label,item.value,item.invoice)+'</div></li>';
+    }).join('')+'</ul>':infohubEmpty('event_available','Keine Termine hinterlegt.'));
+
+  var edit=infohubPanelHead(canEdit?'edit':'description',canEdit?'Hosting-Daten bearbeiten':'Hosting-Daten','DNS und SSL beziehen sich auf die Live-URL. Alle übrigen Angaben werden manuell gepflegt. Keine Passwörter oder Zahlungsdaten speichern.','')
     +HOSTING_FIELD_GROUPS.map(function(group){return renderHostingEditorGroup(group,hosting,canEdit);}).join('')
-    +'<p>DNS und SSL beziehen sich auf die Live-URL. Alle übrigen Angaben werden manuell gepflegt. Keine Passwörter oder Zahlungsdaten speichern.</p>'
-    +(canEdit?'<button type="button" class="btn btn-secondary" data-action="save-hosting" data-id="'+escapeHtml(project.id)+'">Hosting speichern</button>':'')
-    +'</details></section>';
-  return html;
+    +(canEdit?'<div class="infohub-form-actions"><button type="button" class="btn btn-primary" data-action="save-hosting" data-id="'+id+'">Hosting speichern</button></div>':'');
+
+  var chips='<span class="ai-health-pill '+status.cls+'"'+pillAttr+'>'+escapeHtml(status.text)+'</span>'
+    +(ssl?'<span class="infohub-stat'+(ssl.cls==='ok'?'':' is-'+ssl.cls)+'" title="SSL-Zertifikat: '+infohubAttr(ssl.detail)+'"><span class="material-symbols-rounded" aria-hidden="true">verified_user</span>'+escapeHtml(ssl.text)+'</span>':'')
+    +'<span class="infohub-stat'+(deadlines.length?'':' is-empty')+(urgent?' is-warning':'')+'" title="'+deadlines.length+' Termine'+(urgent?', '+urgent+' bald fällig':'')+'"><span class="material-symbols-rounded" aria-hidden="true">event</span>'+deadlines.length+'</span>';
+
+  return '<details class="infohub-shell project-hosting-hub" data-hub-key="'+infohubAttr(key)+'" data-project-state-key="project-hosting-'+id+'">'
+    +'<summary class="infohub-summary">'
+    +'<span class="infohub-summary-icon" aria-hidden="true"><span class="material-symbols-rounded">dns</span></span>'
+    +'<span class="infohub-summary-text"><strong>Hosting &amp; Live-Status</strong><small>'+escapeHtml([host||'Keine Live-URL hinterlegt',hosting.provider].filter(Boolean).join(' · '))+'</small></span>'
+    +'<span class="infohub-summary-stats">'+chips+'</span>'
+    +'<span class="material-symbols-rounded infohub-chevron" aria-hidden="true">expand_more</span>'
+    +'</summary>'
+    +'<div class="infohub-body">'
+    +infohubTabsHtml(tabs,active,project.id,'hosting','Bereiche Hosting & Live-Status')
+    +'<div class="infohub-panels">'
+    +panel('overview',overview)+panel('live',live)+panel('server',server)+panel('domain',domain)
+    +panel('ssl',certificate)+panel('billing',billing)+panel('deadlines',dates)+panel('edit',edit,' data-hosting-edit')
+    +'</div></div></details>';
+}
+
+// Placeholder in the head column; the card renderer replaces it once all detail blocks are built.
+var PROJECT_DETAILS_SLOT='<!--project-details-hub-->';
+
+function renderProjectDetailsHub(project,blocks,info){
+  var id=escapeHtml(project.id);
+  var key=project.id+'::details';
+  var statusPill={cls:info.blocked?'error':(info.statusLabel==='Abgeschlossen'?'ok':'unknown'),text:info.statusLabel};
+  var tabs=[
+    {id:'overview',icon:'space_dashboard',label:'Übersicht'},
+    {id:'flow',icon:'timeline',label:'Ablauf & Fortschritt',count:info.progress+'%',summary:info.statusLabel+' · '+info.progressLabel},
+    {id:'tasks',icon:'task_alt',label:'Aufgaben',count:info.taskCount,
+      summary:info.overdue?info.overdue+' überfällig':(info.dueSoon?info.dueSoon+' bald fällig':'Keine fälligen Aufgaben')},
+    {id:'github',icon:'code',label:'GitHub',count:info.repo?info.commits:null,summary:info.repo||'Nicht verknüpft'},
+    {id:'blocker',icon:'block',label:'Blocker',status:info.blocked?{cls:'error',text:'Blockiert'}:{cls:'ok',text:'Frei'},
+      summary:info.blocked?'Projekt ist aktiv blockiert':'Kein aktiver Blocker'},
+    {id:'meeting',icon:'groups',label:'Meeting',status:info.meetingClosed?{cls:'unknown',text:'Closed'}:{cls:'ok',text:'Open'},
+      summary:info.meetingEntries+' Einträge'}
+  ];
+  var active=infohubActiveTab(tabs,key);
+  function panel(tabId,icon,title,description,content){
+    return infohubPanelHtml(tabId,active,project.id,'details',infohubPanelHead(icon,title,description,'')+content);
+  }
+  var chips='<span class="ai-health-pill '+statusPill.cls+'">'+escapeHtml(statusPill.text)+'</span>'
+    +'<span class="infohub-stat" title="Fortschritt"><span class="material-symbols-rounded" aria-hidden="true">trending_up</span>'+info.progress+'%</span>'
+    +'<span class="infohub-stat'+(info.taskCount?'':' is-empty')+(info.overdue?' is-error':'')+'" title="'+info.taskCount+' Aufgaben'+(info.overdue?', '+info.overdue+' überfällig':'')+'"><span class="material-symbols-rounded" aria-hidden="true">task_alt</span>'+info.taskCount+'</span>';
+  return '<details class="infohub-shell project-details-hub project-card-sections" data-hub-key="'+infohubAttr(key)+'" data-project-state-key="project-details-'+id+'">'
+    +'<summary class="infohub-summary">'
+    +'<span class="infohub-summary-icon" aria-hidden="true"><span class="material-symbols-rounded">analytics</span></span>'
+    +'<span class="infohub-summary-text"><strong>Projektdetails</strong><small>Ablauf, Aufgaben, GitHub, Blocker und Meetings</small></span>'
+    +'<span class="infohub-summary-stats">'+chips+'</span>'
+    +'<span class="material-symbols-rounded infohub-chevron" aria-hidden="true">expand_more</span>'
+    +'</summary>'
+    +'<div class="infohub-body">'
+    +infohubTabsHtml(tabs,active,project.id,'details','Bereiche der Projektdetails')
+    +'<div class="infohub-panels">'
+    +infohubPanelHtml('overview',active,project.id,'details',infohubTilesHtml(tabs.filter(function(tab){return tab.id!=='overview';}),project.id))
+    +panel('flow','timeline','Projektablauf &amp; Fortschritt','Status, Zeitraum, Bewertung und Team.',blocks.flow||'')
+    +panel('tasks','task_alt','Aufgaben, Termine, Aufwand','Umfang, Fristen, Aufwand und alle Aufgaben des Projekts.',blocks.tasks||'')
+    +panel('github','code','GitHub-Verknüpfung','Repository, Commit-Kennzahlen, Branches und E2E-Workflows.',blocks.github||'')
+    +panel('blocker','block','Blocker-Status','Aktueller Blocker und Historie.',blocks.blocker||'')
+    +panel('meeting','groups','Meeting-Protokoll','Status, letzte Einträge und Bearbeitung des Protokolls.',blocks.meeting||'')
+    +'</div></div></details>';
+}
+
+function renderProjectHeadResources(project,flow,canEdit){
+  return '<section class="project-head-resources" aria-label="Projektwissen und Hosting">'
+    +renderInfoHub(project,flow)
+    +renderHostingHub(project,canEdit)
+    +PROJECT_DETAILS_SLOT
+    +'</section>';
 }
 
 function refreshHostingChecks(){
@@ -4011,6 +4160,13 @@ function refreshHostingChecks(){
     document.querySelectorAll('[data-hosting-certificate-summary]').forEach(function(element){
       var project=window.DataLayer.getProjectById(element.getAttribute('data-hosting-certificate-summary'));
       if(project)element.innerHTML=renderHostingCertificateSummary(project,!!element.closest('#dashboard-projects-full'));
+    });
+    document.querySelectorAll('[data-hosting-pill]').forEach(function(element){
+      var project=window.DataLayer.getProjectById(element.getAttribute('data-hosting-pill'));
+      if(!project)return;
+      var info=hostingStatusInfo(project);
+      element.className='ai-health-pill '+info.cls;
+      element.textContent=info.text;
     });
   });
 }
@@ -4132,7 +4288,19 @@ function renderProjectList(){
     html+='<article class="project-card'+(hasEmployeeWork?' project-card-active-work':'')+'" data-project-id="'+escapeHtml(project.id)+'" data-project-editable="'+(canEdit?'true':'false')+'" data-has-active-work="'+(hasEmployeeWork?'true':'false')+'">';
     html+='<div class="project-card-visible-layout">';
     html+='<div class="project-card-head-main project-card-visible">';
-    html+=renderProjectStartPlanInline(project,canEdit);
+    var cardMenu='<details class="project-card-menu">'
+      +'<summary class="project-card-menu-toggle toolbar-icon-btn" aria-label="Projektaktionen oeffnen" title="Projektaktionen">'
+      +'<span class="material-symbols-rounded">more_horiz</span>'
+      +'</summary>'
+      +'<div class="project-card-menu-panel">'
+      +'<button class="project-card-menu-item" data-action="edit" data-id="'+escapeHtml(project.id)+'" '+(canEdit?'':'disabled')+'>Bearbeiten</button>'
+      +'<button class="project-card-menu-item" data-action="set-progress" data-id="'+escapeHtml(project.id)+'" '+(canSetProgress?'':'disabled')+'>Fortschritt setzen ('+currentProgress+'%)</button>'
+      +'<button class="project-card-menu-item project-card-menu-item-danger" data-action="delete" data-id="'+escapeHtml(project.id)+'" '+(canDelete?'':'disabled')+'>Loeschen</button>'
+      +'<button class="project-card-menu-item" data-action="sync" data-id="'+escapeHtml(project.id)+'" '+(canEdit?'':'disabled')+'>Commits aktualisieren</button>'
+      +(isProjectKnowledgeAdmin()?'<button class="project-card-menu-item" data-action="generate-ai-knowledge" data-id="'+escapeHtml(project.id)+'" '+(gh.url?'':'disabled')+'>Projektwissen KI</button>':'')
+      +'</div>'
+      +'</details>';
+    html+=renderProjectStartPlanInline(project,canEdit,cardMenu);
     html+='<div class="project-overview-meta">';
     html+='<span class="project-overview-status'+(status==='blocked'?' is-blocked':'')+'">Status: '+escapeHtml(statusLabels[status]||status)+'</span>';
     html+='<label class="project-dashboard-toggle" title="'+(canEdit?'Legt fest, ob dieses Projekt in der Projektübersicht des Dashboards erscheint.':'Dieses Projekt kann nicht bearbeitet werden.')+'">';
@@ -4145,35 +4313,16 @@ function renderProjectList(){
     }
     html+=renderProjectCardHeadSummary(project);
     html+='</div>'+renderProjectCardHeadTimeline(project)+'</div>';
-    html+='<details class="project-card-disclosure" data-project-state-key="project-card-'+escapeHtml(project.id)+'">';
-    html+='<summary class="project-card-overview" aria-label="Weitere Informationen zu '+escapeHtml(getProjectTitle(project))+'">';
-    html+='<span class="project-overview-open-label">Weitere Informationen anzeigen</span><span class="project-overview-close-label">Weitere Informationen ausblenden</span>';
-    html+='<span class="project-overview-chevron material-symbols-rounded" aria-hidden="true">expand_more</span>';
-    html+='</summary><div class="project-card-expanded">';
+    html+='<div class="project-card-expanded">';
     html+='<div class="project-card-head">';
     html+='<div class="project-card-head-main">';
     html+=renderProjectHeadResources(project,flow,canEdit);
     html+='</div>';
-    html+='<div class="project-card-head-actions">';
-    html+='<details class="project-card-menu">';
-    html+='<summary class="project-card-menu-toggle toolbar-icon-btn" aria-label="Projektaktionen oeffnen">';
-    html+='<span class="material-symbols-rounded">more_horiz</span>';
-    html+='</summary>';
-    html+='<div class="project-card-menu-panel">';
-    html+='<button class="project-card-menu-item" data-action="edit" data-id="'+escapeHtml(project.id)+'" '+(canEdit?'':'disabled')+'>Bearbeiten</button>';
-    html+='<button class="project-card-menu-item" data-action="set-progress" data-id="'+escapeHtml(project.id)+'" '+(canSetProgress?'':'disabled')+'>Fortschritt setzen ('+currentProgress+'%)</button>';
-    html+='<button class="project-card-menu-item project-card-menu-item-danger" data-action="delete" data-id="'+escapeHtml(project.id)+'" '+(canDelete?'':'disabled')+'>Loeschen</button>';
-    html+='<button class="project-card-menu-item" data-action="sync" data-id="'+escapeHtml(project.id)+'" '+(canEdit?'':'disabled')+'>Commits aktualisieren</button>';
-    if(isProjectKnowledgeAdmin()){
-      html+='<button class="project-card-menu-item" data-action="generate-ai-knowledge" data-id="'+escapeHtml(project.id)+'" '+(gh.url?'':'disabled')+'>Projektwissen KI</button>';
-    }
     html+='</div>';
-    html+='</details>';
-    html+='</div></div>';
 
-    html+='<details class="project-card-sections" data-project-state-key="project-card-sections-'+escapeHtml(project.id)+'">';
-    html+='<summary class="project-card-sections-toggle">Projektdetails</summary>';
-    html+='<div class="project-card-grid">';
+    var detailBlocks={};
+    var blockStart=html.length;
+    var takeDetailBlock=function(key){detailBlocks[key]=html.slice(blockStart);html=html.slice(0,blockStart);};
     html+='<div class="project-meta-block project-flow-meta-block">';
     html+='<h4>Projektablauf & Fortschritt</h4>';
     html+='<div class="project-detail-highlights">';
@@ -4197,6 +4346,7 @@ function renderProjectList(){
     ]);
     html+='</section><section class="project-detail-group is-team"><h5>Projektteam</h5>'+teamSummary+'</section>';
     html+='</div></div>';
+    takeDetailBlock('flow');
 
     html+='<div class="project-meta-block project-github-meta-block">';
     html+='<h4>GitHub Verknuepfung</h4>';
@@ -4223,7 +4373,22 @@ function renderProjectList(){
     } else {
       html+='<p class="text-muted project-meta-empty">Noch kein GitHub-Repository verknuepft.</p>';
     }
+    html+='<details class="project-commit-details" data-project-state-key="project-last-commits-'+escapeHtml(project.id)+'">';
+    html+='<summary>Letzte Commits anzeigen</summary>';
+    if(commitPreview.length===0){
+      html+='<p class="text-muted">Noch keine Commit-Daten vorhanden.</p>';
+    } else {
+      html+='<ul class="project-commit-list">';
+      commitPreview.forEach(function(commit){
+        html+='<li><span class="sha">'+escapeHtml((commit.sha||'').slice(0,7))+'</span> '
+          +'<span class="msg">'+escapeHtml((commit.message||'').split('\n')[0])+'</span> '
+          +'<span class="meta">'+escapeHtml(commit.author||'unknown')+' · '+formatDateTime(commit.date)+'</span></li>';
+      });
+      html+='</ul>';
+    }
+    html+='</details>';
     html+='</div>';
+    takeDetailBlock('github');
 
     html+='<div class="project-meta-block project-tasks-meta-block">';
     html+='<h4>Aufgaben, Termine, Aufwand</h4>';
@@ -4259,6 +4424,7 @@ function renderProjectList(){
     html+='</ul></section></div>';
     html+=renderProjectTaskList(project);
     html+='</div>';
+    takeDetailBlock('tasks');
 
     var activeProjectBlocker=getOpenBlockerHistoryEntry(project);
     html+='<div class="project-meta-block project-blocker-meta-block">';
@@ -4280,17 +4446,7 @@ function renderProjectList(){
     html+=renderBlockerHistory(project);
     html+='</details>';
     html+='</div>';
-
-    html+='<div class="project-meta-block project-knowledge-meta-block">';
-    html+='<h4>Projektwissen</h4>';
-    html+=renderProjectMetaGrid([
-      {label:'Anhaenge', value:flow.attachmentCount},
-      {label:'Secrets', value:flow.secretCount},
-      {label:'Links', value:flow.linkCount},
-      {label:'Notizen', value:flow.noteCount},
-      {label:'.env Keys', value:flow.envSummary.keyCount}
-    ]);
-    html+='</div>';
+    takeDetailBlock('blocker');
 
     html+='<div class="project-meta-block project-meeting-meta-block">';
     html+='<h4>Meeting-Protokoll</h4>';
@@ -4325,26 +4481,17 @@ function renderProjectList(){
     }
     html+='</details>';
     html+='</div>';
+    takeDetailBlock('meeting');
+    var detailsHub=renderProjectDetailsHub(project,detailBlocks,{
+      statusLabel:statusLabels[status]||status,blocked:status==='blocked',progress:currentProgress,progressLabel:progressLabel,
+      taskCount:runningSummary.taskCount,dueSoon:flow.dueSoon,overdue:flow.overdue,
+      repo:gh.url?gh.owner+'/'+gh.repo:(gh.source==='zip'?'ZIP-Upload':''),commits:gm.totalCommits||0,
+      meetingClosed:meetingIsClosed,meetingEntries:meeting.entries.length
+    });
+    var detailsSlot=html.lastIndexOf(PROJECT_DETAILS_SLOT);
+    html=detailsSlot>=0?html.slice(0,detailsSlot)+detailsHub+html.slice(detailsSlot+PROJECT_DETAILS_SLOT.length):html+detailsHub;
+
     html+='</div>';
-    html+='</details>';
-
-    html+='<details class="project-commit-details" data-project-state-key="project-last-commits-'+escapeHtml(project.id)+'">';
-    html+='<summary>Letzte Commits anzeigen</summary>';
-    if(commitPreview.length===0){
-      html+='<p class="text-muted">Noch keine Commit-Daten vorhanden.</p>';
-    } else {
-      html+='<ul class="project-commit-list">';
-      commitPreview.forEach(function(commit){
-        html+='<li><span class="sha">'+escapeHtml((commit.sha||'').slice(0,7))+'</span> '
-          +'<span class="msg">'+escapeHtml((commit.message||'').split('\n')[0])+'</span> '
-          +'<span class="meta">'+escapeHtml(commit.author||'unknown')+' · '+formatDateTime(commit.date)+'</span></li>';
-      });
-      html+='</ul>';
-    }
-    html+='</details>';
-
-    html+=renderInfoHub(project,flow);
-    html+='</div></details>';
     html+='</article>';
   });
 
@@ -8160,7 +8307,7 @@ function bindForm(){
   document.addEventListener('toggle',function(evt){
     var target=evt.target;
     if(!target||!target.matches)return;
-    if(target.matches('.project-card-disclosure, .project-card-sections, .project-commit-details, .project-infohub')&&byId('project-list')&&byId('project-list').contains(target)){
+    if(target.matches('.project-commit-details, .infohub-shell')&&byId('project-list')&&byId('project-list').contains(target)){
       saveProjectPageState();
     }
   },true);
@@ -8202,7 +8349,7 @@ function updateProjectWorkflow(projectId,workflowId){
 }
 function selectInfoHubTab(hubElement,projectId,tab,focusTab){
   if(!hubElement||!tab)return;
-  INFOHUB_TAB_STATE[projectId]=tab;
+  INFOHUB_TAB_STATE[hubElement.getAttribute('data-hub-key')||projectId]=tab;
   hubElement.querySelectorAll('[data-infohub-panel]').forEach(function(panel){
     panel.hidden=panel.getAttribute('data-infohub-panel')!==tab;
   });
@@ -8218,7 +8365,7 @@ function selectInfoHubTab(hubElement,projectId,tab,focusTab){
 function handleInfoHubAction(target,action,projectId){
   var root=target.closest?target.closest('.project-infohub'):null;
   if(action==='infohub-tab'){
-    selectInfoHubTab(target.closest('.project-infohub'),projectId,target.dataset.tab,target.classList.contains('infohub-tile'));
+    selectInfoHubTab(target.closest('.infohub-shell'),projectId,target.dataset.tab,target.classList.contains('infohub-tile'));
     return true;
   }
   if(action==='open-infohub'){
@@ -8360,7 +8507,7 @@ function handleInfoHubKeydown(evt){
   var index=tabs.indexOf(tab);
   var next=evt.key==='Home'?0:evt.key==='End'?tabs.length-1:(index+(evt.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length;
   evt.preventDefault();
-  selectInfoHubTab(tab.closest('.project-infohub'),tabs[next].getAttribute('data-id'),tabs[next].getAttribute('data-tab'),true);
+  selectInfoHubTab(tab.closest('.infohub-shell'),tabs[next].getAttribute('data-id'),tabs[next].getAttribute('data-tab'),true);
 }
 
 function bindInfoHubActions(container){
@@ -8372,7 +8519,7 @@ function bindInfoHubActions(container){
     var action=target.dataset.action;
     var projectId=target.dataset.id;
     if(!action||!projectId)return;
-    if(action!=='open-infohub'&&!target.closest('.project-infohub'))return;
+    if(action!=='open-infohub'&&!target.closest('.infohub-shell'))return;
     handleInfoHubAction(target,action,projectId);
   });
   container.addEventListener('change',function(evt){

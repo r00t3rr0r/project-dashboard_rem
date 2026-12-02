@@ -46,7 +46,7 @@ function harness(projects, tasks, events = []) {
   return {list, render: window.renderProjectListTest};
 }
 
-test('compact cards show project-specific status and task, with details initially collapsed', () => {
+test('compact cards show project-specific status and task, with detail sections collapsed by default', () => {
   const h = harness([
     {id: 'one', title: '<Alpha>', status: 'active', progress: 45},
     {id: 'two', title: 'Beta', status: 'planning'}
@@ -54,19 +54,21 @@ test('compact cards show project-specific status and task, with details initiall
   h.render();
   assert.match(h.list.html, /&lt;Alpha&gt;[\s\S]*Aktive &lt;Aufgabe&gt;[\s\S]*45%/);
   assert.match(h.list.html, /Beta[\s\S]*Planung[\s\S]*Keine aktive Aufgabe/);
-  assert.equal(h.list.details.find(d => d.key === 'project-card-one').open, false);
-  assert.equal(h.list.details.find(d => d.key === 'project-card-sections-one').open, false);
+  assert.equal(h.list.details.some(d => d.key === 'project-card-one' || d.key === 'project-card-sections-one'), false);
+  assert.doesNotMatch(h.list.html, /Weitere Informationen anzeigen/);
+  assert.match(h.list.html, /<details class="infohub-shell project-details-hub project-card-sections" data-hub-key="one::details" data-project-state-key="project-details-one">/);
+  for (const tab of ['overview', 'flow', 'tasks', 'github', 'blocker', 'meeting']) {
+    assert.match(h.list.html, new RegExp('id="details-panel-one-' + tab + '"'), tab);
+  }
 });
 
-test('rerender preserves each project and nested section disclosure independently', () => {
+test('rerender preserves the nested disclosure of each project independently', () => {
   const h = harness([{id: 'one', title: 'Alpha'}, {id: 'two', title: 'Beta'}], []);
   h.render();
-  h.list.details.find(d => d.key === 'project-card-one').open = true;
-  h.list.details.find(d => d.key === 'project-card-sections-one').open = true;
+  h.list.details.find(d => d.key === 'project-last-commits-one').open = true;
   h.render();
-  assert.equal(h.list.details.find(d => d.key === 'project-card-one').open, true);
-  assert.equal(h.list.details.find(d => d.key === 'project-card-two').open, false);
-  assert.equal(h.list.details.find(d => d.key === 'project-card-sections-one').open, true);
+  assert.equal(h.list.details.find(d => d.key === 'project-last-commits-one').open, true);
+  assert.equal(h.list.details.find(d => d.key === 'project-last-commits-two').open, false);
 });
 
 test('collapsed project exposes the title, description, task summary, contact, progress and GitHub matrix', () => {
@@ -81,12 +83,12 @@ test('collapsed project exposes the title, description, task summary, contact, p
     {id: 'next', projectId: 'one', title: 'Nächste Aufgabe', status: 'todo'}
   ]);
   h.render();
-  const [visible, expanded] = h.list.html.split('<details class="project-card-disclosure"');
+  const [visible, expanded] = h.list.html.split('<div class="project-card-expanded"');
   for (const text of ['Alpha', 'Projektbeschreibung', 'Erledigte Aufgabe', 'Aktive Aufgabe', 'Nächste Aufgabe', 'Ansprechpartner', '45%', 'GitHub Matrix', 'data-project-branches="one"']) {
     assert.ok(visible.includes(text), text);
   }
   assert.doesNotMatch(expanded, /project-card-head-summary|project-card-head-titlebar/);
-  assert.match(expanded, /Weitere Informationen anzeigen/);
+  assert.match(expanded, /project-card-sections/);
 });
 
 test('each collapsed project shows its own timeline and interactive weekly calendar once', () => {
@@ -96,8 +98,8 @@ test('each collapsed project shows its own timeline and interactive weekly calen
   ]);
   h.render();
   const cards = h.list.html.split('<article class="project-card').slice(1);
-  const [firstVisible, firstExpanded] = cards[0].split('<details class="project-card-disclosure"');
-  const [secondVisible] = cards[1].split('<details class="project-card-disclosure"');
+  const [firstVisible, firstExpanded] = cards[0].split('<div class="project-card-expanded"');
+  const [secondVisible] = cards[1].split('<div class="project-card-expanded"');
   assert.match(firstVisible, /Termine & Meilensteine[\s\S]*Alpha Termin[\s\S]*Wochenkalender/);
   assert.match(firstVisible, /<details class="project-head-timeline-week-day/);
   assert.doesNotMatch(firstExpanded, /<aside class="project-head-timeline"/);
