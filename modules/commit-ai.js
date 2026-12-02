@@ -6,12 +6,12 @@ var GROUP_ID='commit-ai-toolbar-group';
 var BUTTON_ID='commit-ai-btn';
 var OVERLAY_ID='commit-ai-modal';
 var STEPS=[
-  {id:'check',icon:'verified_user',title:'Voraussetzungen pruefen',hint:'GitHub-Konto, Projekt-Repository und KI-Schnittstelle'},
-  {id:'fetch',icon:'cloud_download',title:'Commits abrufen',hint:'Alle Branches laden und bereits dokumentierte Commits ausfiltern'},
-  {id:'select',icon:'checklist',title:'Commits auswaehlen',hint:'Zeitraum, Branch und einzelne Commits festlegen'},
-  {id:'translate',icon:'translate',title:'KI-Uebersetzung',hint:'Commit-Nachrichten ins Deutsche und Englische uebertragen'},
-  {id:'group',icon:'hub',title:'Themen bilden',hint:'Codestellen laden, thematisch gruppieren, zusammenfassen, Labels vorschlagen'},
-  {id:'review',icon:'task_alt',title:'Pruefen und speichern',hint:'Themen waehlen und im Aufgabendialog speichern'}
+  {id:'check',short:'Pruefen',title:'Voraussetzungen pruefen'},
+  {id:'fetch',short:'Abrufen',title:'Commits abrufen'},
+  {id:'select',short:'Auswaehlen',title:'Commits auswaehlen'},
+  {id:'translate',short:'Uebersetzen',title:'KI-Uebersetzung'},
+  {id:'group',short:'Themen',title:'Themen bilden'},
+  {id:'review',short:'Speichern',title:'Pruefen und speichern'}
 ];
 // Teilschritte der Themenbildung (Meldungen aus AIConfModule.prepareCommitTopics) mit Fortschrittsanteil.
 var GROUP_PHASES=[
@@ -27,7 +27,7 @@ var escapeBound=false;
 
 function freshState(){
   return {projectId:'',statuses:{},details:{},current:-1,sub:0,subLabel:'',log:[],running:false,
-    onlyOwn:true,project:null,meta:null,groups:null,savedCount:0,finished:false,controller:null};
+    onlyOwn:true,project:null,meta:null,groups:null,savedCount:0,finished:false,handedOff:false,lastError:''};
 }
 function escapeHtml(value){
   return String(value===undefined||value===null?'':value).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
@@ -105,12 +105,15 @@ function ensureOverlay(){
   overlay.innerHTML='<div class="modal update-dialog commit-ai-dialog">'
     +'<div class="update-header"><span class="material-symbols-rounded" aria-hidden="true">auto_awesome</span><div><h2 id="commit-ai-title">KI-Aufgaben aus GitHub-Commits</h2><p id="commit-ai-subtitle"></p></div>'
     +'<button type="button" class="btn btn-secondary commit-ai-close" id="commit-ai-close" aria-label="Dialog schliessen"><span class="material-symbols-rounded" aria-hidden="true">close</span></button></div>'
+    +'<div class="commit-ai-status" id="commit-ai-status">'
     +'<ol class="commit-ai-steps" id="commit-ai-steps" aria-label="Prozessschritte"></ol>'
-    +'<div class="update-progress commit-ai-progress" id="commit-ai-progress" data-state="idle"><div class="update-progress-head"><span id="commit-ai-progress-label">Bereit</span><span class="update-progress-value" id="commit-ai-progress-value">0 %</span></div>'
+    +'<div class="commit-ai-progress" id="commit-ai-progress" data-state="idle"><div class="commit-ai-progress-head"><span id="commit-ai-progress-label">Bereit</span><span class="update-progress-value" id="commit-ai-progress-value">0 %</span></div>'
     +'<div class="update-progress-track" role="progressbar" aria-labelledby="commit-ai-progress-label" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="commit-ai-progress-track"><span class="update-progress-fill" id="commit-ai-progress-fill"></span></div>'
-    +'<small class="commit-ai-substatus" id="commit-ai-substatus" aria-live="polite"></small></div>'
+    +'<small class="commit-ai-substatus" id="commit-ai-substatus"></small></div>'
+    +'<div class="commit-ai-callout" id="commit-ai-callout" role="status" aria-live="polite"></div>'
+    +'</div>'
     +'<div class="commit-ai-stage" id="commit-ai-stage"></div>'
-    +'<details class="commit-ai-log" id="commit-ai-log-wrap" open><summary class="update-console-title"><span class="material-symbols-rounded" aria-hidden="true">terminal</span>Ablaufprotokoll</summary><div class="update-console" id="commit-ai-log" role="log" aria-live="polite"></div></details>'
+    +'<details class="commit-ai-log" id="commit-ai-log-wrap"><summary><span class="material-symbols-rounded" aria-hidden="true">terminal</span><span>Ablaufprotokoll</span><span class="commit-ai-log-count" id="commit-ai-log-count"></span><span class="commit-ai-log-last" id="commit-ai-log-last"></span></summary><div class="update-console" id="commit-ai-log" role="log"></div></details>'
     +'<div class="update-actions"><button type="button" class="btn btn-secondary" id="commit-ai-stop" hidden><span class="material-symbols-rounded" aria-hidden="true">stop_circle</span><span>KI-Arbeit stoppen</span></button>'
     +'<button type="button" class="btn btn-secondary" id="commit-ai-restart" hidden><span class="material-symbols-rounded" aria-hidden="true">restart_alt</span><span>Neu starten</span></button>'
     +'<button type="button" class="btn btn-secondary" id="commit-ai-dismiss">Schliessen</button></div>'
@@ -145,10 +148,12 @@ function openDialog(){
   var user=currentUser();
   byId('commit-ai-subtitle').textContent='Angemeldet als '+String(user&&user.name||'Mitarbeiter')+' · GitHub @'+githubHandle(user);
   renderAll();
+  if(!state.finished)state.handedOff=false;
   if(state.running)return;
   if(state.finished)renderFinished();
   else if(state.groups)renderReview();
   else if(state.current<0)renderStart();
+  renderCallout();
   var focusTarget=overlay.querySelector('#commit-ai-project')||overlay.querySelector('#commit-ai-open-tasks')||byId('commit-ai-close');
   if(focusTarget)focusTarget.focus();
 }
@@ -166,22 +171,34 @@ function notify(message,isError){
 }
 
 // ---------- Fortschritt ----------
-function log(message,level){
-  var time=new Date().toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
-  state.log.push({time:time,message:String(message),level:level||'info'});
-  var host=byId('commit-ai-log');
-  if(!host)return;
+function logLine(entry){
   var line=document.createElement('div');
-  line.className='commit-ai-log-line is-'+(level||'info');
-  line.textContent='['+time+'] '+message;
-  host.appendChild(line);
-  host.scrollTop=host.scrollHeight;
+  line.className='commit-ai-log-line is-'+entry.level;
+  line.textContent='['+entry.time+'] '+entry.message;
+  return line;
+}
+function renderLogSummary(){
+  var count=byId('commit-ai-log-count'),last=byId('commit-ai-log-last');
+  if(!count||!last)return;
+  var entry=state.log[state.log.length-1];
+  count.textContent=state.log.length?'('+state.log.length+')':'';
+  last.textContent=entry?entry.message:'';
+  last.className='commit-ai-log-last is-'+(entry?entry.level:'info');
+}
+function log(message,level){
+  var entry={time:new Date().toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit',second:'2-digit'}),message:String(message),level:level||'info'};
+  state.log.push(entry);
+  var host=byId('commit-ai-log');
+  if(host){host.appendChild(logLine(entry));host.scrollTop=host.scrollHeight;}
+  renderLogSummary();
 }
 function stepIndex(id){for(var index=0;index<STEPS.length;index++)if(STEPS[index].id===id)return index;return -1;}
 function setStep(id,status,detail){
   state.statuses[id]=status;
   if(detail!==undefined)state.details[id]=detail;
   if(status==='active'||status==='waiting'){state.current=stepIndex(id);state.sub=0;state.subLabel='';}
+  if(status==='error')state.lastError=detail||'';
+  else if(status==='active')state.lastError='';
   var step=STEPS[stepIndex(id)];
   if(status==='active')log('Schritt '+(stepIndex(id)+1)+'/'+STEPS.length+' gestartet: '+step.title+(detail?' – '+detail:''));
   else if(status==='done')log('Schritt '+(stepIndex(id)+1)+'/'+STEPS.length+' abgeschlossen: '+step.title+(detail?' – '+detail:''),'success');
@@ -203,46 +220,67 @@ function overallPercent(){
 function renderSteps(){
   var host=byId('commit-ai-steps');
   if(!host)return;
-  var icons={pending:'radio_button_unchecked',active:'progress_activity',waiting:'pending',done:'check_circle',error:'error',skipped:'remove_circle'};
-  var labels={pending:'Ausstehend',active:'Laeuft',waiting:'Wartet auf Eingabe',done:'Erledigt',error:'Fehler',skipped:'Uebersprungen'};
+  var marks={done:'check',error:'priority_high',skipped:'remove',waiting:'touch_app'};
+  var labels={pending:'ausstehend',active:'laeuft',waiting:'Ihre Eingabe noetig',done:'erledigt',error:'Fehler',skipped:'uebersprungen'};
   host.innerHTML=STEPS.map(function(step,index){
     var status=state.statuses[step.id]||'pending';
-    return '<li class="commit-ai-step is-'+status+'"'+(index===state.current?' aria-current="step"':'')+'>'
-      +'<span class="commit-ai-step-icon material-symbols-rounded" aria-hidden="true">'+(status==='pending'?step.icon:icons[status])+'</span>'
-      +'<span class="commit-ai-step-text"><strong>'+(index+1)+'. '+escapeHtml(step.title)+'</strong><small>'+escapeHtml(state.details[step.id]||step.hint)+'</small></span>'
-      +'<span class="commit-ai-step-state">'+labels[status]+'</span></li>';
+    var mark=marks[status]?'<span class="material-symbols-rounded" aria-hidden="true">'+marks[status]+'</span>':'<span aria-hidden="true">'+(index+1)+'</span>';
+    return '<li class="commit-ai-step is-'+status+'"'+(index===state.current?' aria-current="step"':'')+' title="'+escapeHtml(step.title+': '+(state.details[step.id]||labels[status]))+'">'
+      +'<span class="commit-ai-step-dot">'+mark+'</span><span class="commit-ai-step-label">'+escapeHtml(step.short)+'</span>'
+      +'<span class="sr-only">'+escapeHtml(step.title)+' – '+labels[status]+'</span></li>';
   }).join('');
+}
+// Klare Ansage, ob der Nutzer gerade warten muss oder etwas tun soll.
+function calloutInfo(){
+  var current=STEPS[state.current],status=current?state.statuses[current.id]:'';
+  var errorPrefix=state.lastError?'Fehler: '+state.lastError+' ':'';
+  if(state.finished)return {kind:'done',icon:'check_circle',title:'Fertig',text:state.savedCount?state.savedCount+' Aufgabe(n) gespeichert. Sie muessen nichts weiter tun.':'Keine neuen Commits vorhanden. Sie muessen nichts tun.'};
+  if(state.handedOff)return {kind:'action',icon:'touch_app',title:'Ihre Aktion',text:'Im geoeffneten Aufgabendialog die Mitarbeiterzuordnung pruefen und "Speichern" klicken.'};
+  if(state.running)return {kind:'wait',icon:'hourglass_top',title:'Bitte warten',text:(current?current.title:'Vorgang')+' laeuft automatisch'+(state.subLabel?' ('+state.subLabel+')':'')+'. Sie muessen nichts tun.'};
+  if(current&&current.id==='select'&&status==='waiting')return {kind:state.lastError?'error':'action',icon:'touch_app',title:'Ihre Aktion',text:errorPrefix+'Commits in der Liste an- oder abwaehlen und unten auf "Commits uebersetzen" klicken.',target:'[data-commit-translate]',button:'Zur Auswahl'};
+  if(current&&current.id==='review'&&(status==='waiting'||status==='error'))return {kind:state.lastError?'error':'action',icon:'touch_app',title:'Ihre Aktion',text:errorPrefix+'Vorgeschlagene Aufgaben pruefen, ggf. abwaehlen und "Im Aufgabendialog pruefen und speichern" klicken.',target:'#commit-ai-open-tasks',button:'Zu den Aufgaben'};
+  return {kind:state.lastError?'error':'action',icon:'touch_app',title:'Ihre Aktion',text:errorPrefix+'Projekt waehlen und "Commits abrufen" klicken.',target:'#commit-ai-start',button:'Zum Start'};
+}
+function renderCallout(){
+  var host=byId('commit-ai-callout');
+  if(!host)return;
+  var info=calloutInfo();
+  var target=info.target?stage()&&stage().querySelector(info.target):null;
+  host.className='commit-ai-callout is-'+info.kind;
+  host.innerHTML='<span class="material-symbols-rounded" aria-hidden="true">'+info.icon+'</span><span><strong>'+escapeHtml(info.title)+':</strong> '+escapeHtml(info.text)+'</span>'
+    +(target?'<button type="button" class="btn btn-secondary commit-ai-jump">'+escapeHtml(info.button)+'<span class="material-symbols-rounded" aria-hidden="true">arrow_downward</span></button>':'');
+  var jump=host.querySelector('.commit-ai-jump');
+  if(jump)jump.addEventListener('click',function(){
+    target.scrollIntoView({behavior:'smooth',block:'center'});
+    target.focus({preventScroll:true});
+  });
 }
 function renderProgress(){
   var box=byId('commit-ai-progress');
   if(!box)return;
   var percent=overallPercent();
-  var hasError=STEPS.some(function(step){return state.statuses[step.id]==='error';});
   var activeStep=STEPS[state.current];
   var status=activeStep?state.statuses[activeStep.id]:'';
-  box.setAttribute('data-state',hasError?'error':state.running?'running':percent>=100?'done':'idle');
+  box.setAttribute('data-state',state.lastError?'error':state.running?'running':percent>=100?'done':'idle');
   byId('commit-ai-progress-fill').style.width=percent+'%';
   byId('commit-ai-progress-value').textContent=percent+' %';
   byId('commit-ai-progress-track').setAttribute('aria-valuenow',String(percent));
   byId('commit-ai-progress-label').textContent=state.finished?'Abgeschlossen'
-    :activeStep?'Schritt '+(state.current+1)+' von '+STEPS.length+': '+activeStep.title+(status==='waiting'?' (wartet auf Eingabe)':status==='error'?' (Fehler)':'')
-    :'Bereit';
-  byId('commit-ai-substatus').textContent=state.subLabel?(state.subLabel+(status==='active'&&state.sub>0?' · '+Math.round(state.sub*100)+' % dieses Schritts':'')):'';
+    :activeStep?'Schritt '+(state.current+1)+'/'+STEPS.length+' · '+activeStep.title
+    :'Bereit zum Start';
+  byId('commit-ai-substatus').textContent=status==='active'&&state.subLabel?state.subLabel+(state.sub>0?' · '+Math.round(state.sub*100)+' %':''):'';
   byId('commit-ai-stop').hidden=!state.running;
   byId('commit-ai-restart').hidden=state.running||state.current<0;
+  renderCallout();
   updateToolbarButton();
 }
 function renderLog(){
   var host=byId('commit-ai-log');
   if(!host)return;
   host.innerHTML='';
-  state.log.forEach(function(entry){
-    var line=document.createElement('div');
-    line.className='commit-ai-log-line is-'+entry.level;
-    line.textContent='['+entry.time+'] '+entry.message;
-    host.appendChild(line);
-  });
+  state.log.forEach(function(entry){host.appendChild(logLine(entry));});
   host.scrollTop=host.scrollHeight;
+  renderLogSummary();
 }
 function renderAll(){renderSteps();renderProgress();renderLog();}
 function stage(){return byId('commit-ai-stage');}
@@ -262,7 +300,7 @@ function renderStart(){
   if(!state.projectId&&projects.length===1)state.projectId=String(projects[0].id);
   var providerHtml=window.LocalOllama&&typeof window.LocalOllama.providerSelectHtml==='function'?window.LocalOllama.providerSelectHtml('commit-ai-provider'):'';
   host.innerHTML='<div class="commit-ai-start">'
-    +'<p class="commit-ai-intro">Der Assistent laedt neue Commits des Projekt-Repositorys, uebersetzt sie per KI, buendelt sie zu thematischen Aufgaben und oeffnet anschliessend den Aufgabendialog zur Pruefung. Jeder Schritt wird oben mit Status und Fortschritt angezeigt.</p>'
+    +'<p class="commit-ai-intro">Neue Commits werden geladen, per KI uebersetzt, zu Aufgaben gebuendelt und anschliessend zur Pruefung im Aufgabendialog geoeffnet.</p>'
     +(projects.length
       ?'<label class="form-group"><span>Projekt mit GitHub-Repository</span><select id="commit-ai-project"><option value="">Projekt auswaehlen</option>'
         +projects.map(function(project){return '<option value="'+escapeHtml(project.id)+'"'+(String(project.id)===state.projectId?' selected':'')+'>'+escapeHtml(projectTitle(project))+' ('+escapeHtml(repositoryOf(project))+')</option>';}).join('')+'</select></label>'
@@ -279,6 +317,7 @@ function renderStart(){
   var own=byId('commit-ai-only-own');
   if(own)own.addEventListener('change',function(){state.onlyOwn=!!this.checked;});
   byId('commit-ai-start').addEventListener('click',startRun);
+  renderCallout();
 }
 
 // ---------- Schritte 1-2: Pruefen und Abrufen ----------
@@ -365,11 +404,10 @@ function selectStep(commits){
   log('Bitte die zu uebernehmenden Commits auswaehlen (standardmaessig die neuesten 20).');
   var host=stage();
   host.innerHTML='<div class="commit-ai-selection" id="commit-ai-selection"></div>';
-  window.AIConfModule.renderCommitSelection(byId('commit-ai-selection'),commits,function(selected,forward){
-    return processSelection(selected,forward);
-  },{repository:state.meta.repository});
+  window.AIConfModule.renderCommitSelection(byId('commit-ai-selection'),commits,processSelection,{repository:state.meta.repository});
+  renderCallout();
 }
-function processSelection(selected,forward){
+function processSelection(selected){
   var project=state.project;
   var imported=window.AIConfModule.importedCommitShas(project.id,state.meta.repository);
   if(selected.some(function(commit){return imported.has(commit.sha);})){
@@ -384,7 +422,6 @@ function processSelection(selected,forward){
   return window.AIConfModule.translateCommitBatch(project,selected,function(message,done,total){
     log(message);
     if(typeof done==='number'&&total)setSub(done/total,'Uebersetzt: '+done+' / '+total+' Commit(s)');
-    if(forward)forward(message,done,total);
   }).then(function(translated){
     setStep('translate','done',translated.length+' Commit(s) zweisprachig uebersetzt');
     setStep('group','active','Codestellen werden analysiert');
@@ -401,7 +438,6 @@ function processSelection(selected,forward){
       else setSub(current.from,current.label);
       state.details.group=current.label+' ...';
       renderSteps();
-      if(forward)forward(message);
     });
   }).then(function(groups){
     var standalone=groups.filter(function(group){return group.standalone;}).length;
@@ -426,7 +462,7 @@ function processSelection(selected,forward){
 function renderReview(){
   setStep('review','waiting','Themen pruefen und in den Aufgabendialog uebernehmen');
   var host=stage();
-  host.innerHTML='<div class="commit-ai-review"><p class="commit-ai-intro"><strong>'+state.groups.length+' Aufgabe(n) vorbereitet.</strong> Waehlen Sie die zu uebernehmenden Themen. Titel, Beschreibung, Labels und Mitarbeiterzuordnung koennen danach im Aufgabendialog angepasst werden. KI-Ergebnisse bitte pruefen.</p>'
+  host.innerHTML='<div class="commit-ai-review"><p class="commit-ai-intro"><strong>'+state.groups.length+' Aufgabe(n) vorbereitet.</strong> Titel, Labels und Mitarbeiterzuordnung lassen sich im Aufgabendialog noch anpassen. KI-Ergebnisse bitte pruefen.</p>'
     +'<div class="commit-ai-topic-list">'+state.groups.map(function(group,index){
       return '<label class="commit-ai-topic"><input type="checkbox" data-commit-ai-topic="'+index+'"'+(group.selected?' checked':'')+'>'
         +'<span><strong>'+escapeHtml(group.title)+'</strong><small>EN: '+escapeHtml(group.titleEn)+'</small>'
@@ -436,12 +472,19 @@ function renderReview(){
         +(Array.isArray(group.labelNames)?group.labelNames.map(function(name){return '<span class="commit-ai-badge">'+escapeHtml(name)+'</span>';}).join(''):'')
         +'</span></span></label>';
     }).join('')+'</div>'
-    +'<div class="update-actions"><button type="button" class="btn btn-primary" id="commit-ai-open-tasks"><span class="material-symbols-rounded" aria-hidden="true">playlist_add_check</span><span>Im Aufgabendialog pruefen und speichern</span></button></div>'
-    +'<small class="commit-ai-hint">Nach dem Speichern erscheint hier die Bestaetigung. Wird der Aufgabendialog abgebrochen, laesst sich der Entwurf ueber den Toolbar-Button fortsetzen.</small></div>';
+    +'<div class="commit-selection-actionbar"><span class="commit-selection-count" id="commit-ai-topic-count"></span><button type="button" class="btn btn-primary" id="commit-ai-open-tasks"><span class="material-symbols-rounded" aria-hidden="true">playlist_add_check</span><span>Im Aufgabendialog pruefen und speichern</span></button></div>'
+    +'<small class="commit-ai-hint">Wird der Aufgabendialog abgebrochen, laesst sich der Entwurf ueber den Toolbar-Button fortsetzen.</small></div>';
+  function updateTopicCount(){
+    var count=state.groups.filter(function(group){return group.selected;}).length;
+    byId('commit-ai-topic-count').textContent=count+' von '+state.groups.length+' Aufgabe(n) ausgewaehlt';
+    byId('commit-ai-open-tasks').disabled=!count;
+  }
   host.querySelectorAll('[data-commit-ai-topic]').forEach(function(input){
-    input.addEventListener('change',function(){state.groups[Number(this.getAttribute('data-commit-ai-topic'))].selected=this.checked;});
+    input.addEventListener('change',function(){state.groups[Number(this.getAttribute('data-commit-ai-topic'))].selected=this.checked;updateTopicCount();});
   });
   byId('commit-ai-open-tasks').addEventListener('click',handOff);
+  updateTopicCount();
+  renderCallout();
 }
 function handOff(){
   var chosen=state.groups.filter(function(group){return group.selected;});
@@ -451,6 +494,7 @@ function handOff(){
     window.AIConfModule.openCommitTopicTasks(project,state.meta,chosen,function(_task,tasks){
       state.savedCount=(tasks||[]).length;
       state.finished=true;
+      state.handedOff=false;
       setStep('review','done',state.savedCount+' Aufgabe(n) gespeichert');
       log(state.savedCount+' erledigte Aufgabe(n) mit Commit-Teilaufgaben und Kalendereintraegen gespeichert.','success');
       notify(state.savedCount+' Aufgabe(n) aus GitHub-Commits gespeichert.',false);
@@ -462,7 +506,9 @@ function handOff(){
   }
   log(chosen.length+' Thema/Themen an den Aufgabendialog uebergeben – bitte dort Zuordnung pruefen und speichern.');
   state.details.review='Aufgabendialog geoeffnet – bitte dort speichern';
+  state.handedOff=true;
   renderSteps();
+  renderProgress();
   var overlay=byId(OVERLAY_ID);
   if(overlay){overlay.classList.add('hidden');overlay.setAttribute('aria-hidden','true');}
   updateToolbarButton();
@@ -471,6 +517,7 @@ function renderFinished(){
   var host=stage();
   if(!host||!state.savedCount)return;
   host.innerHTML='<p class="commit-ai-empty is-success"><span class="material-symbols-rounded" aria-hidden="true">celebration</span>'+state.savedCount+' Aufgabe(n) aus '+escapeHtml(state.meta.repository)+' als erledigt gespeichert. Sie erscheinen in Aufgaben, Arbeitsfluss und Kalender.</p>';
+  renderCallout();
 }
 
 function init(){

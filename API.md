@@ -487,9 +487,13 @@ aus GitHub" (AI Conf): Abruf aller Branches, Ausfiltern dokumentierter SHAs,
 Auswahl, KI-Uebersetzung, thematische Gruppierung mit Labelvorschlaegen und
 Speichern ueber den vorausgefuellten Dialog "Neue Aufgabe".
 
-Der Dialog zeigt sechs Prozessschritte mit Status (ausstehend, laeuft, wartet auf
-Eingabe, erledigt, Fehler), einen Gesamtfortschritt, den Fortschritt des
-laufenden Schritts und ein zeitgestempeltes Ablaufprotokoll. Laufende
+Der Dialog zeigt oben eine kompakte Schrittleiste mit sechs Prozessschritten
+(erledigt, laeuft, Eingabe noetig, Fehler), den Gesamtfortschritt mit dem
+Fortschritt des laufenden Schritts und einen farbigen Hinweis: "Bitte warten"
+waehrend automatischer Schritte, "Ihre Aktion" mit Sprung zum passenden Button,
+wenn der Nutzer etwas tun muss, sowie Fehler mit Handlungsempfehlung. Dieser
+Statusbereich bleibt beim Scrollen sichtbar. Das zeitgestempelte
+Ablaufprotokoll ist eingeklappt und zeigt die letzte Meldung. Laufende
 KI-Anfragen koennen gestoppt werden; erfolgreiche Uebersetzungen bleiben
 zwischengespeichert. Wird der Dialog geschlossen, laeuft der Ablauf weiter und
 der Button zeigt den Zustand an; ein nicht gespeicherter Entwurf kann ueber

@@ -863,17 +863,22 @@ function renderCommitSelection(host,commits,onTranslate,meta){
       lastDay=day;
     }
     var branchDetails=renderCommitBranchDetails(commit);
-    rows+='<div class="commit-selection-item" data-commit-row="'+index+'" data-commit-day-of="'+day+'"><label class="commit-selection-label"><input type="checkbox" data-commit-choice="'+escapeAttr(commit.sha)+'"'+(index<20?' checked':'')+'><span><strong>'+escapeHtml(commit.message.split('\n')[0]||'(Ohne Nachricht)')+'</strong><span class="commit-item-meta"><time>'+escapeHtml(date.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'}))+'</time><span>'+escapeHtml(commit.author)+'</span><code>'+escapeHtml(commit.sha.slice(0,7))+'</code></span><small class="commit-selection-message">'+escapeHtml(commit.message)+'</small></span></label>'+branchDetails+'</div>';
+    var lines=String(commit.message||'').split('\n'),subject=lines[0].trim()||'(Ohne Nachricht)',body=lines.slice(1).join('\n').trim();
+    rows+='<div class="commit-selection-item" data-commit-row="'+index+'" data-commit-day-of="'+day+'"><label class="commit-selection-label"><input type="checkbox" data-commit-choice="'+escapeAttr(commit.sha)+'"'+(index<20?' checked':'')+'><span><strong class="commit-selection-subject" title="'+escapeAttr(subject)+'">'+escapeHtml(subject)+'</strong><span class="commit-item-meta"><time>'+escapeHtml(date.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'}))+'</time><span>'+escapeHtml(commit.author)+'</span><code>'+escapeHtml(commit.sha.slice(0,7))+'</code></span></span></label>'+branchDetails
+      +(body?'<details class="commit-selection-body"><summary>Beschreibung anzeigen</summary><small class="commit-selection-message">'+escapeHtml(body)+'</small></details>':'')+'</div>';
   });
-  host.innerHTML='<fieldset class="commit-selection"><legend>Commits vor der Uebersetzung auswaehlen</legend>'
-    +'<div class="commit-overview"><div class="commit-overview-stat"><span class="material-symbols-rounded" aria-hidden="true">inventory_2</span><div><small>Repository</small><strong>'+escapeHtml(repository||'-')+'</strong></div></div>'
-    +'<div class="commit-overview-stat"><span class="material-symbols-rounded" aria-hidden="true">commit</span><div><small>Neue Commits</small><strong>'+ordered.length+'</strong></div></div>'
-    +'<div class="commit-overview-stat"><span class="material-symbols-rounded" aria-hidden="true">call_split</span><div><small>Branches</small><strong>'+(branches.length||1)+'</strong></div></div>'
-    +'<div class="commit-overview-stat"><span class="material-symbols-rounded" aria-hidden="true">date_range</span><div><small>Zeitraum</small><strong>'+escapeHtml(new Date(ordered[ordered.length-1].date).toLocaleDateString('de-DE'))+' – '+escapeHtml(new Date(ordered[0].date).toLocaleDateString('de-DE'))+'</strong></div></div></div>'
-    +'<small>Zeitraum in lokaler Zeitzone; leere Anzahl waehlt alle Treffer. Branch-Filter und Suche begrenzen die Anzeige und die Uebersetzung auf sichtbare ausgewaehlte Commits.</small>'
-    +'<div class="commit-chip-row" role="group" aria-label="Nach Branch filtern">'+chips+'</div>'
-    +'<div class="commit-selection-filters"><label>Suche <input type="search" placeholder="Nachricht, Autor, SHA" data-commit-search></label><label>Von <input type="date" data-commit-from></label><label>Bis <input type="date" data-commit-until></label><label>Neueste Anzahl <input type="number" min="1" step="1" value="20" data-commit-limit></label><button type="button" class="btn btn-secondary" data-commit-apply>Auswahl anwenden</button><button type="button" class="btn btn-secondary" data-commit-all>Alle sichtbaren</button><button type="button" class="btn btn-secondary" data-commit-none>Keine auswaehlen</button></div>'
-    +'<div data-commit-count aria-live="polite" class="commit-selection-count"></div><div class="commit-selection-list">'+rows+'</div><button type="button" class="btn btn-primary" data-commit-translate>Ausgewaehlte Commits uebersetzen</button></fieldset><div><progress data-commit-progress value="0" max="1" aria-label="Fortschritt der Commit-Uebersetzung"></progress><div data-commit-status role="status" aria-live="polite" style="white-space:pre-line"></div></div>';
+  var oldest=new Date(ordered[ordered.length-1].date).toLocaleDateString('de-DE'),newest=new Date(ordered[0].date).toLocaleDateString('de-DE');
+  host.innerHTML='<fieldset class="commit-selection"><legend>Commits auswaehlen</legend>'
+    +'<div class="commit-overview"><span class="commit-overview-stat" title="Repository"><span class="material-symbols-rounded" aria-hidden="true">inventory_2</span><strong>'+escapeHtml(repository||'-')+'</strong></span>'
+    +'<span class="commit-overview-stat" title="Neue Commits"><span class="material-symbols-rounded" aria-hidden="true">commit</span><strong>'+ordered.length+'</strong><small>neue Commits</small></span>'
+    +'<span class="commit-overview-stat" title="Branches"><span class="material-symbols-rounded" aria-hidden="true">call_split</span><strong>'+(branches.length||1)+'</strong><small>Branch'+((branches.length||1)===1?'':'es')+'</small></span>'
+    +'<span class="commit-overview-stat" title="Zeitraum"><span class="material-symbols-rounded" aria-hidden="true">date_range</span><strong>'+escapeHtml(oldest===newest?newest:oldest+' – '+newest)+'</strong></span></div>'
+    +'<div class="commit-selection-toolbar"><label class="commit-selection-search"><span class="material-symbols-rounded" aria-hidden="true">search</span><input type="search" placeholder="Suchen nach Nachricht, Autor oder SHA" aria-label="Commits durchsuchen" data-commit-search></label>'
+    +'<div class="commit-chip-row" role="group" aria-label="Nach Branch filtern">'+chips+'</div></div>'
+    +'<details class="commit-selection-more"><summary><span class="material-symbols-rounded" aria-hidden="true">tune</span>Nach Zeitraum oder Anzahl auswaehlen</summary><div class="commit-selection-filters"><label>Von <input type="date" data-commit-from></label><label>Bis <input type="date" data-commit-until></label><label>Neueste Anzahl <input type="number" min="1" step="1" value="20" data-commit-limit></label><button type="button" class="btn btn-secondary" data-commit-apply>Auswahl anwenden</button></div>'
+    +'<small>Zeitraum in lokaler Zeitzone; leere Anzahl waehlt alle Treffer. Branch-Filter und Suche begrenzen Anzeige und Uebersetzung auf sichtbare ausgewaehlte Commits.</small></details>'
+    +'<div class="commit-selection-list">'+rows+'</div>'
+    +'<div class="commit-selection-actionbar"><span data-commit-count aria-live="polite" class="commit-selection-count"></span><span class="commit-selection-quick"><button type="button" class="btn btn-secondary" data-commit-all>Alle sichtbaren</button><button type="button" class="btn btn-secondary" data-commit-none>Keine</button></span><button type="button" class="btn btn-primary" data-commit-translate>Ausgewaehlte Commits uebersetzen</button></div></fieldset><div><progress data-commit-progress value="0" max="1" aria-label="Fortschritt der Commit-Uebersetzung"></progress><div data-commit-status role="status" aria-live="polite" style="white-space:pre-line"></div></div>';
   var fieldset=host.querySelector('.commit-selection'),status=host.querySelector('[data-commit-status]');
   var meter=host.querySelector('[data-commit-progress]');
   var choices=host.querySelectorAll('[data-commit-choice]');
@@ -888,7 +893,9 @@ function renderCommitSelection(host,commits,onTranslate,meta){
   function updateCount(){
     var count=Array.prototype.filter.call(choices,function(input,index){return input.checked&&isVisible(index);}).length;
     var visible=ordered.filter(function(_c,index){return isVisible(index);}).length;
-    host.querySelector('[data-commit-count]').textContent=count+' von '+visible+' sichtbaren Commits ausgewaehlt';
+    host.querySelector('[data-commit-count]').textContent=count+' von '+visible+(activeBranch||searchTerm()?' sichtbaren':'')+' ausgewaehlt';
+    var translateButton=host.querySelector('[data-commit-translate]');
+    if(translateButton)translateButton.textContent=count?count+' Commit'+(count===1?'':'s')+' uebersetzen':'Ausgewaehlte Commits uebersetzen';
   }
   function applyView(){
     var dayVisible={};
