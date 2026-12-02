@@ -1007,29 +1007,34 @@ function importCommitTopicTasks(root){
   if(!project||!window.QuickTaskModule||typeof window.QuickTaskModule.open!=='function'){notify('Projekt oder Aufgabeneditor nicht verfuegbar.',true);return;}
   var selected=Array.prototype.map.call(root.querySelectorAll('[data-topic-choice]:checked'),function(input){return Number(input.getAttribute('data-topic-choice'));});
   var groups=assistantDraft.items.filter(function(_group,index){return selected.indexOf(index)!==-1;});
-  if(!groups.length){notify('Bitte mindestens ein Thema auswaehlen.',true);return;}
+  try{
+    openCommitTopicTasks(project,{repository:assistantDraft.repository,since:assistantDraft.since,until:assistantDraft.until},groups,function(_task,tasks){
+      assistantDraft={projectId:'',mode:'',items:[]};renderAssistantDraft(root);
+      notify(String((tasks||[]).length)+' thematische GitHub-Aufgabe(n) gespeichert.',false);
+    });
+  }catch(error){notify(String(error&&error.message||error),true);}
+}
+// Prueft thematische Commit-Gruppen und oeffnet damit den vorausgefuellten Dialog "Neue Aufgabe" (AI Conf und Toolbar-Assistent).
+function openCommitTopicTasks(project,meta,groups,onCreated){
+  if(!project||!window.QuickTaskModule||typeof window.QuickTaskModule.open!=='function')throw new Error('Projekt oder Aufgabeneditor nicht verfuegbar.');
+  if(!groups.length)throw new Error('Bitte mindestens ein Thema auswaehlen.');
   if(groups.some(function(group){return ['title','titleEn','descriptionDe','descriptionEn'].some(function(field){return typeof group[field]!=='string'||!group[field].trim();});})){
-    notify('Alle ausgewaehlten Themen benoetigen Titel und Zusammenfassungen in beiden Sprachen.',true);return;
+    throw new Error('Alle ausgewaehlten Themen benoetigen Titel und Zusammenfassungen in beiden Sprachen.');
   }
   if(groups.some(function(group){return group.commits.some(function(commit){return ['title','titleEn','descriptionDe','descriptionEn'].some(function(field){return typeof commit[field]!=='string'||!commit[field].trim();});});})){
-    notify('Alle ausgewaehlten Commits benoetigen vollstaendige deutsche und englische Uebersetzungen.',true);return;
+    throw new Error('Alle ausgewaehlten Commits benoetigen vollstaendige deutsche und englische Uebersetzungen.');
   }
-  var imported=importedCommitShas(project.id,assistantDraft.repository);
+  var imported=importedCommitShas(project.id,meta.repository);
   if(groups.some(function(group){return group.commits.some(function(commit){return imported.has(commit.sha);});})){
-    notify('Mindestens ein Commit wurde inzwischen dokumentiert. Bitte erneut abrufen.',true);return;
+    throw new Error('Mindestens ein Commit wurde inzwischen dokumentiert. Bitte erneut abrufen.');
   }
-  var prepared;
-  try{prepared=groups.map(function(group){return {title:group.title.trim(),titleEn:group.titleEn.trim(),descriptionDe:group.descriptionDe.trim(),descriptionEn:group.descriptionEn.trim(),labelNames:Array.isArray(group.labelNames)?group.labelNames.slice():[],commits:group.commits.map(commitCalendarData)};});}
-  catch(error){notify(String(error.message||error),true);return;}
+  var prepared=groups.map(function(group){return {title:group.title.trim(),titleEn:group.titleEn.trim(),descriptionDe:group.descriptionDe.trim(),descriptionEn:group.descriptionEn.trim(),labelNames:Array.isArray(group.labelNames)?group.labelNames.slice():[],commits:group.commits.map(commitCalendarData)};});
   window.QuickTaskModule.open({
     task:{title:prepared[0].title,projectId:project.id,priority:'medium',effortHours:0,status:'done'},
     githubCommitGroups:prepared,
-    taskMetadata:{githubCommitImport:{repository:assistantDraft.repository,since:assistantDraft.since,until:assistantDraft.until}},
+    taskMetadata:{githubCommitImport:{repository:meta.repository,since:meta.since,until:meta.until}},
     submitLabel:'Speichern',
-    onCreated:function(_task,tasks){
-      assistantDraft={projectId:'',mode:'',items:[]};renderAssistantDraft(root);
-      notify(String((tasks||[]).length)+' thematische GitHub-Aufgabe(n) gespeichert.',false);
-    }
+    onCreated:onCreated
   });
 }
 function runCommitAssistant(root){
@@ -1317,6 +1322,8 @@ window.AIConfModule.renderCommitSelection=renderCommitSelection;
 window.AIConfModule.renderCommitBranchDetails=renderCommitBranchDetails;
 window.AIConfModule.fetchRecentCommits=fetchRecentCommits;
 window.AIConfModule.fetchGitHubDefaultBranch=fetchGitHubDefaultBranch;
+window.AIConfModule.importedCommitShas=importedCommitShas;
+window.AIConfModule.openCommitTopicTasks=openCommitTopicTasks;
 window.addEventListener('localOllamaStatusChanged',function(event){syncActivityUI(event.detail);});
 window.addEventListener('aiProviderChanged',function(event){
   var root=document.getElementById('ai-conf-root'),provider=event&&event.detail&&event.detail.provider;

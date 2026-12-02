@@ -2236,6 +2236,7 @@ window.QuickTaskModule={
   openBlocker:openBlockerModal,
   openDepartmentNotice:openDepartmentNoticeModal,
   renderRecentTasks:renderRecentTasks,
-  showToast:showToast
+  showToast:showToast,
+  findGitHubCommitEmployee:findGitHubCommitEmployee
 };
 })();

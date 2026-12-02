@@ -477,6 +477,27 @@ Regressionstests: `node --test scripts/test_quicktask_github_commits.js scripts/
 `python3 -m unittest scripts.test_storage_concurrency.GitHubCommitQueryTest`.
 Nach Serveraenderungen den Storage-Server neu starten.
 
+### KI-Aufgaben aus Commits (Toolbar)
+
+Angemeldete Mitarbeiter mit Aufgabenrecht und im Profil hinterlegtem
+GitHub-Konto (Benutzername oder Profillink) sehen in der Kopfleiste den Button
+"KI-Aufgaben aus Commits". Er oeffnet einen Assistenten fuer ein sichtbares
+Projekt mit GitHub-Repository und nutzt denselben Ablauf wie "Erledigte Aufgaben
+aus GitHub" (AI Conf): Abruf aller Branches, Ausfiltern dokumentierter SHAs,
+Auswahl, KI-Uebersetzung, thematische Gruppierung mit Labelvorschlaegen und
+Speichern ueber den vorausgefuellten Dialog "Neue Aufgabe".
+
+Der Dialog zeigt sechs Prozessschritte mit Status (ausstehend, laeuft, wartet auf
+Eingabe, erledigt, Fehler), einen Gesamtfortschritt, den Fortschritt des
+laufenden Schritts und ein zeitgestempeltes Ablaufprotokoll. Laufende
+KI-Anfragen koennen gestoppt werden; erfolgreiche Uebersetzungen bleiben
+zwischengespeichert. Wird der Dialog geschlossen, laeuft der Ablauf weiter und
+der Button zeigt den Zustand an; ein nicht gespeicherter Entwurf kann ueber
+den Button fortgesetzt werden. Im Mitarbeitermodus werden nur Commits
+angeboten, die eindeutig dem angemeldeten Mitarbeiter zugeordnet sind
+(GitHub-Login bzw. Commit-Alias); Admins und Management koennen diesen Filter
+abwaehlen.
+
 ### Modellrouting
 
 "Auswahl & Fallback" wird als JSON im zentralen Key `pd_ai_configuration`
