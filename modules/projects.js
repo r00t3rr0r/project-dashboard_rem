@@ -3925,6 +3925,27 @@ function saveHosting(project,card){
   render();
 }
 
+function isProjectShownOnDashboard(project){
+  return !!project&&project.showOnDashboard!==false;
+}
+
+function setProjectDashboardVisibility(projectId,visible,input){
+  var project=window.DataLayer.getProjectById(projectId);
+  var auth=getAuthManager();
+  if(!project||(auth&&typeof auth.canEditProject==='function'&&!auth.canEditProject(project))){
+    if(input)input.checked=isProjectShownOnDashboard(project);
+    notify('Dieses Projekt kann nicht bearbeitet werden.','error');
+    return;
+  }
+  project.showOnDashboard=!!visible;
+  if(!window.DataLayer.updateProject(project)){
+    if(input)input.checked=!visible;
+    notify('Dashboard-Auswahl konnte nicht gespeichert werden.','error');
+    return;
+  }
+  notify(visible?'Projekt wird auf dem Dashboard angezeigt.':'Projekt wird auf dem Dashboard ausgeblendet.','info');
+}
+
 function renderProjectList(){
   var container=byId('project-list');
   if(!container)return;
@@ -3998,7 +4019,12 @@ function renderProjectList(){
     html+='<div class="project-card-visible-layout">';
     html+='<div class="project-card-head-main project-card-visible">';
     html+=renderProjectStartPlanInline(project,canEdit);
+    html+='<div class="project-overview-meta">';
     html+='<span class="project-overview-status'+(status==='blocked'?' is-blocked':'')+'">Status: '+escapeHtml(statusLabels[status]||status)+'</span>';
+    html+='<label class="project-dashboard-toggle" title="'+(canEdit?'Legt fest, ob dieses Projekt in der Projektübersicht des Dashboards erscheint.':'Dieses Projekt kann nicht bearbeitet werden.')+'">';
+    html+='<input type="checkbox" data-action="toggle-dashboard-visibility" data-id="'+escapeHtml(project.id)+'"'+(isProjectShownOnDashboard(project)?' checked':'')+(canEdit?'':' disabled')+'>';
+    html+='<span>Auf Dashboard anzeigen</span></label>';
+    html+='</div>';
     html+='<p class="text-muted">'+escapeHtml(project.description||'Keine Beschreibung')+'</p>';
     if(hasEmployeeWork){
       html+='<p class="project-active-work-note">Mitarbeiter arbeitet aktuell an einer Aufgabe.</p>';
@@ -7504,6 +7530,11 @@ function bindListActions(){
     if(target.dataset.action==='attachment-input'&&target.dataset.id){
       addAttachments(target.dataset.id,target.files);
       target.value='';
+      return;
+    }
+
+    if(target.dataset.action==='toggle-dashboard-visibility'&&target.dataset.id){
+      setProjectDashboardVisibility(target.dataset.id,target.checked,target);
     }
   });
 }

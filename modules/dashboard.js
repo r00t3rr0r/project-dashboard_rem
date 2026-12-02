@@ -438,7 +438,7 @@
     wrapper.innerHTML = source.innerHTML || '';
 
     // Verwaltung und Hosting-Editor bleiben der Projektseite vorbehalten.
-    wrapper.querySelectorAll('.project-infohub, .hosting-editor').forEach(function(node) {
+    wrapper.querySelectorAll('.project-infohub, .hosting-editor, .project-dashboard-toggle').forEach(function(node) {
       node.remove();
     });
 
@@ -527,7 +527,14 @@
     wrapper.innerHTML = mirrorHtml || '';
 
     var rows = [];
+    var hiddenCount = 0;
     wrapper.querySelectorAll('.project-card').forEach(function(card) {
+      var project = window.DataLayer.getProjectById(card.getAttribute('data-project-id'));
+      if (project && project.showOnDashboard === false) {
+        hiddenCount += 1;
+        return;
+      }
+
       card.querySelectorAll('.project-card-head-main > p.text-muted').forEach(function(node) {
         var text = String(node.textContent || '').trim().toLowerCase();
         if (text === 'aus github importiert') {
@@ -542,6 +549,9 @@
       );
     });
 
+    if (!rows.length && hiddenCount) {
+      return '<p class="chart-empty">Keine Projekte für das Dashboard ausgewählt. Die Auswahl erfolgt in der Projektübersicht über „Auf Dashboard anzeigen“.</p>';
+    }
     return '<div class="dashboard-projects-layout">' + rows.join('') + '</div>';
   }
 

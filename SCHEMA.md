@@ -75,6 +75,7 @@ Alle folgenden Schlüssel speichern **JSON-encoded Arrays** (`[]`). Der Default-
 | `createdAt`    | `string` | ISO-8601 Timestamp                    |
 | `status`       | `string` | `planning` \| `active` \| `blocked` \| `done` |
 | `progress`     | `number` | Manueller Projektfortschritt in Prozent (`0`-`100`) |
+| `showOnDashboard` | `boolean` | Projekt in der Dashboard-Projektübersicht anzeigen (fehlend = `true`) |
 | `startDate`    | `string\|null` | Geplantes Startdatum              |
 | `endDate`      | `string\|null` | Geplantes Enddatum                |
 | `github`       | `object\|null` | Verknüpfung zur GitHub-Quelle      |

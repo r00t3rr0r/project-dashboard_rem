@@ -10,6 +10,7 @@ die Versionierung folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Added
+- Projekte-Seite: Schalter "Auf Dashboard anzeigen" je Projektkarte legt fest, welche Projekte in der Dashboard-Projektübersicht erscheinen (Feld `showOnDashboard`, standardmäßig sichtbar; nur mit Bearbeitungsrecht änderbar)
 - Toolbar-Button "KI-Aufgaben aus Commits" fuer angemeldete Mitarbeiter mit hinterlegtem GitHub-Konto: Popup-Assistent erstellt per KI erledigte Aufgaben aus neuen Commits eines Projekt-Repositorys und zeigt alle sechs Prozessschritte in einer kompakten Schrittleiste mit Gesamt- und Schrittfortschritt, einem eindeutigen Hinweis "Bitte warten" bzw. "Ihre Aktion" (inkl. Sprung zum Button) und einklappbarem, zeitgestempeltem Ablaufprotokoll; KI-Arbeit ist stoppbar, Mitarbeiter sehen nur eigene Commits (`modules/commit-ai.js`)
 - Commit-Auswahl (Toolbar-Assistent, AI Conf, QuickTask): einzeilige Commit-Zeilen ohne doppelte Nachricht (Beschreibung einklappbar), hervorgehobene Auswahl, Suche und Branch-Filter oben, Zeitraum/Anzahl einklappbar, feste Aktionsleiste mit Zaehler im Uebersetzen-Button
 - Admin-Header: Button "Version / Update" zeigt Version, Commit, Branch, Repository, Datenbank und Serverstart und aktualisiert das Dashboard aus dem GitHub-Repo (`/api/system/version`, `/api/system/update/check|apply`): nur Admins, nur Fast-Forward, DB-Backup und Syntaxpruefung vorab sowie Server-Neustart. Konfiguration ueber `PROJECT_DASHBOARD_UPDATE_REMOTE`/`PROJECT_DASHBOARD_UPDATE_BRANCH` (Standard `origin`/`main`)

@@ -3238,6 +3238,35 @@ body.projects-modal-open {
   color: var(--accent-red);
 }
 
+.project-overview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 1rem;
+}
+
+.project-dashboard-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.project-dashboard-toggle input {
+  margin: 0;
+  accent-color: var(--accent-blue);
+  cursor: inherit;
+}
+
+.project-dashboard-toggle:has(input:disabled) {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
 .project-card-overview {
   display: flex;
   justify-content: space-between;
