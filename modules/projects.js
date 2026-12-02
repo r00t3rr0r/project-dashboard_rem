@@ -3258,6 +3258,11 @@ function generateProjectContextFile(){
   });
 }
 
+function infohubField(root,projectId,name){
+  var field=root&&root.querySelector?root.querySelector('[data-hub-field="'+name+'"]'):null;
+  return field||byId(name+'-'+projectId)||{value:''};
+}
+
 function infohubAttr(value){
   return escapeHtml(value).replace(/"/g,'&quot;');
 }
@@ -3505,7 +3510,7 @@ function renderInfoHubAiPanel(project,flow,aiState,run){
     +'<section class="infohub-subsection"><h5><span class="material-symbols-rounded" aria-hidden="true">settings_ethernet</span>KI-Verbindung</h5>'
     +'<div class="infohub-ai-connection">'
     +(window.LocalOllama&&window.LocalOllama.providerSelectHtml?window.LocalOllama.providerSelectHtml('ai-provider-'+project.id):'')
-    +(provider==='ollama'?'<label class="form-group"><span>Ollama-Modell</span><select id="ai-model-'+id+'">'+renderModelOptions(selectedModel)+'</select></label>':'')
+    +(provider==='ollama'?'<label class="form-group"><span>Ollama-Modell</span><select id="ai-model-'+id+'" data-hub-field="ai-model" data-id="'+id+'">'+renderModelOptions(selectedModel)+'</select></label>':'')
     +'</div>'
     +'<div class="infohub-health">'
     +(provider==='ollama'?'<span>Backend <span class="ai-health-pill '+statusClassFromState(AI_HEALTH_STATE.backendStatus)+'">'+statusTextFromState(AI_HEALTH_STATE.backendStatus)+'</span></span>':'')
@@ -3594,34 +3599,34 @@ function renderInfoHub(project,flow){
   var links=infohubPanelHead('link','Deployment- &amp; Projekt-Links','Live-Systeme, Monitoring, Admin-Oberflächen und Dokumentation.',hub.links.length+' Link(s)')
     +renderLinks(hub.links,project.id)
     +infohubAddBox('Link hinzufügen','<div class="infohub-form-grid">'
-      +'<label class="form-group"><span>Kategorie</span><select id="link-kind-'+id+'">'+Object.keys(KNOWLEDGE_LINK_KINDS).map(function(key){return '<option value="'+key+'">'+escapeHtml(KNOWLEDGE_LINK_KINDS[key])+'</option>';}).join('')+'</select></label>'
-      +'<label class="form-group"><span>Label (optional)</span><input type="text" id="link-label-'+id+'" placeholder="z. B. Produktion"></label>'
-      +'<label class="form-group infohub-span-2"><span>URL</span><input type="text" id="link-url-'+id+'" placeholder="https://..."></label>'
+      +'<label class="form-group"><span>Kategorie</span><select id="link-kind-'+id+'" data-hub-field="link-kind">'+Object.keys(KNOWLEDGE_LINK_KINDS).map(function(key){return '<option value="'+key+'">'+escapeHtml(KNOWLEDGE_LINK_KINDS[key])+'</option>';}).join('')+'</select></label>'
+      +'<label class="form-group"><span>Label (optional)</span><input type="text" id="link-label-'+id+'" data-hub-field="link-label" placeholder="z. B. Produktion"></label>'
+      +'<label class="form-group infohub-span-2"><span>URL</span><input type="text" id="link-url-'+id+'" data-hub-field="link-url" placeholder="https://..."></label>'
       +'</div><div class="infohub-form-actions"><button type="button" class="btn btn-primary" data-action="add-link" data-id="'+id+'">Link speichern</button></div>');
 
   var notes=infohubPanelHead('sticky_note_2','Notizen / Merkzettel','Dauerhafte Hinweise, Entscheidungen und Merkpunkte.',hub.notes.length+' Notiz(en)')
     +renderNotes(hub.notes,project.id)
-    +infohubAddBox('Notiz hinzufügen','<label class="form-group"><span>Titel</span><input type="text" id="note-title-'+id+'" placeholder="z. B. ToDo später"></label>'
-      +'<label class="form-group"><span>Inhalt</span><textarea id="note-text-'+id+'" rows="3" placeholder="Notizinhalt"></textarea></label>'
+    +infohubAddBox('Notiz hinzufügen','<label class="form-group"><span>Titel</span><input type="text" id="note-title-'+id+'" data-hub-field="note-title" placeholder="z. B. ToDo später"></label>'
+      +'<label class="form-group"><span>Inhalt</span><textarea id="note-text-'+id+'" data-hub-field="note-text" rows="3" placeholder="Notizinhalt"></textarea></label>'
       +'<div class="infohub-form-actions"><button type="button" class="btn btn-primary" data-action="add-note" data-id="'+id+'">Notiz speichern</button></div>');
 
   var scratchpad=infohubPanelHead('edit_note','Schmierzettel','Freier Zettel für alles, was schnell festgehalten werden muss.',scratchLength+' Zeichen')
-    +'<textarea id="scratchpad-'+id+'" class="infohub-textarea" rows="8" placeholder="Gedanken, offene Fragen, Zwischenstände …">'+escapeHtml(hub.scratchpad||'')+'</textarea>'
+    +'<textarea id="scratchpad-'+id+'" data-hub-field="scratchpad" class="infohub-textarea" rows="8" placeholder="Gedanken, offene Fragen, Zwischenstände …">'+escapeHtml(hub.scratchpad||'')+'</textarea>'
     +'<div class="infohub-form-actions"><button type="button" class="btn btn-primary" data-action="save-scratchpad" data-id="'+id+'">Schmierzettel speichern</button></div>';
 
   var secrets=infohubPanelHead('lock','Sensible Daten','Zugangs- und Deployment-Informationen; Werte werden maskiert angezeigt.',hub.secrets.length+' Eintrag/Einträge')
     +'<p class="security-warning"><span class="material-symbols-rounded" aria-hidden="true">warning</span>Diese Ablage ist nicht verschlüsselt. Keine Passwörter oder Zugangsdaten eingeben; ein sicherer Tresor benötigt HTTPS.</p>'
     +renderSecrets(hub.secrets,project.id)
     +infohubAddBox('Eintrag hinzufügen','<div class="infohub-form-grid">'
-      +'<label class="form-group"><span>Kategorie</span><select id="secret-category-'+id+'">'+Object.keys(KNOWLEDGE_SECRET_KINDS).map(function(key){return '<option value="'+key+'">'+escapeHtml(KNOWLEDGE_SECRET_KINDS[key])+'</option>';}).join('')+'</select></label>'
-      +'<label class="form-group"><span>Bezeichnung</span><input type="text" id="secret-label-'+id+'" placeholder="z. B. Prod API Token"></label>'
-      +'<label class="form-group infohub-span-2"><span>Wert</span><textarea id="secret-value-'+id+'" rows="2" placeholder="Wert/Secret"></textarea></label>'
+      +'<label class="form-group"><span>Kategorie</span><select id="secret-category-'+id+'" data-hub-field="secret-category">'+Object.keys(KNOWLEDGE_SECRET_KINDS).map(function(key){return '<option value="'+key+'">'+escapeHtml(KNOWLEDGE_SECRET_KINDS[key])+'</option>';}).join('')+'</select></label>'
+      +'<label class="form-group"><span>Bezeichnung</span><input type="text" id="secret-label-'+id+'" data-hub-field="secret-label" placeholder="z. B. Prod API Token"></label>'
+      +'<label class="form-group infohub-span-2"><span>Wert</span><textarea id="secret-value-'+id+'" data-hub-field="secret-value" rows="2" placeholder="Wert/Secret"></textarea></label>'
       +'</div><div class="infohub-form-actions"><button type="button" class="btn btn-primary" data-action="add-secret" data-id="'+id+'">Eintrag speichern</button></div>');
 
   var env=infohubPanelHead('terminal','.env Inhalt','Umgebungsvariablen im Format KEY=value. Werte werden nicht an die KI übertragen.',envSummary.keyCount+' Key(s)')
     +(envSummary.sample.length?'<div class="infohub-chips">'+envSummary.sample.map(function(key){return '<code>'+escapeHtml(key)+'</code>';}).join('')
       +(envSummary.keyCount>envSummary.sample.length?'<span class="infohub-hint">+'+(envSummary.keyCount-envSummary.sample.length)+' weitere</span>':'')+'</div>':'')
-    +'<textarea id="env-text-'+id+'" class="infohub-textarea is-code" rows="7" spellcheck="false" placeholder="KEY=value&#10;NEXT_KEY=value">'+escapeHtml(hub.envText||'')+'</textarea>'
+    +'<textarea id="env-text-'+id+'" data-hub-field="env-text" class="infohub-textarea is-code" rows="7" spellcheck="false" placeholder="KEY=value&#10;NEXT_KEY=value">'+escapeHtml(hub.envText||'')+'</textarea>'
     +'<div class="infohub-form-actions"><button type="button" class="btn btn-primary" data-action="save-env" data-id="'+id+'">.env sichern</button></div>';
 
   var panels=panel('overview',overview)+panel('files',files)+panel('links',links)+panel('notes',notes)
@@ -4366,6 +4371,9 @@ function render(){
       if(project.github&&project.github.url)ensureProjectBranches(project,false);
       ensureHostingScreenshot(project,canEdit,false);
     });
+  }
+  if(!config.fromDashboard&&typeof window.dispatchEvent==='function'&&typeof CustomEvent==='function'){
+    window.dispatchEvent(new CustomEvent('projects:rendered'));
   }
   var shouldRestoreState=projectsPageIsActive&&!projectPageWasActive&&config.restoreState!==false;
   projectPageWasActive=projectsPageIsActive;
@@ -7706,13 +7714,13 @@ function createProjectFromZip(){
   render();
 }
 
-function addLink(projectId){
+function addLink(projectId,root){
   var project=window.DataLayer.getProjectById(projectId);
   if(!project)return;
 
-  var kind=(byId('link-kind-'+projectId).value||'other').trim();
-  var label=(byId('link-label-'+projectId).value||'').trim();
-  var url=(byId('link-url-'+projectId).value||'').trim();
+  var kind=(infohubField(root,projectId,'link-kind').value||'other').trim();
+  var label=(infohubField(root,projectId,'link-label').value||'').trim();
+  var url=(infohubField(root,projectId,'link-url').value||'').trim();
 
   if(!/^https?:\/\//i.test(url)){
     notify('Link muss mit http:// oder https:// beginnen.','error');
@@ -7747,13 +7755,13 @@ function deleteLink(projectId,linkId){
   render();
 }
 
-function addSecret(projectId){
+function addSecret(projectId,root){
   var project=window.DataLayer.getProjectById(projectId);
   if(!project)return;
 
-  var category=(byId('secret-category-'+projectId).value||'secret').trim();
-  var label=(byId('secret-label-'+projectId).value||'').trim();
-  var value=(byId('secret-value-'+projectId).value||'').trim();
+  var category=(infohubField(root,projectId,'secret-category').value||'secret').trim();
+  var label=(infohubField(root,projectId,'secret-label').value||'').trim();
+  var value=(infohubField(root,projectId,'secret-value').value||'').trim();
 
   if(!value){
     notify('Bitte Secret/Token Wert eingeben.','error');
@@ -7795,12 +7803,12 @@ function deleteSecret(projectId,secretId){
   render();
 }
 
-function addNote(projectId){
+function addNote(projectId,root){
   var project=window.DataLayer.getProjectById(projectId);
   if(!project)return;
 
-  var title=(byId('note-title-'+projectId).value||'').trim();
-  var text=(byId('note-text-'+projectId).value||'').trim();
+  var title=(infohubField(root,projectId,'note-title').value||'').trim();
+  var text=(infohubField(root,projectId,'note-text').value||'').trim();
   if(!text){
     notify('Bitte Notizinhalt eingeben.','error');
     return;
@@ -7852,12 +7860,12 @@ function deleteNote(projectId,noteId){
   render();
 }
 
-function saveScratchpad(projectId){
+function saveScratchpad(projectId,root){
   var project=window.DataLayer.getProjectById(projectId);
   if(!project)return;
 
   var hub=ensureProjectInfoHub(project);
-  var text=(byId('scratchpad-'+projectId).value||'');
+  var text=(infohubField(root,projectId,'scratchpad').value||'');
   hub.scratchpad=text;
 
   window.DataLayer.updateProject(project);
@@ -7865,12 +7873,12 @@ function saveScratchpad(projectId){
   render();
 }
 
-function saveEnvText(projectId){
+function saveEnvText(projectId,root){
   var project=window.DataLayer.getProjectById(projectId);
   if(!project)return;
 
   var hub=ensureProjectInfoHub(project);
-  var text=(byId('env-text-'+projectId).value||'');
+  var text=(infohubField(root,projectId,'env-text').value||'');
   hub.envText=text;
 
   window.DataLayer.updateProject(project);
@@ -8206,6 +8214,174 @@ function selectInfoHubTab(hubElement,projectId,tab,focusTab){
   });
 }
 
+// Infohub actions are shared by the projects page and the dashboard mirror; form fields are read relative to the clicked infohub.
+function handleInfoHubAction(target,action,projectId){
+  var root=target.closest?target.closest('.project-infohub'):null;
+  if(action==='infohub-tab'){
+    selectInfoHubTab(target.closest('.project-infohub'),projectId,target.dataset.tab,target.classList.contains('infohub-tile'));
+    return true;
+  }
+  if(action==='open-infohub'){
+    var card=target.closest('.project-card');
+    var hub=card&&card.querySelector('.project-infohub');
+    if(hub){
+      for(var parent=hub.parentElement;parent&&parent!==card;parent=parent.parentElement){
+        if(parent.tagName==='DETAILS')parent.open=true;
+      }
+      hub.open=true;
+      hub.scrollIntoView({behavior:'smooth',block:'start'});
+    }
+    return true;
+  }
+  if(action==='edit-ai-knowledge'){
+    openProjectKnowledgeEditor(projectId);
+    return true;
+  }
+
+  if(action==='generate-ai-knowledge'){
+    if(!isProjectKnowledgeAdmin()){
+      notify('Nur Administratoren duerfen das KI-Projektwissen erstellen.','error');
+      return true;
+    }
+    generateAiKnowledgeForProject(projectId).catch(function(err){
+      notify('KI-Aufbereitung fehlgeschlagen: '+err.message,'error');
+    });
+    return true;
+  }
+
+  if(action==='generate-ai-tasks'){
+    if(!isProjectKnowledgeAdmin()){
+      notify('Nur Administratoren duerfen Aufgaben aus dem KI-Projektwissen ableiten.','error');
+      return true;
+    }
+    openAiKnowledgeTaskDialog(projectId,{autoGenerate:false});
+    return true;
+  }
+
+  if(action==='check-ai-health'){
+    refreshAiHealthStatus(true).then(function(state){
+      render();
+      if(state.provider!=='ollama'&&state.ollamaStatus==='ok'){
+        notify('API-Schluessel vorhanden; Verbindung und Gueltigkeit werden erst bei einer Anfrage geprueft.','info');
+      } else if(state.backendStatus==='ok'&&state.ollamaStatus==='ok'){
+        notify('KI-Backend und Ollama sind erreichbar.','info');
+      } else if(state.backendStatus==='ok'){
+        notify('KI-Backend erreichbar, Ollama meldet Fehler.','error');
+      } else {
+        notify('KI-Backend aktuell nicht erreichbar.','error');
+      }
+    }).catch(function(err){
+      render();
+      notify('Health-Check fehlgeschlagen: '+(err&&err.message?err.message:String(err)),'error');
+    });
+    return true;
+  }
+
+  if(action==='add-link'){
+    addLink(projectId,root);
+    return true;
+  }
+
+  if(action==='delete-link'){
+    deleteLink(projectId,target.dataset.linkId);
+    return true;
+  }
+
+  if(action==='add-secret'){
+    addSecret(projectId,root);
+    return true;
+  }
+
+  if(action==='toggle-secret'){
+    toggleSecretVisibility(projectId,target.dataset.secretId);
+    return true;
+  }
+
+  if(action==='delete-secret'){
+    deleteSecret(projectId,target.dataset.secretId);
+    return true;
+  }
+
+  if(action==='add-note'){
+    addNote(projectId,root);
+    return true;
+  }
+
+  if(action==='edit-note'){
+    editNote(projectId,target.dataset.noteId);
+    return true;
+  }
+
+  if(action==='delete-note'){
+    deleteNote(projectId,target.dataset.noteId);
+    return true;
+  }
+
+  if(action==='save-scratchpad'){
+    saveScratchpad(projectId,root);
+    return true;
+  }
+
+  if(action==='save-env'){
+    saveEnvText(projectId,root);
+    return true;
+  }
+
+  if(action==='delete-attachment'){
+    removeAttachment(projectId,target.dataset.attachmentId);
+    return true;
+  }
+
+  if(action==='download-attachment'){
+    downloadAttachment(projectId,target.dataset.attachmentId);
+    return true;
+  }
+  return false;
+}
+
+function handleInfoHubChange(target){
+  if(target.dataset.action==='attachment-input'&&target.dataset.id){
+    addAttachments(target.dataset.id,target.files);
+    target.value='';
+    return true;
+  }
+  if(target.getAttribute&&target.getAttribute('data-hub-field')==='ai-model'){
+    var primary=byId('ai-model-'+target.getAttribute('data-id'));
+    if(primary&&primary!==target)primary.value=target.value;
+    return true;
+  }
+  return false;
+}
+
+function handleInfoHubKeydown(evt){
+  var tab=evt.target&&evt.target.closest?evt.target.closest('.infohub-tab'):null;
+  if(!tab||['ArrowLeft','ArrowRight','Home','End'].indexOf(evt.key)===-1)return;
+  var tabs=Array.prototype.slice.call(tab.parentNode.querySelectorAll('.infohub-tab'));
+  var index=tabs.indexOf(tab);
+  var next=evt.key==='Home'?0:evt.key==='End'?tabs.length-1:(index+(evt.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length;
+  evt.preventDefault();
+  selectInfoHubTab(tab.closest('.project-infohub'),tabs[next].getAttribute('data-id'),tabs[next].getAttribute('data-tab'),true);
+}
+
+function bindInfoHubActions(container){
+  if(!container||container.__infohubActionsBound)return;
+  container.__infohubActionsBound=true;
+  container.addEventListener('click',function(evt){
+    var target=evt.target;
+    if(!target||!target.dataset||!target.closest)return;
+    var action=target.dataset.action;
+    var projectId=target.dataset.id;
+    if(!action||!projectId)return;
+    if(action!=='open-infohub'&&!target.closest('.project-infohub'))return;
+    handleInfoHubAction(target,action,projectId);
+  });
+  container.addEventListener('change',function(evt){
+    var target=evt.target;
+    if(target&&target.dataset&&target.closest&&target.closest('.project-infohub'))handleInfoHubChange(target);
+  });
+  container.addEventListener('keydown',handleInfoHubKeydown);
+}
+
 function bindListActions(){
   var list=byId('project-list');
   if(!list)return;
@@ -8240,15 +8416,7 @@ function bindListActions(){
       if(project)ensureHostingScreenshot(project,true,true);
       return;
     }
-    if(action==='infohub-tab'){
-      selectInfoHubTab(target.closest('.project-infohub'),projectId,target.dataset.tab,target.classList.contains('infohub-tile'));
-      return;
-    }
-    if(action==='open-infohub'){
-      var hub=target.closest('.project-card').querySelector('.project-infohub');
-      if(hub){hub.open=true;hub.scrollIntoView({behavior:'smooth',block:'start'});}
-      return;
-    }
+    if(handleInfoHubAction(target,action,projectId))return;
     if(action==='save-hosting'){
       if(!canEdit){notify('Dieses Projekt kann nicht bearbeitet werden.','error');return;}
       if(project)saveHosting(project,target.closest('.project-card'));
@@ -8377,131 +8545,15 @@ function bindListActions(){
       });
       return;
     }
-
-    if(action==='edit-ai-knowledge'){
-      openProjectKnowledgeEditor(projectId);
-      return;
-    }
-
-    if(action==='generate-ai-knowledge'){
-      if(!isProjectKnowledgeAdmin()){
-        notify('Nur Administratoren duerfen das KI-Projektwissen erstellen.','error');
-        return;
-      }
-      generateAiKnowledgeForProject(projectId).catch(function(err){
-        notify('KI-Aufbereitung fehlgeschlagen: '+err.message,'error');
-      });
-      return;
-    }
-
-    if(action==='generate-ai-tasks'){
-      if(!isProjectKnowledgeAdmin()){
-        notify('Nur Administratoren duerfen Aufgaben aus dem KI-Projektwissen ableiten.','error');
-        return;
-      }
-      openAiKnowledgeTaskDialog(projectId,{autoGenerate:false});
-      return;
-    }
-
-    if(action==='check-ai-health'){
-      refreshAiHealthStatus(true).then(function(state){
-        render();
-        if(state.provider!=='ollama'&&state.ollamaStatus==='ok'){
-          notify('API-Schluessel vorhanden; Verbindung und Gueltigkeit werden erst bei einer Anfrage geprueft.','info');
-        } else if(state.backendStatus==='ok'&&state.ollamaStatus==='ok'){
-          notify('KI-Backend und Ollama sind erreichbar.','info');
-        } else if(state.backendStatus==='ok'){
-          notify('KI-Backend erreichbar, Ollama meldet Fehler.','error');
-        } else {
-          notify('KI-Backend aktuell nicht erreichbar.','error');
-        }
-      }).catch(function(err){
-        render();
-        notify('Health-Check fehlgeschlagen: '+(err&&err.message?err.message:String(err)),'error');
-      });
-      return;
-    }
-
-    if(action==='add-link'){
-      addLink(projectId);
-      return;
-    }
-
-    if(action==='delete-link'){
-      deleteLink(projectId,target.dataset.linkId);
-      return;
-    }
-
-    if(action==='add-secret'){
-      addSecret(projectId);
-      return;
-    }
-
-    if(action==='toggle-secret'){
-      toggleSecretVisibility(projectId,target.dataset.secretId);
-      return;
-    }
-
-    if(action==='delete-secret'){
-      deleteSecret(projectId,target.dataset.secretId);
-      return;
-    }
-
-    if(action==='add-note'){
-      addNote(projectId);
-      return;
-    }
-
-    if(action==='edit-note'){
-      editNote(projectId,target.dataset.noteId);
-      return;
-    }
-
-    if(action==='delete-note'){
-      deleteNote(projectId,target.dataset.noteId);
-      return;
-    }
-
-    if(action==='save-scratchpad'){
-      saveScratchpad(projectId);
-      return;
-    }
-
-    if(action==='save-env'){
-      saveEnvText(projectId);
-      return;
-    }
-
-    if(action==='delete-attachment'){
-      removeAttachment(projectId,target.dataset.attachmentId);
-      return;
-    }
-
-    if(action==='download-attachment'){
-      downloadAttachment(projectId,target.dataset.attachmentId);
-      return;
-    }
   });
 
-  list.addEventListener('keydown',function(evt){
-    var tab=evt.target&&evt.target.closest?evt.target.closest('.infohub-tab'):null;
-    if(!tab||['ArrowLeft','ArrowRight','Home','End'].indexOf(evt.key)===-1)return;
-    var tabs=Array.prototype.slice.call(tab.parentNode.querySelectorAll('.infohub-tab'));
-    var index=tabs.indexOf(tab);
-    var next=evt.key==='Home'?0:evt.key==='End'?tabs.length-1:(index+(evt.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length;
-    evt.preventDefault();
-    selectInfoHubTab(tab.closest('.project-infohub'),tabs[next].getAttribute('data-id'),tabs[next].getAttribute('data-tab'),true);
-  });
+  list.addEventListener('keydown',handleInfoHubKeydown);
 
   list.addEventListener('change',function(evt){
     var target=evt.target;
     if(!target||!target.dataset)return;
 
-    if(target.dataset.action==='attachment-input'&&target.dataset.id){
-      addAttachments(target.dataset.id,target.files);
-      target.value='';
-      return;
-    }
+    if(handleInfoHubChange(target))return;
 
     if(target.dataset.action==='toggle-dashboard-visibility'&&target.dataset.id){
       setProjectDashboardVisibility(target.dataset.id,target.checked,target);
@@ -8616,6 +8668,7 @@ if(window.addEventListener)window.addEventListener('aiProviderChanged',function(
 });
 
 window[NAMESPACE]={
+  bindInfoHubActions:bindInfoHubActions,
   render:render,
   renderDashboardHostingStatus:function(project){return renderHostingStatus(project,true);},
   renderDashboardHostingServer:function(project){return renderHostingServerSummary(project,true);},

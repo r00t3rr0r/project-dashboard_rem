@@ -6013,11 +6013,20 @@ body.light-mode .team-load-done-section button.team-load-done-open:hover {
   border-top: 1px solid var(--border-color);
 }
 
-.dashboard-project-row > .project-card .project-resources-link[data-project-knowledge-dialog] {
+.dashboard-project-row > .project-card .project-resources-link[data-action="open-infohub"] {
   cursor: pointer;
   max-width: 100%;
   white-space: normal;
 }
+
+/* Das Projektwissen bleibt im Dashboard bedienbar. */
+.dashboard-project-row > .project-card .project-infohub { margin-top: 0.75rem; }
+.dashboard-project-row > .project-card .project-infohub button,
+.dashboard-project-row > .project-card .project-infohub select,
+.dashboard-project-row > .project-card .project-infohub input[type="file"] { cursor: pointer; }
+.dashboard-project-row > .project-card .project-infohub input:not([type="file"]),
+.dashboard-project-row > .project-card .project-infohub textarea { cursor: text; }
+.dashboard-project-row > .project-card .project-infohub button:disabled { cursor: not-allowed; }
 
 .dashboard-project-row > .project-card button[data-dashboard-hosting-screenshot] {
   cursor: zoom-in;

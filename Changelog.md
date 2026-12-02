@@ -10,6 +10,7 @@ die Versionierung folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Changed
+- Dashboard-Projektübersicht: Bereich "Projektwissen" wird direkt unter dem Kartenkopf angezeigt und ist dort wie auf der Projektseite bedienbar (Dateien, Links, Notizen, Schmierzettel, Sensible Daten, .env); der Reiter "KI-Wissen" zum Bearbeiten des KI-Projektwissens erscheint nur für Administratoren. "Verwalten" in der Karte springt zum Projektwissen statt einen Lesedialog zu öffnen (`modules/dashboard.js`, `modules/projects.js`)
 - Projektkarte: Bereich "Projektwissen" neu gegliedert — kompakte Kopfzeile mit Kennzahlen, Reiter (Übersicht, Dateien, Links, Notizen, Schmierzettel, Sensible Daten, .env, KI-Wissen) statt einer langen Kartenliste, Übersichtskacheln mit Kurzstatus, einheitliche Einträge mit Icon-Aktionen, Datei-Dropzone mit Speicherbalken, Formulare unterhalb der Listen und ein gegliederter KI-Bereich (Wissensdatei, Verbindung, einklappbarer Datenschutz-/Kontext-Hinweis); zuletzt gewählter Reiter bleibt pro Projekt erhalten (`modules/projects.js`, `styles.css`)
 
 ### Added

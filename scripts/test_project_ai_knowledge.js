@@ -90,6 +90,7 @@ function harness(provider, tree) {
      window.testParseKnowledgeInsights=parseKnowledgeInsights;
      window.testStoreKnowledgeInsights=storeKnowledgeInsights;
      window.testCollectKnowledgeContextSources=collectKnowledgeContextSources;
+     window.testHandleInfoHubAction=handleInfoHubAction;
      window[NAMESPACE]={`
   );
   const sandbox={window,document,URL,URLSearchParams,Date,console,TextEncoder,TextDecoder,atob,AbortController,
@@ -905,4 +906,18 @@ test('KI-Werkbank nutzt gewählte Dateien, verkettet Antworten und legt Ergebnis
   await flush();
   assert.match(q('[data-knowledge-markdown]').value,/## KI-Erkenntnisse .*\n\n### Hosting\n\nLäuft auf Hetzner/);
   assert.equal(h.project.infoHub.secrets.length,0);
+});
+
+test('Projektwissen-Aktionen lesen Formularfelder aus dem angeklickten Bereich (Dashboard-Spiegel ohne IDs)',()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.infoHub={attachments:[],notes:[],links:[],secrets:[],scratchpad:'',envText:''};
+  const fields={'note-title':{value:'Dashboard-Notiz'},'note-text':{value:'Vom Dashboard erfasst'},'env-text':{value:'PORT=1'}};
+  const root={querySelector:selector=>fields[selector.match(/data-hub-field="([^"]+)"/)[1]]||null};
+  const button=action=>({dataset:{action,id:'p1'},closest:selector=>selector==='.project-infohub'?root:null});
+  assert.equal(h.window.testHandleInfoHubAction(button('add-note'),'add-note','p1'),true);
+  assert.equal(h.window.testHandleInfoHubAction(button('save-env'),'save-env','p1'),true);
+  assert.equal(h.project.infoHub.notes[0].title,'Dashboard-Notiz');
+  assert.equal(h.project.infoHub.notes[0].text,'Vom Dashboard erfasst');
+  assert.equal(h.project.infoHub.envText,'PORT=1');
+  assert.equal(h.window.testHandleInfoHubAction(button('save-hosting'),'save-hosting','p1'),false);
 });

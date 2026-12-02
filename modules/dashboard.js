@@ -437,14 +437,17 @@
     var wrapper = document.createElement('div');
     wrapper.innerHTML = source.innerHTML || '';
 
-    // Verwaltung und Hosting-Editor bleiben der Projektseite vorbehalten.
-    wrapper.querySelectorAll('.project-infohub, .hosting-editor, .project-dashboard-toggle').forEach(function(node) {
+    // Hosting-Editor und Dashboard-Schalter bleiben der Projektseite vorbehalten.
+    wrapper.querySelectorAll('.hosting-editor, .project-dashboard-toggle').forEach(function(node) {
       node.remove();
     });
 
     wrapper.querySelectorAll('.project-card').forEach(function(card) {
       var disclosure = card.querySelector('.project-card-disclosure');
       if (disclosure) disclosure.open = false;
+      // Projektwissen bleibt bedienbar und steht ohne Aufklappen der Karte direkt unter dem Kartenkopf.
+      var infohub = card.querySelector('.project-infohub');
+      if (infohub && disclosure) disclosure.parentNode.insertBefore(infohub, disclosure.nextSibling);
       var panel = card.querySelector('.hosting-live-panel');
       var server = card.querySelector('[data-hosting-server-summary]');
       if (!panel || !server) return;
@@ -488,26 +491,11 @@
     // Dashboard zeigt die Projekte als Uebersicht im Lesemodus.
     wrapper.querySelectorAll('input, select, textarea, button').forEach(function(node) {
       if (node.hasAttribute('data-project-task-dialog')) return;
+      if (node.closest('.project-infohub') || node.matches('button[data-action="open-infohub"]')) return;
       if (node.matches('button[data-action="view-hosting-screenshot"]')) {
         node.setAttribute('data-dashboard-hosting-screenshot', node.getAttribute('data-id'));
         node.removeAttribute('data-action');
         node.removeAttribute('data-id');
-        return;
-      }
-      if (node.matches('button[data-action="open-infohub"]')) {
-        var projectId = node.getAttribute('data-id');
-        var project = window.DataLayer.getProjectById(projectId);
-        var auth = getAuthManager();
-        node.removeAttribute('data-action');
-        node.removeAttribute('data-id');
-        node.textContent = node.textContent.replace(/^Verwalten/, 'Anzeigen');
-        if (project && (!auth || typeof auth.canViewProject !== 'function' || auth.canViewProject(project))) {
-          node.setAttribute('data-project-knowledge-dialog', '');
-          node.setAttribute('data-project-id', projectId);
-        } else {
-          node.disabled = true;
-          node.title = 'Projektwissen ist für dieses Projekt nicht freigegeben.';
-        }
         return;
       }
       node.disabled = true;
@@ -516,6 +504,7 @@
     });
 
     wrapper.querySelectorAll('[data-action]').forEach(function(node) {
+      if (node.closest('.project-infohub') || node.matches('button[data-action="open-infohub"]')) return;
       node.removeAttribute('data-action');
     });
 
@@ -559,13 +548,19 @@
   function renderDashboardProjectOverview() {
     var container = document.getElementById('dashboard-projects-full');
     if (!container) return;
+    if (window.ProjectsModule && typeof window.ProjectsModule.bindInfoHubActions === 'function') {
+      window.ProjectsModule.bindInfoHubActions(container);
+    }
+    // Eingaben im Projektwissen nicht durch ein Neuzeichnen verwerfen.
+    var active = document.activeElement;
+    if (active && container.contains(active) && active.closest('.project-infohub') && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) return;
 
     var projectsPage = document.getElementById('projects');
     var projectsPageIsActive = !!(projectsPage && projectsPage.classList.contains('active'));
 
     // Avoid collapsing expanded project details while the user works on the projects page.
     if (!projectsPageIsActive && window.ProjectsModule && typeof window.ProjectsModule.render === 'function') {
-      window.ProjectsModule.render();
+      window.ProjectsModule.render({ fromDashboard: true });
     }
 
     var mirrorHtml = buildDashboardProjectMirrorHtml();
@@ -3077,6 +3072,10 @@
     }
 
     renderDashboard();
+    // Aktionen im gespiegelten Projektwissen (z. B. Secret anzeigen, Reiter, KI-Status) sofort uebernehmen.
+    window.addEventListener('projects:rendered', function() {
+      if (dashboardPage && dashboardPage.classList.contains('active')) scheduleDashboardRender({ entity: 'projects' });
+    });
     window.setInterval(function() {
       if (dashboardPage && dashboardPage.classList.contains('active')) {
         updateBlockerTimers(document.getElementById('dashboard-blocker-zone'));
