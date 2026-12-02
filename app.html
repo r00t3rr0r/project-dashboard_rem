@@ -23,10 +23,30 @@
   .auth-gate-form > input, .auth-gate-form > select { box-sizing: border-box; width: 100%; min-width: 0; padding: 12px; border: 1px solid var(--border-color, #666); border-radius: 6px; background: var(--bg-secondary, #25282b); color: inherit; font: inherit; }
   .auth-remember { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
   .auth-gate-error { color: var(--danger, #ed7777); font-size: 14px; }
+  .auth-restoring { display: none; width: min(100%, 360px); text-align: center; animation: auth-restoring-in .35s ease-out both; }
+  body.auth-autologin .auth-restoring { display: grid; justify-items: center; gap: 18px; }
+  body.auth-autologin .auth-gate-panel { display: none; }
+  .auth-restoring-spinner { position: relative; width: 72px; height: 72px; }
+  .auth-restoring-spinner::before, .auth-restoring-spinner::after { content: ""; position: absolute; inset: 0; border-radius: 50%; border: 3px solid transparent; }
+  .auth-restoring-spinner::before { border-color: var(--border-color, #2a2a4a); }
+  .auth-restoring-spinner::after { border-top-color: var(--accent-blue, #4a9eff); border-right-color: var(--accent-cyan, #22b8cf); animation: auth-restoring-spin .9s cubic-bezier(.55,.15,.45,.85) infinite; }
+  .auth-restoring-spinner .material-symbols-rounded { position: absolute; inset: 0; display: grid; place-items: center; font-size: 30px; color: var(--accent-blue, #4a9eff); animation: auth-restoring-pulse 1.8s ease-in-out infinite; }
+  .auth-restoring-title { margin: 0; font-size: 20px; font-weight: 600; }
+  .auth-restoring-step { margin: 0; min-height: 1.4em; font-size: 14px; color: var(--text-secondary, #a0a0b0); }
+  .auth-restoring-bar { position: relative; width: 220px; height: 3px; overflow: hidden; border-radius: 3px; background: var(--border-color, #2a2a4a); }
+  .auth-restoring-bar::after { content: ""; position: absolute; top: 0; bottom: 0; width: 40%; border-radius: inherit; background: linear-gradient(90deg, var(--accent-blue, #4a9eff), var(--accent-cyan, #22b8cf)); animation: auth-restoring-bar 1.3s ease-in-out infinite; }
+  @keyframes auth-restoring-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  @keyframes auth-restoring-spin { to { transform: rotate(360deg); } }
+  @keyframes auth-restoring-pulse { 0%, 100% { opacity: .55; transform: scale(.94); } 50% { opacity: 1; transform: scale(1); } }
+  @keyframes auth-restoring-bar { from { left: -40%; } to { left: 100%; } }
+  @media (prefers-reduced-motion: reduce) {
+    .auth-restoring-spinner::after, .auth-restoring-bar::after { animation-duration: 2.4s; }
+    .auth-restoring, .auth-restoring-spinner .material-symbols-rounded { animation: none; }
+  }
 </style>
   <script src="data.js?v=20261130a"></script>
 <script src="modules/task-response.js?v=20261127a"></script>
-<script src="modules/auth.js?v=20261127a"></script>
+<script src="modules/auth.js?v=20261202a"></script>
 <!-- Core: App Router, Theme, Export/Import -->
 <script src="modules/app.js?v=20261125g"></script>
 <!-- Feature Modules (alphabetical) -->
@@ -62,9 +82,21 @@
 <script src="modules/timeline.js?v=20261123y"></script>
 </head>
 <body class="auth-locked">
+  <script>
+    try {
+      var pdPersistedSession = JSON.parse(window.localStorage.getItem('pd_auth_session_persist_v1') || 'null');
+      if (pdPersistedSession && pdPersistedSession.remember && pdPersistedSession.employeeId) document.body.classList.add('auth-autologin');
+    } catch (_err) {}
+  </script>
   <div class="app-shell-glow app-shell-glow-left"></div>
   <div class="app-shell-glow app-shell-glow-right"></div>
   <div id="auth-gate" class="auth-gate" aria-labelledby="auth-gate-title">
+    <div id="auth-restoring" class="auth-restoring" role="status" aria-live="polite">
+      <div class="auth-restoring-spinner"><span class="material-symbols-rounded" aria-hidden="true">lock_open</span></div>
+      <p class="auth-restoring-title">Automatische Anmeldung</p>
+      <p id="auth-restoring-step" class="auth-restoring-step">Gespeicherte Sitzung wird geprüft …</p>
+      <div class="auth-restoring-bar" aria-hidden="true"></div>
+    </div>
     <div class="auth-gate-panel">
       <h1 id="auth-gate-title">Anmelden</h1>
       <form id="auth-gate-form" class="auth-gate-form">

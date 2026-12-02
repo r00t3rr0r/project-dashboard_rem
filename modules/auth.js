@@ -75,6 +75,7 @@
   var SESSION_IDLE_TIMEOUT_MS = 60 * 60 * 1000;
   var SESSION_REMEMBER_AGE_MS = 30 * 24 * 60 * 60 * 1000;
   var serverSessionVerified = false;
+  var AUTO_LOGIN_RESTORE_TIMEOUT_MS = 15000;
   var SESSION_TOUCH_INTERVAL_MS = 30 * 1000;
   var AUTH_REFRESH_INTERVAL_MS = 15000;
   var DASHBOARD_PRESENCE_TOUCH_INTERVAL_MS = 45000;
@@ -1754,16 +1755,46 @@
         }).finally(function () { submit.disabled = false; });
     });
 
+    var restoringAutoLogin = document.body.classList.contains('auth-autologin');
+    var restoreFallbackTimer = restoringAutoLogin ? window.setTimeout(function () {
+      finishAutoLoginRestore(false);
+    }, AUTO_LOGIN_RESTORE_TIMEOUT_MS) : null;
+
+    function setAutoLoginStep(text) {
+      var step = document.getElementById('auth-restoring-step');
+      if (restoringAutoLogin && step) step.textContent = text;
+    }
+
+    function finishAutoLoginRestore(success) {
+      if (!restoringAutoLogin) return;
+      restoringAutoLogin = false;
+      window.clearTimeout(restoreFallbackTimer);
+      document.body.classList.remove('auth-autologin');
+      if (!success && !getCurrentUser()) {
+        var errorElement = document.getElementById('auth-gate-error');
+        if (errorElement) {
+          errorElement.textContent = 'Automatische Anmeldung nicht möglich. Bitte erneut anmelden.';
+          errorElement.hidden = false;
+        }
+        var usernameInput = document.getElementById('auth-gate-username');
+        if (usernameInput) usernameInput.focus();
+      }
+    }
+
     fetch('/api/auth/session', { cache: 'no-store' }).then(function (response) {
       if (!response.ok) throw new Error('Keine Sitzung');
+      setAutoLoginStep('Profil und Daten werden geladen …');
       return response.json();
     }).then(restoreServerSession).then(function () {
+      setAutoLoginStep('Arbeitsbereich wird vorbereitet …');
       refreshUi();
       emitAuthChanged();
+      finishAutoLoginRestore(true);
     }).catch(function () {
       serverSessionVerified = false;
       writeSession(null);
       refreshUi();
+      finishAutoLoginRestore(false);
     });
 
     wrapDataLayer();
