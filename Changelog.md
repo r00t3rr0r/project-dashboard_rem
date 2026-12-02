@@ -10,6 +10,7 @@ die Versionierung folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Changed
+- Projektwissen KI erzeugen: inkrementelle Aktualisierung — Chunk-Grenzen hängen nur noch vom stabilen Datenpfad ab (Commits per SHA, Aufgaben/Einträge per ID statt Listenindex), Dateigrößen werden nicht mehr übertragen und der Server-Zwischenstand nutzt kompakte Hash-Schlüssel. Ein neuer Commit oder eine neue Datei erzeugt dadurch nur noch die betroffenen Abschnitte neu; alle unveränderten Abschnitte werden ohne KI-Aufruf wiederverwendet (Protokoll zeigt neu/wiederverwendet). Bestehende Zwischenstände werden beim ersten Lauf einmalig neu aufgebaut (`modules/projects.js`)
 - Projektkarte: das Aktionsmenü (…) sitzt jetzt im Projektkopf rechts neben Titel und Kennzahlen, mit deckendem Menühintergrund (`modules/projects.js`, `styles.css`)
 - Projektkarte: "Projektdetails" im Stil von Projektwissen und Hosting — standardmäßig eingeklappt, Kopfzeile mit Status, Fortschritt und Aufgaben (überfällige rot), Reiter Übersicht, Ablauf & Fortschritt, Aufgaben, GitHub (inkl. letzter Commits), Blocker und Meeting; die doppelte Projektwissen-Kennzahlenkachel entfällt (`modules/projects.js`, `styles.css`)
 - Projektkarten (Projektseite und Dashboard): der Aufklapp-Button "Weitere Informationen anzeigen" entfällt, alle Kartenbereiche inklusive "Projektdetails" werden immer angezeigt; Projektwissen und Hosting & Live-Status bleiben einzeln aufklappbar (`modules/projects.js`, `modules/dashboard.js`, `styles.css`)

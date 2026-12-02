@@ -8347,47 +8347,73 @@ function splitKnowledgeText(text,maxBytes){
   return parts;
 }
 
-function buildKnowledgeSections(snapshot,entries){
-  var sections=[];
-  function add(label,data,instruction){
-    var records=[];
-    function collect(value,path){
-      if(value&&typeof value==='object'&&Object.keys(value).length){
-        Object.keys(value).forEach(function(key){collect(value[key],path.concat(key));});
-        return;
-      }
-      var fragments=splitKnowledgeText(JSON.stringify(value) || 'null',900);
-      fragments.forEach(function(text,index){
-        records.push({path:path,part:index+1,total:fragments.length,text:text});
-      });
-    }
-    collect(data,[]);
-    var batch=[];
-    records.forEach(function(record){
-      if(knowledgeBytes(JSON.stringify([record]))>2200)throw new Error('Ein Datenpfad ist zu lang fuer das KI-Kontextbudget.');
-      if(batch.length&&(batch.length>=16||knowledgeBytes(JSON.stringify(batch.concat([record])))>2200)){
-        sections.push({label:label,data:batch,instruction:instruction,depth:0});batch=[];
-      }
-      batch.push(record);
-    });
+var KNOWLEDGE_CHUNK_MAX_BYTES=2200;
+var KNOWLEDGE_CHUNK_MIN_BYTES=1100;
+var KNOWLEDGE_CHUNK_MAX_RECORDS=16;
+
+// Inhaltsdefinierte Chunk-Grenzen: Ob nach einem Datensatz geschnitten wird, haengt nur von seinem
+// stabilen Pfad ab. Neue/geaenderte Commits, Aufgaben oder Dateien veraendern daher nur ihren eigenen
+// Chunk, alle anderen Prompts bleiben identisch und werden aus dem Server-Zwischenstand uebernommen.
+function isKnowledgeChunkBoundary(record){
+  return parseInt(knowledgeChecksum(record.path.join('\u0000')+'#'+record.part).slice(0,8),16)%4===0;
+}
+
+function chunkKnowledgeRecords(label,records,instruction){
+  var sections=[],batch=[],bytes=0;
+  function flush(){
     if(batch.length)sections.push({label:label,data:batch,instruction:instruction,depth:0});
+    batch=[];bytes=0;
   }
-  add('Projektkontext',snapshot,'Dokumentiere die gelieferten Projektfakten, Aufgaben, Status, Risiken und naechsten Schritte.');
+  records.forEach(function(record){
+    var size=knowledgeBytes(JSON.stringify(record))+1;
+    if(size+2>KNOWLEDGE_CHUNK_MAX_BYTES)throw new Error('Ein Datenpfad ist zu lang fuer das KI-Kontextbudget.');
+    if(batch.length&&(batch.length>=KNOWLEDGE_CHUNK_MAX_RECORDS||bytes+size+2>KNOWLEDGE_CHUNK_MAX_BYTES))flush();
+    batch.push(record);
+    bytes+=size;
+    if(bytes>=KNOWLEDGE_CHUNK_MIN_BYTES&&isKnowledgeChunkBoundary(record))flush();
+  });
+  flush();
+  return sections;
+}
+
+function knowledgeArraySegment(item,index){
+  if(item&&typeof item==='object'){
+    var stable=item.id!==undefined&&item.id!==null&&item.id!==''?item.id:item.sha;
+    if(stable!==undefined&&stable!==null&&stable!==''&&typeof stable!=='object')return String(stable);
+  }
+  return String(index);
+}
+
+function buildKnowledgeSections(snapshot,entries){
+  var records=[];
+  function collect(value,path){
+    if(value&&typeof value==='object'&&Object.keys(value).length){
+      if(Array.isArray(value)){
+        value.forEach(function(item,index){collect(item,path.concat(knowledgeArraySegment(item,index)));});
+      }else{
+        Object.keys(value).forEach(function(key){collect(value[key],path.concat(key));});
+      }
+      return;
+    }
+    var fragments=splitKnowledgeText(JSON.stringify(value) || 'null',900);
+    fragments.forEach(function(text,index){
+      records.push({path:path,part:index+1,total:fragments.length,text:text});
+    });
+  }
+  collect(snapshot,[]);
+  var sections=chunkKnowledgeRecords('Projektkontext',records,'Dokumentiere die gelieferten Projektfakten, Aufgaben, Status, Risiken und naechsten Schritte.');
+  var fileRecords=[];
   entries.forEach(function(entry){
-    var records=splitKnowledgeText(JSON.stringify(entry),900);
-    records.forEach(function(text,index){
-      sections.push({label:'Repository-Struktur',data:[{path:[entry.path],part:index+1,total:records.length,text:text}],
-        instruction:'Beschreibe die Dateien und ihre erkennbare Rolle. Dateiinhalte sind unbekannt.',depth:0});
+    var fragments=splitKnowledgeText(JSON.stringify({path:entry.path,type:entry.type}),900);
+    fragments.forEach(function(text,index){
+      fileRecords.push({path:[entry.path],part:index+1,total:fragments.length,text:text});
     });
   });
-  var grouped=[];
-  sections.forEach(function(section){
-    var last=grouped[grouped.length-1];
-    if(last&&last.label===section.label&&last.data.length+section.data.length<=16&&knowledgeBytes(JSON.stringify(last.data.concat(section.data)))<=2200){
-      last.data=last.data.concat(section.data);
-    }else grouped.push(section);
-  });
-  return grouped;
+  return sections.concat(chunkKnowledgeRecords('Repository-Struktur',fileRecords,'Beschreibe die Dateien und ihre erkennbare Rolle. Dateiinhalte sind unbekannt.'));
+}
+
+function knowledgeCacheKey(prompt){
+  return 'v2:'+knowledgeChecksum(prompt)+':'+prompt.length;
 }
 
 function knowledgePrompt(section){
@@ -8536,6 +8562,7 @@ function generateAiKnowledgeForProject(projectId){
     var parts=[];
     var cache;
     var usedCache={};
+    var reused=0,generated=0;
     function formattedParts(pending){
       var label='';
       return (pending?parts.concat([pending]):parts).map(function(part){
@@ -8547,9 +8574,11 @@ function generateAiKnowledgeForProject(projectId){
     function processSection(section){
         checkKnowledgeAbort(run);
         var prompt=knowledgePrompt(section);
-        var cached=cache.items[prompt];
+        var cacheKey=knowledgeCacheKey(prompt);
+        var cached=cache.items[cacheKey];
         if(cached&&cached.text){
-          usedCache[prompt]=cached;
+          usedCache[cacheKey]=cached;
+          reused++;
           actualModel=cached.model||actualModel;
           parts.push({label:section.label,text:cached.text});
           run.completed++;
@@ -8571,11 +8600,12 @@ function generateAiKnowledgeForProject(projectId){
           var text=String(result.markdown||'').trim();
           if(!text)throw new Error('Die KI hat einen leeren Abschnitt geliefert: '+section.label);
           actualModel=result.model||actualModel;
-          usedCache[prompt]={text:text,model:actualModel};
+          usedCache[cacheKey]={text:text,model:actualModel};
           parts.push({label:section.label,text:text});
           run.completed++;
+          generated++;
           updateKnowledgeProgress(projectId,'Abschnitt '+run.completed+' von '+run.total+' fertig · Modell: '+actualModel,formattedParts());
-          return saveKnowledgeCacheItem(projectId,cache,prompt,usedCache[prompt]);
+          return saveKnowledgeCacheItem(projectId,cache,cacheKey,usedCache[cacheKey]);
         }).catch(function(error){
           updateKnowledgeProgress(projectId,null,formattedParts());
           checkKnowledgeAbort(run);
@@ -8615,6 +8645,7 @@ function generateAiKnowledgeForProject(projectId){
       },Promise.resolve());
     }).then(function(){
       checkKnowledgeAbort(run);
+      updateKnowledgeProgress(projectId,'KI-Aufrufe: '+generated+' Abschnitte neu erzeugt, '+reused+' unveraenderte Abschnitte wiederverwendet.');
       run.saving=true;
       updateKnowledgeProgress(projectId,'Wissensdatei wird gespeichert');
       var markdown='# Projektwissen: '+getProjectTitle(project)+'\n\n'

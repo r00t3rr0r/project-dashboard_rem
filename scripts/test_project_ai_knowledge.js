@@ -260,8 +260,10 @@ test('Projektwissen laedt nur aktuelle main-Commits ueber alle Seiten statt gesp
   await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
   const records=h.requests.flatMap(request=>JSON.parse(request.payload.knowledgePrompt.split('\n\n').pop()));
   const commits=records.filter(record=>record.path[0]==='github'&&record.path[1]==='recentCommits');
-  assert.equal(commits.filter(record=>record.path[3]==='sha').length,25);
-  assert.equal(commits.find(record=>record.path[2]==='0'&&record.path[3]==='sha').text,'"sha-later-page"');
+  const shas=commits.filter(record=>record.path[3]==='sha');
+  assert.equal(shas.length,25);
+  assert.equal(shas[0].text,'"sha-later-page"');
+  assert.equal(shas[0].path[2],'sha-later-page');
   assert(!JSON.stringify(records).includes('sha-feature'));
   assert(!JSON.stringify(records).includes('Veralteter Commit'));
   assert.equal(h.project.githubCommits[0].sha,'stale');
@@ -415,6 +417,27 @@ test('wiederholte Kuerzung endet begrenzt mit sichtbarem Fehler ohne Speicherung
   assert.equal(h.saved.length,0);
   assert.match(h.dialogs[0].querySelector('[data-run-log]').textContent,/Fehler: abgeschnitten/);
   assert.equal(h.dialogs[0].querySelector('[data-run-close]').disabled,false);
+});
+
+test('ein neuer Commit und eine neue Datei erzeugen nur wenige Abschnitte neu',async()=>{
+  let commits=Array.from({length:25},(_,i)=>({sha:'sha-'+(100+i),message:'Commit '+(100+i)+' aendert Modul '+i,author:'Dev'}));
+  let files=Array.from({length:200},(_,i)=>({path:'src/module'+i+'/index.js',type:'blob',size:i}));
+  const h=harness('ollama',{tree:[]});
+  h.window.testOverrides.buildProjectKnowledgeSnapshot=()=>({project:{title:'Demo'},
+    tasks:Array.from({length:30},(_,i)=>({id:'t'+i,title:'Aufgabe '+i,status:'todo'})),github:{recentCommits:commits}});
+  h.window.testOverrides.fetchGitHubJson=async url=>url.includes('/commits/')
+    ?{sha:'c1',commit:{tree:{sha:'tree'}}}:{tree:files};
+  await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  const firstCalls=h.requests.length;
+  assert(firstCalls>15,firstCalls);
+  assert(h.requests.every(request=>!/"size"/.test(request.payload.knowledgePrompt)));
+  commits=[{sha:'sha-new',message:'Neuer Commit',author:'Dev'}].concat(commits.slice(0,24));
+  files=[{path:'src/aaa/new.js',type:'blob',size:1}].concat(files.map(file=>Object.assign({},file,{size:file.size+7})));
+  await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  const newCalls=h.requests.length-firstCalls;
+  assert(newCalls>=1&&newCalls<=4,'neu erzeugt: '+newCalls+' von '+firstCalls);
+  assert.match(h.dialogs.at(-1).querySelector('[data-run-log]').textContent,/wiederverwendet/);
+  assert(Object.keys(h.drafts.at(-1).items).every(key=>/^v2:[a-f0-9]{16}:\d+$/.test(key)));
 });
 
 test('Abbrechen im Popup beendet die Anfrage und speichert keine Datei',async()=>{

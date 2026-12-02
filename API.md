@@ -240,6 +240,8 @@ Vor einer Aktualisierung liest die Oberfläche die vorhandene Wissensdatei volls
 
 Die Oberfläche verwendet dafür `promptConfig: {temperature: 0.2, maxTokens: 4096, contextTokens: 8192}`. Das eigene Antwortbudget wird bei Projektwissen nicht durch das globale Budget ersetzt. Der Server reserviert 1024 Tokens und prüft konservativ `UTF-8-Bytes(knowledgePrompt) + maxTokens + 1024 <= 8192`; Ollama erhält `num_ctx=8192`. Fehler enthalten zusätzlich `code: "AI_CONTEXT_LIMIT"` oder `code: "AI_OUTPUT_TRUNCATED"`, wenn eine kleinere Eingabe erforderlich ist. Der Client halbiert betroffene Chunks mit begrenzter Wiederholung. Andere Fehler werden nicht automatisch wiederholt.
 
+Die Erzeugung arbeitet inkrementell: Jeder Chunk enthält nur seine eigenen Datensätze (weder die bestehende Wissensdatei noch andere Chunks werden mitgesendet). Chunk-Grenzen werden inhaltsdefiniert aus dem stabilen Datenpfad bestimmt (Listenelemente über `id` bzw. `sha`, Dateien über ihren Pfad; Dateigrößen werden nicht übertragen). Fertige Abschnitte liegen unter `POST /api/project-knowledge/draft` mit dem Schlüssel `v2:<Prompt-Hash>:<Länge>`; bei einem erneuten Lauf werden nur Chunks mit geändertem Prompt an die KI gesendet.
+
 ### `GET /api/health`
 
 Liefert Basis-Health plus Bootstrap-Status beim Serverstart.
