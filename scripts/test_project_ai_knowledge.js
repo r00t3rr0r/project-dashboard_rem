@@ -61,6 +61,7 @@ function harness(provider, tree) {
   function element(){
     const listeners={},children={};
     return {innerHTML:'',textContent:'',open:false,disabled:false,hidden:false,listeners,
+      classList:{toggle(){},add(){},remove(){}},
       setAttribute(){},addEventListener:(name,fn)=>{listeners[name]=fn;},
       appendChild(text){this.innerHTML=String(text).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');},
       querySelector(selector){return children[selector]||(children[selector]=element());},
@@ -91,6 +92,8 @@ function harness(provider, tree) {
      window.testStoreKnowledgeInsights=storeKnowledgeInsights;
      window.testCollectKnowledgeContextSources=collectKnowledgeContextSources;
      window.testHandleInfoHubAction=handleInfoHubAction;
+     window.testBuildout={parse:parseKnowledgeBuildoutResult,prompt:buildKnowledgeBuildoutPrompt,ensure:ensureKnowledgeBuildout,steps:KNOWLEDGE_BUILDOUT_STEPS,
+       catalog:buildKnowledgeBuildoutCatalog,select:selectKnowledgeBuildoutSources,repoFiles:selectRepoKnowledgeFiles,loadRepo:loadRepoKnowledge};
      window[NAMESPACE]={`
   );
   const sandbox={window,document,URL,URLSearchParams,Date,console,TextEncoder,TextDecoder,atob,AbortController,
@@ -920,4 +923,138 @@ test('Projektwissen-Aktionen lesen Formularfelder aus dem angeklickten Bereich (
   assert.equal(h.project.infoHub.notes[0].text,'Vom Dashboard erfasst');
   assert.equal(h.project.infoHub.envText,'PORT=1');
   assert.equal(h.window.testHandleInfoHubAction(button('save-hosting'),'save-hosting','p1'),false);
+});
+
+test('Wissensaufbau liest das Antwortformat robust und erkennt Rückfragen',()=>{
+  const {parse}=harness('ollama',{tree:[]}).window.testBuildout;
+  const result=parse('Vorspann\n=== DOKUMENT ===\n```markdown\n# Projektziel\n\nInhalt\n```\n===ZUSAMMENFASSUNG===\nZiel ist klar.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\n- Wer nutzt das System? | Zielgruppe fehlt\n- keine');
+  assert.equal(result.document,'# Projektziel\n\nInhalt');
+  assert.equal(result.summary,'Ziel ist klar.');
+  assert.deepEqual(JSON.parse(JSON.stringify(result.questions)),[{question:'Wer nutzt das System?',reason:'Zielgruppe fehlt'}]);
+  assert.equal(result.complete,false);
+  assert.equal(parse('===DOKUMENT===\n# A\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine').complete,true);
+  assert.equal(parse('===DOKUMENT===\n# A\n===STATUS===\nunvollständig\n===RUECKFRAGEN===\nkeine').complete,false);
+  assert.throws(()=>parse('Nur Freitext'),/kein Bereichsdokument/);
+});
+
+test('Wissensaufbau hält das Kontextbudget ein und überträgt Antworten, aber keine Secrets',()=>{
+  const h=harness('ollama',{tree:[]});
+  const {prompt,ensure,steps,catalog,select}=h.window.testBuildout;
+  h.project.infoHub={attachments:[],notes:[],links:[],secrets:[{id:'s',value:'geheim-123'}],scratchpad:'',envText:'TOKEN=geheim-456'};
+  const buildout=ensure({});
+  buildout.steps.goal.answers.push({question:'Zielgruppe?',answer:'Eventagenturen'});
+  buildout.steps.stack.summary='Node.js mit SQLite.';
+  const sources=select(catalog({project:h.project,rawMarkdown:'## Projektziel und Zweck\n'+'ä'.repeat(9000)}),'goal',4);
+  const built=prompt({project:h.project,step:steps[0],buildout,sources,stepDocument:'# Projektziel\nAlt',maxBytes:5120});
+  assert(new TextEncoder().encode(built.prompt).length<=5120);
+  assert.match(built.prompt,/Eventagenturen/);
+  assert.match(built.prompt,/# Projektziel\nAlt/);
+  assert.match(built.prompt,/Node\.js mit SQLite/);
+  assert.match(built.prompt,/Quelle: Rohprojektwissen › Projektziel und Zweck/);
+  assert.match(built.prompt,/===RÜCKFRAGEN===/);
+  assert.deepEqual(Array.from(built.truncated),['Quelle: Rohprojektwissen › Projektziel und Zweck']);
+  assert.doesNotMatch(built.prompt,/geheim/);
+});
+
+test('Wissensaufbau ordnet App-Daten, Wissensdateien und Repository-Inhalte den passenden Bereichen zu',()=>{
+  const h=harness('ollama',{tree:[]});
+  const {catalog,select}=h.window.testBuildout;
+  Object.assign(h.project,{description:'Einladungsplattform',hosting:{url:'https://app.example',provider:'Hetzner'},
+    infoHub:{attachments:[{id:'k1',kind:'ki-dokument',name:'Analyse.md',size:80,
+      dataUrl:'data:text/markdown,'+encodeURIComponent('## Datenbank-Schema\nTabellen users und events in SQLite.')},
+      {id:'w1',kind:'ki-dokument',name:'Wissensbasis-01-Projektziel-und-Umfang.md',size:5,dataUrl:'data:text/markdown,eigen'}],
+      notes:[{id:'n1',title:'Deploy',text:'Deployment per GitHub Actions auf Hetzner.'}],links:[],secrets:[{id:'s',value:'geheim'}],scratchpad:'',envText:'DB_URL=geheim\nPORT=1'}});
+  h.window.DataLayer.getTasks=()=>[{id:'t',projectId:'p1',title:'Login bauen',status:'todo'}];
+  h.window.DataLayer.isTaskLinkedToProject=(task,id)=>task.projectId===id;
+  const repo={branch:'main',entries:[{path:'src/api/routes.js',type:'blob'},{path:'db/migrations/001.sql',type:'blob'},{path:'tests/app.test.js',type:'blob'}],
+    files:[{path:'AGENTS.md',text:'# Regeln für Agenten\nImmer Tests ausführen.',label:'KI-Wissensdatei',tags:['agent'],boost:1.5},
+      {path:'package.json',text:'{"dependencies":{"express":"4"}}',label:'Manifest',tags:['stack','setup'],boost:1}]};
+  const built=catalog({project:h.project,rawMarkdown:'## Architektur\nExpress-Server mit Modulen.\n## Deployment\nDocker auf Hetzner.',repo});
+  const labels=step=>select(built,step,6).map(source=>source.label);
+  assert.equal(built.stats.documents,1);
+  assert.ok(labels('stack').includes('Rohprojektwissen › Architektur'));
+  assert.ok(labels('stack').includes('Repository: package.json'));
+  assert.ok(!labels('stack').includes('Rohprojektwissen › Deployment'));
+  assert.ok(labels('data').includes('KI-Dokument: Analyse.md › Datenbank-Schema'));
+  assert.ok(labels('data').includes('Repository: relevante Pfade (data)'));
+  assert.ok(labels('deploy').includes('App: Hosting & Live-Status'));
+  assert.ok(labels('deploy').includes('Notiz: Deploy'));
+  assert.ok(labels('roadmap').includes('App: Offene Aufgaben'));
+  assert.equal(labels('agent')[0],'Repository: AGENTS.md › Regeln für Agenten');
+  const all=JSON.stringify(built.items);
+  assert.doesNotMatch(all,/geheim|Wissensbasis-01/);
+  assert.match(built.items.find(item=>item.label==='App: .env-Schlüssel (nur Namen)').text,/^DB_URL\nPORT$/);
+});
+
+test('Wissensaufbau liest Wissens- und Konfigurationsdateien aus dem Repository',async()=>{
+  const h=harness('ollama',{tree:[
+    {path:'AGENTS.md',type:'blob',size:20},{path:'README.md',type:'blob',size:20},{path:'package.json',type:'blob',size:20},
+    {path:'.env.example',type:'blob',size:20},{path:'node_modules/x/README.md',type:'blob',size:20},{path:'logo.png',type:'blob',size:20}
+  ]});
+  const {repoFiles,loadRepo}=h.window.testBuildout;
+  const tree0=(await h.window.testOverrides.fetchGitHubJson('tree')).tree.map(entry=>Object.assign({},entry));
+  assert.deepEqual(Array.from(repoFiles(tree0),file=>file.path),['AGENTS.md','README.md','package.json','.env.example']);
+  const contents={'AGENTS.md':'# Agenten\nRegeln','README.md':'# Demo','package.json':'{}','.env.example':'API_KEY=beispiel\nPORT=3000'};
+  const tree=await h.window.testOverrides.fetchGitHubJson('tree');
+  h.window.testOverrides.fetchGitHubJson=async url=>{
+    if(url.includes('/contents/')){
+      const path=decodeURIComponent(url.split('/contents/')[1].split('?')[0]);
+      return {encoding:'base64',content:Buffer.from(contents[path]).toString('base64')};
+    }
+    return url.includes('/commits/')?{sha:'c1',commit:{tree:{sha:'t1'}}}:tree;
+  };
+  const repo=await loadRepo(h.project.github);
+  assert.deepEqual(Array.from(repo.files,file=>file.path),['AGENTS.md','README.md','package.json','.env.example']);
+  assert.equal(repo.files.find(file=>file.path==='.env.example').text,'API_KEY\nPORT');
+  assert.ok(!repo.entries.some(entry=>entry.path.startsWith('node_modules/')));
+  assert.equal(repo.branch,'main');
+});
+
+test('Wissensaufbau legt Dateien an, fragt nach, arbeitet weiter und setzt nach erneutem Öffnen fort',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen');
+  let id=0;
+  h.window.DataLayer.generateId=()=> 'doc-'+(++id);
+  const replies=[
+    '===DOKUMENT===\n# Projektziel & Umfang\nEntwurf\n===ZUSAMMENFASSUNG===\nZweck bekannt.\n===STATUS===\nunvollständig\n===RÜCKFRAGEN===\n- Wer ist die Zielgruppe? | Fehlt im Wissen',
+    '===DOKUMENT===\n# Projektziel & Umfang\nZielgruppe: Agenturen\n===ZUSAMMENFASSUNG===\nVollständig.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine',
+    '===DOKUMENT===\n# Architektur & Tech-Stack\nEntwurf\n===ZUSAMMENFASSUNG===\nStack offen.\n===STATUS===\nunvollständig\n===RÜCKFRAGEN===\n- Welche Datenbank? | Nicht dokumentiert'
+  ];
+  const prompts=[];
+  h.window.LocalOllama.generate=async(path,payload)=>{prompts.push(payload.knowledgePrompt);return {markdown:replies.shift()};};
+  const flush=async()=>{for(let i=0;i<40;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  const click=(action,extra={})=>dialog.listeners.click({target:{closest:()=>({
+    getAttribute:name=>name==='data-knowledge-editor-action'?action:(extra[name]??null)})}});
+  click('buildout-run');
+  await flush();
+  const goal=h.project.aiKnowledge.buildout.steps.goal;
+  assert.equal(goal.status,'questions');
+  assert.equal(goal.fileName,'Wissensbasis-01-Projektziel-und-Umfang.md');
+  assert.match(dialog.querySelector('[data-buildout-current]').innerHTML,/Wer ist die Zielgruppe\?/);
+  assert.deepEqual(h.documentHistory.map(entry=>entry.name),['Wissensbasis-01-Projektziel-und-Umfang.md','Wissensbasis-00-Index.md']);
+  assert.match(h.documentHistory[1].markdown,/\| 1 \| Projektziel & Umfang \| Rückfragen \|[\s\S]*Wer ist die Zielgruppe\?/);
+
+  dialog.listeners.input({target:{getAttribute:name=>name==='data-buildout-answer'?'0':null,value:'Eventagenturen'}});
+  click('buildout-answer');
+  await flush();
+  assert.match(prompts[1],/Antwort: Eventagenturen/);
+  assert.match(prompts[1],/Bisheriges Bereichsdokument ===\n# Projektziel & Umfang\nEntwurf/);
+  const goalUpdate=h.documentHistory.filter(entry=>entry.name==='Wissensbasis-01-Projektziel-und-Umfang.md');
+  assert.equal(goalUpdate.at(-1).previousMarkdown,'# Projektziel & Umfang\nEntwurf');
+  const saved=h.project.aiKnowledge.buildout;
+  assert.equal(saved.steps.goal.status,'done');
+  assert.equal(saved.steps.stack.status,'questions');
+  assert.equal(saved.currentStep,'stack');
+  assert.equal(h.project.infoHub.attachments.filter(item=>item.kind==='ki-dokument').length,3);
+
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const reopened=h.dialogs[1].querySelector('[data-buildout-current]').innerHTML;
+  assert.match(reopened,/Schritt 2 von 10: Architektur &amp; Tech-Stack/);
+  assert.match(reopened,/Welche Datenbank\?/);
+  assert.equal(h.dialogs[1].querySelector('[data-buildout-tab-count]').textContent,'1/10');
 });

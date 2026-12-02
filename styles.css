@@ -6061,6 +6061,55 @@ body.light-mode .team-load-done-section button.team-load-done-open:hover {
 .kw-insight-list .kw-doc-name small { white-space: pre-wrap; overflow-wrap: anywhere; }
 .kw-insight-list select { width: auto; max-width: 13rem; flex: none; }
 .kw-insight-target { flex: none; font-size: 0.75rem; padding: 0.2rem 0.55rem; border-radius: 999px; border: 1px solid var(--border-color); color: var(--text-secondary); }
+.knowledge-editor-dialog [data-kw-mode-panel][hidden] { display: none; }
+.kw-modes { padding: 0.6rem 1.5rem; border-top: 1px solid var(--border-color); }
+.kw-modes .infohub-tab { font-size: 0.85rem; }
+.kw-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.3rem; }
+.kw-step,
+.kw-step:hover {
+  width: 100%; display: flex; align-items: center; justify-content: flex-start; gap: 0.55rem;
+  padding: 0.45rem 0.6rem; border-radius: 0.6rem; border: 1px solid transparent;
+  background: transparent; box-shadow: none; transform: none; text-align: left; white-space: normal;
+  color: var(--text-primary);
+}
+.kw-step:hover { border-color: var(--border-color); background: var(--bg-card); }
+.kw-step.active { border-color: color-mix(in srgb, var(--accent-blue) 45%, var(--border-color)); background: color-mix(in srgb, var(--accent-blue) 12%, var(--bg-card)); }
+.kw-step > .material-symbols-rounded { flex: none; font-size: 1.15rem; color: var(--text-muted); }
+.kw-step.is-done > .material-symbols-rounded { color: var(--accent-green); }
+.kw-step.is-questions > .material-symbols-rounded { color: var(--accent-yellow); }
+.kw-step.is-in-progress > .material-symbols-rounded { color: var(--accent-blue); }
+.kw-step > * { pointer-events: none; }
+.kw-buildout-auto { display: flex; align-items: flex-start; gap: 0.45rem; font-size: 0.78rem; color: var(--text-secondary); cursor: pointer; }
+.kw-buildout-auto input { width: auto; flex: none; margin-top: 0.15rem; }
+.kw-buildout-step { gap: 0.9rem; }
+.kw-buildout-checklist { margin: 0; padding-left: 1.2rem; display: grid; gap: 0.2rem; color: var(--text-secondary); font-size: 0.82rem; }
+.kw-buildout-questions {
+  display: grid; gap: 0.6rem; padding: 0.85rem; border-radius: 0.75rem;
+  border: 1px solid color-mix(in srgb, var(--accent-yellow) 45%, var(--border-color));
+  background: color-mix(in srgb, var(--accent-yellow) 7%, var(--bg-card));
+}
+.kw-buildout-questions h5,
+.kw-buildout-result h5 { display: flex; align-items: center; gap: 0.35rem; margin: 0; font-size: 0.88rem; }
+.kw-buildout-questions h5 .material-symbols-rounded { color: var(--accent-yellow); font-size: 1.1rem; }
+.kw-buildout-questions .kw-field small { font-weight: 400; color: var(--text-muted); }
+.kw-buildout-result { display: grid; gap: 0.5rem; padding: 0.85rem; border: 1px solid var(--border-color); border-radius: 0.75rem; background: var(--bg-card); }
+.kw-buildout-result h5 .material-symbols-rounded { color: var(--accent-purple); font-size: 1.1rem; }
+.kw-buildout-result p { margin: 0; color: var(--text-secondary); font-size: 0.82rem; }
+.kw-buildout-result pre {
+  margin: 0; max-height: 22rem; overflow: auto; padding: 0.75rem; border-radius: 0.6rem;
+  background: var(--bg-secondary); border: 1px solid var(--border-color);
+  white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono, monospace); font-size: 0.78rem; line-height: 1.5;
+}
+.kw-buildout-answers { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.45rem; font-size: 0.8rem; }
+.kw-buildout-answers li { display: grid; gap: 0.15rem; }
+.kw-buildout-answers span { color: var(--text-secondary); white-space: pre-wrap; }
+.kw-grow { flex: 1; min-width: 0; }
+.kw-buildout-sources li { padding: 0.4rem 0.55rem; }
+.kw-buildout-sources strong { display: flex; align-items: center; gap: 0.3rem; white-space: normal; }
+.kw-buildout-sources strong .material-symbols-rounded { font-size: 1rem; color: var(--accent-blue); }
+.kw-buildout-sources small { white-space: normal; }
+.kw-buildout-source-list { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+.kw-buildout-source-list .infohub-badge { max-width: 22rem; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 800px) {
   .knowledge-editor-body.kw-layout { grid-template-columns: minmax(0, 1fr); }
   .kw-store, .kw-workbench-row { grid-template-columns: minmax(0, 1fr); }
