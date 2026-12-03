@@ -6067,11 +6067,13 @@ function buildKnowledgeBuildoutCatalog(options){
   return {items:items,stats:stats};
 }
 
-function selectKnowledgeBuildoutSources(catalog,stepId,limit){
+// options.used lists source labels of earlier runs; they rank lower so a refinement pass brings in new information.
+function selectKnowledgeBuildoutSources(catalog,stepId,limit,options){
   var keywords=KNOWLEDGE_BUILDOUT_KEYWORDS[stepId]||[];
+  var used=options&&options.used||[];
   return catalog.items.map(function(item){
     var score=(item.tags.indexOf(stepId)!==-1?50:0)+(item.scored?knowledgeKeywordScore(item.heading,item.text,keywords):0);
-    return {item:item,score:score*(item.boost||1)};
+    return {item:item,score:score*(item.boost||1)*(used.indexOf(item.label)!==-1?0.3:1)};
   }).filter(function(entry){return entry.score>0;}).sort(function(a,b){return b.score-a.score;})
     .slice(0,limit||8).map(function(entry){return entry.item;});
 }
@@ -6083,6 +6085,8 @@ function ensureKnowledgeBuildout(aiState){
   if(!Array.isArray(buildout.log))buildout.log=[];
   if(typeof buildout.currentStep!=='string')buildout.currentStep='';
   if(typeof buildout.indexDocumentId!=='string')buildout.indexDocumentId='';
+  if(typeof buildout.refinements!=='number')buildout.refinements=0;
+  if(typeof buildout.lastRefinedAt!=='string')buildout.lastRefinedAt='';
   KNOWLEDGE_BUILDOUT_STEPS.forEach(function(step){
     var item=buildout.steps[step.id];
     if(!item||typeof item!=='object')item=buildout.steps[step.id]={};
@@ -6092,6 +6096,8 @@ function ensureKnowledgeBuildout(aiState){
     if(!Array.isArray(item.answers))item.answers=[];
     if(!Array.isArray(item.sources))item.sources=[];
     if(typeof item.rounds!=='number')item.rounds=0;
+    if(typeof item.refineRounds!=='number')item.refineRounds=0;
+    if(typeof item.refinedAt!=='string')item.refinedAt='';
   });
   return buildout;
 }
@@ -6136,17 +6142,29 @@ function buildKnowledgeBuildoutPrompt(options){
     +'Projekt: '+getProjectTitle(options.project)+'\n'
     +knowledgeBuildoutProjectFacts(options.project)
     +'Aktueller Bereich ('+number+'/'+KNOWLEDGE_BUILDOUT_STEPS.length+'): '+step.title+' – '+step.goal+'\n'
-    +'Pflichtpunkte: '+step.checklist.join('; ')+'\n';
-  var suffix='\n\nAntworte exakt in diesem Format:\n===DOKUMENT===\n'
-    +'Vollständiges Markdown-Dokument für diesen Bereich (Überschrift "# '+step.title+'", je Pflichtpunkt ein Abschnitt; '
-    +'Unbekanntes unter "## Offene Punkte"). Ein vorhandenes Bereichsdokument ergänzt und korrigierst du, statt neu anzufangen.\n'
+    +'Pflichtpunkte: '+step.checklist.join('; ')+'\n'
+    +(options.refine?'Verbesserungsdurchlauf: Prüfe das bestehende Bereichsdokument gezielt auf Lücken (siehe "Mögliche Lücken") und schließe sie '
+      +'mit belegten Fakten aus den Quellen – besonders aus Quellen, die bisher nicht genutzt wurden. Ergänze bzw. aktualisiere den Abschnitt '
+      +'"## Querverweise" mit Verweisen auf passende Abschnitte der anderen Bereichsdokumente im Format "- Thema → Dateiname › Abschnitt"; '
+      +'Fakten, die ein anderer Bereich ausführlich behandelt, verweist du dort hin, statt sie zu wiederholen. '
+      +'Widersprüche zu anderen Bereichen notierst du unter "## Offene Punkte".\n':'');
+  var hasDocument=!!String(options.stepDocument||'').trim();
+  var documentRule=hasDocument
+    ?'Es gibt bereits ein Bereichsdokument (siehe unten). Gib hier NUR die Abschnitte aus, die du neu anlegst oder änderst – '
+      +'jeden vollständig, beginnend mit seiner exakt gleichen "## "-Überschrift. Unveränderte Abschnitte lässt du weg; sie bleiben automatisch erhalten. '
+      +'Abschnitte mit dem Vermerk '+KNOWLEDGE_SECTION_OMITTED+' kennst du nicht vollständig: dort gibst du nur neue Zeilen aus, die ergänzt werden. '
+      +'Neue Pflichtpunkte als eigener "## "-Abschnitt; Unbekanntes unter "## Offene Punkte". Ändert sich nichts, schreibe nur "keine Änderungen".\n'
+    :'Vollständiges Markdown-Dokument für diesen Bereich (Überschrift "# '+step.title+'", je Pflichtpunkt ein "## "-Abschnitt; '
+      +'Unbekanntes unter "## Offene Punkte").\n';
+  var suffix='\n\nAntworte exakt in diesem Format:\n===DOKUMENT===\n'+documentRule
     +'===ZUSAMMENFASSUNG===\nZwei Sätze zum Stand dieses Bereichs.\n'
     +'===STATUS===\nvollständig oder unvollständig\n'
     +'===RÜCKFRAGEN===\nHöchstens 5 Zeilen "- Frage | Grund", nur für Informationen, die fehlen und die nur der Nutzer kennt; sonst "keine".';
   var parts=[];
   var answers=stepState.answers.map(function(item){return '- Frage: '+item.question+'\n  Antwort: '+item.answer;}).join('\n');
   if(answers)parts.push({label:'Antworten des Nutzers zu diesem Bereich',text:answers});
-  if(String(options.stepDocument||'').trim())parts.push({label:'Bisheriges Bereichsdokument',text:options.stepDocument});
+  var documentIndex=-1;
+  if(hasDocument){documentIndex=parts.length;parts.push({label:'Bisheriges Bereichsdokument',text:''});}
   var others=KNOWLEDGE_BUILDOUT_STEPS.filter(function(item){return item!==step&&buildout.steps[item.id].summary;}).map(function(item){
     return '- '+item.title+': '+knowledgeUtf8Slice(buildout.steps[item.id].summary,300,false);
   }).concat(KNOWLEDGE_BUILDOUT_STEPS.filter(function(item){return item!==step;}).reduce(function(all,item){
@@ -6155,6 +6173,9 @@ function buildKnowledgeBuildoutPrompt(options){
     }));
   },[])).join('\n');
   if(others)parts.push({label:'Stand der anderen Bereiche',text:others});
+  if(options.refine&&options.refine.gaps&&options.refine.gaps.length)
+    parts.push({label:'Mögliche Lücken',text:options.refine.gaps.map(function(gap){return '- '+gap;}).join('\n')});
+  if(options.refine&&options.refine.related)parts.push({label:'Andere Bereichsdokumente (für Querverweise)',text:options.refine.related});
   (options.sources||[]).forEach(function(source){
     if(String(source.text||'').trim())parts.push({label:'Quelle: '+source.label,text:source.text});
   });
@@ -6162,12 +6183,167 @@ function buildKnowledgeBuildoutPrompt(options){
   var overhead=knowledgeBytes(prefix)+knowledgeBytes(suffix)+frames.reduce(function(sum,frame){return sum+knowledgeBytes(frame.open)+knowledgeBytes(frame.close);},0);
   var available=(options.maxBytes||knowledgeWorkbenchBudget('ollama'))-overhead;
   if(available<parts.length*64)throw new Error('Das KI-Kontextbudget reicht für diesen Schritt nicht aus.');
-  var packed=packKnowledgeParts(parts,available);
-  return {prompt:prefix+packed.texts.map(function(text,index){return frames[index].open+text+frames[index].close;}).join('')+suffix,
-    truncated:packed.truncated};
+  // The existing area document is never cut mid-text: whole sections are sent, the rest only as headings, so merging
+  // the answer can never drop content the AI did not see.
+  var documentPlan=null;
+  if(documentIndex!==-1){
+    documentPlan=planKnowledgeDocumentContext(options.stepDocument,Math.floor(available*0.6));
+    available-=knowledgeBytes(documentPlan.text);
+  }
+  var others=parts.filter(function(_part,index){return index!==documentIndex;});
+  var packed=packKnowledgeParts(others,available);
+  var texts=packed.texts.slice();
+  if(documentIndex!==-1)texts.splice(documentIndex,0,documentPlan.text);
+  return {prompt:prefix+texts.map(function(text,index){return frames[index].open+text+frames[index].close;}).join('')+suffix,
+    truncated:packed.truncated,documentPlan:documentPlan};
 }
 
-function parseKnowledgeBuildoutResult(raw){
+var KNOWLEDGE_SECTION_OMITTED='[Inhalt vorhanden, nicht mitgesendet]';
+
+function knowledgeSectionKey(heading){
+  return String(heading||'').toLowerCase().replace(/[`*_]/g,'').replace(/^\d+[.)]\s*/,'').replace(/[:.\s]+$/,'').replace(/\s+/g,' ').trim();
+}
+
+// Splits Markdown into the preamble (title and intro) and its "## " sections; headings inside code fences are ignored.
+function splitBuildoutSections(markdown){
+  var preamble=[],sections=[],current=null,fence=false;
+  String(markdown||'').replace(/\r\n/g,'\n').split('\n').forEach(function(line){
+    if(/^\s*(```|~~~)/.test(line))fence=!fence;
+    var heading=!fence&&line.match(/^##\s+(.+?)\s*#*\s*$/);
+    if(heading){current={heading:heading[1].trim(),key:knowledgeSectionKey(heading[1]),lines:[line]};sections.push(current);return;}
+    (current?current.lines:preamble).push(line);
+  });
+  return {preamble:preamble.join('\n').trim(),sections:sections.map(function(section){
+    return {heading:section.heading,key:section.key,text:section.lines.join('\n').trim()};
+  })};
+}
+
+function planKnowledgeDocumentContext(markdown,budget){
+  var doc=splitBuildoutSections(markdown);
+  var omittedText=function(section){return '## '+section.heading+'\n'+KNOWLEDGE_SECTION_OMITTED;};
+  var used=doc.sections.reduce(function(sum,section){return sum+knowledgeBytes(omittedText(section))+2;},0);
+  var visible={};
+  var preambleVisible=used+knowledgeBytes(doc.preamble)<=budget;
+  if(preambleVisible)used+=knowledgeBytes(doc.preamble);
+  var order=doc.sections.slice().sort(function(a,b){return (a.key==='offene punkte'?0:1)-(b.key==='offene punkte'?0:1);});
+  order.forEach(function(section){
+    var extra=knowledgeBytes(section.text)-knowledgeBytes(omittedText(section));
+    if(used+extra<=budget){visible[section.key]=true;used+=extra;}
+  });
+  var preamble=preambleVisible?doc.preamble:(doc.preamble.split('\n').filter(function(line){return /^#\s/.test(line);}).join('\n')
+    +'\n'+KNOWLEDGE_SECTION_OMITTED).trim();
+  var text=[preamble].concat(doc.sections.map(function(section){return visible[section.key]?section.text:omittedText(section);}))
+    .filter(Boolean).join('\n\n');
+  var visibleKeys=Object.keys(visible);
+  if(preambleVisible)visibleKeys.push('');
+  return {text:text,visibleKeys:visibleKeys,sectionCount:doc.sections.length,
+    visibleCount:Object.keys(visible).length,complete:preambleVisible&&Object.keys(visible).length===doc.sections.length};
+}
+
+function knowledgeSectionBody(text){
+  return String(text||'').split('\n').filter(function(line){return line.trim()&&!/^#{1,2}\s/.test(line);}).join('\n').trim();
+}
+
+// Merges an AI answer into the previous document. Sections the AI saw completely are replaced, all others only receive
+// new lines; sections the answer does not mention stay unchanged. Content is never lost: a seen section that shrinks
+// to less than half is extended instead of replaced (except "Offene Punkte", which shrinks when questions are answered).
+function mergeKnowledgeSections(previous,update,visibleKeys){
+  var base=splitBuildoutSections(previous);
+  var next=splitBuildoutSections(update);
+  var visible=visibleKeys||[];
+  var stats={replaced:0,extended:0,added:0,unchanged:0};
+  var entries=[{key:'',text:base.preamble}].concat(base.sections);
+  var position={};
+  entries.forEach(function(entry,index){position[entry.key]=index;});
+  var touched={};
+  var extend=function(index,text){
+    var known={};
+    entries[index].text.split('\n').forEach(function(line){known[line.trim()]=true;});
+    var extra=text.split('\n').filter(function(line){return line.trim()&&!/^#{1,2}\s/.test(line)&&!known[line.trim()];});
+    if(!extra.length)return false;
+    entries[index]={key:entries[index].key,heading:entries[index].heading,text:(entries[index].text+'\n'+extra.join('\n')).trim()};
+    return true;
+  };
+  [{key:'',text:next.preamble}].concat(next.sections).forEach(function(section){
+    var body=knowledgeSectionBody(section.text);
+    if(!body||(section.key===''&&/^keine [äa]nderungen\.?$/i.test(body)))return;
+    var index=position[section.key];
+    if(index===undefined){
+      position[section.key]=entries.length;
+      entries.push(section);
+      touched[section.key]=true;
+      stats.added+=1;
+      return;
+    }
+    if(section.key===''&&!entries[index].text){entries[index]={key:'',text:section.text};touched['']=true;return;}
+    var oldBody=knowledgeSectionBody(entries[index].text);
+    var replace=visible.indexOf(section.key)!==-1&&(section.key==='offene punkte'||knowledgeBytes(body)*2>=knowledgeBytes(oldBody));
+    if(replace){
+      if(oldBody!==body){
+        var heading=section.key===''?(entries[index].text.split('\n').find(function(line){return /^#\s/.test(line);})||''):'';
+        entries[index]={key:section.key,heading:section.heading,
+          text:heading&&!/^#\s/m.test(section.text)?heading+'\n\n'+section.text:section.text};
+        touched[section.key]=true;
+        if(section.key)stats.replaced+=1;
+      }
+      return;
+    }
+    if(extend(index,section.text)){touched[section.key]=true;if(section.key)stats.extended+=1;}
+  });
+  stats.unchanged=base.sections.filter(function(section){return !touched[section.key];}).length;
+  return {markdown:entries.map(function(entry){return entry.text;}).filter(Boolean).join('\n\n').trim(),stats:stats};
+}
+
+var KNOWLEDGE_GAP_STOPWORDS=['wichtige','ihre','ihrer','zwischen','schritt','nicht','sowie','welche'];
+
+// Checklist items without a matching "## " heading plus the bullet points under "Offene Punkte" of an area document.
+function knowledgeBuildoutGaps(step,markdown){
+  var doc=splitBuildoutSections(markdown);
+  var headings=doc.sections.map(function(section){return section.key;}).join(' | ');
+  var gaps=step.checklist.filter(function(point){
+    var words=point.toLowerCase().split(/[^a-zäöüß]+/).filter(function(word){return word.length>=5&&KNOWLEDGE_GAP_STOPWORDS.indexOf(word)===-1;});
+    return !words.some(function(word){return headings.indexOf(word.slice(0,6))!==-1;});
+  }).map(function(point){return 'Pflichtpunkt ohne eigenen Abschnitt: '+point;});
+  var open=doc.sections.find(function(section){return section.key==='offene punkte';});
+  if(open)open.text.split('\n').slice(1).forEach(function(line){
+    var text=line.replace(/^\s*(?:[-*]|\d+[.)])\s*/,'').trim();
+    if(text&&/^\s*(?:[-*]|\d+[.)])/.test(line)&&!/^keine\.?$/i.test(text))gaps.push('Offener Punkt: '+text);
+  });
+  return gaps.slice(0,20);
+}
+
+// Outline of the other area documents (file, headings, summary) so the AI can link instead of repeating facts.
+function knowledgeBuildoutRelatedContext(buildout,step,readDocument){
+  return KNOWLEDGE_BUILDOUT_STEPS.filter(function(item){return item!==step&&buildout.steps[item.id].fileName;}).map(function(item){
+    var state=buildout.steps[item.id];
+    var headings=splitBuildoutSections(readDocument(state.documentId)||'').sections.map(function(section){return section.heading;});
+    return '- '+state.fileName+' ('+item.title+')'+(headings.length?': '+headings.join('; '):'')
+      +(state.summary?' – '+knowledgeUtf8Slice(state.summary,200,false):'');
+  }).join('\n');
+}
+
+// Keeps the complete sections of a response that hit the output limit, so they are saved instead of failing the step.
+function salvageKnowledgeBuildoutResult(raw){
+  var text=String(raw||'').replace(/\r\n/g,'\n');
+  var start=text.match(/^[ \t]*=+\s*DOKUMENT\s*=+[ \t]*$/im);
+  if(!start)return null;
+  var body=text.slice(start.index+start[0].length);
+  var end=body.search(/^[ \t]*=+\s*(ZUSAMMENFASSUNG|STATUS|RÜCKFRAGEN|RUECKFRAGEN)\s*=+[ \t]*$/im);
+  var cut=false;
+  if(end!==-1){body=body.slice(0,end);}
+  else{
+    var last=body.lastIndexOf('\n## ');
+    if(last<=0)return null;
+    body=body.slice(0,last);
+    cut=true;
+  }
+  body=body.replace(/^\s*```(?:markdown|md)?\s*\n/i,'').trim();
+  if(!knowledgeSectionBody(body))return null;
+  return {document:body,summary:'',questions:[],complete:false,salvaged:true,cutSection:cut};
+}
+
+function parseKnowledgeBuildoutResult(raw,options){
+  var allowEmpty=!!(options&&options.allowEmpty);
   var sections={},current='';
   String(raw||'').replace(/\r\n/g,'\n').split('\n').forEach(function(line){
     var marker=line.trim().match(/^=+\s*(DOKUMENT|ZUSAMMENFASSUNG|STATUS|RÜCKFRAGEN|RUECKFRAGEN)\s*=+$/i);
@@ -6176,7 +6352,8 @@ function parseKnowledgeBuildoutResult(raw){
   });
   var text=function(key){return (sections[key]||[]).join('\n').trim();};
   var document=text('DOKUMENT').replace(/^```(?:markdown|md)?\s*\n/i,'').replace(/\n```\s*$/,'').trim();
-  if(!document)throw new Error('Die KI hat kein Bereichsdokument im erwarteten Format geliefert.');
+  if(!document&&!(allowEmpty&&Object.prototype.hasOwnProperty.call(sections,'DOKUMENT')))
+    throw new Error('Die KI hat kein Bereichsdokument im erwarteten Format geliefert.');
   var questions=(sections['RÜCKFRAGEN']||[]).map(function(line){return line.trim();}).filter(function(line){
     return /^[-*\d]/.test(line)&&!/^[-*]?\s*keine\.?$/i.test(line);
   }).map(function(line){
@@ -6198,7 +6375,8 @@ function renderKnowledgeBuildoutIndex(project,buildout){
     return '| '+(index+1)+' | '+cell(step.title)+' | '+KNOWLEDGE_BUILDOUT_STATUS[item.status]+' | '+cell(item.fileName||'–')+' | '+cell(item.summary||'–')+' |';
   });
   return '# Wissensbasis – '+getProjectTitle(project)+'\n\n'
-    +'Stand: '+formatDateTime(new Date().toISOString())+' · Fortschritt: '+knowledgeBuildoutDoneCount(buildout)+'/'+KNOWLEDGE_BUILDOUT_STEPS.length+' Bereiche erledigt\n\n'
+    +'Stand: '+formatDateTime(new Date().toISOString())+' · Fortschritt: '+knowledgeBuildoutDoneCount(buildout)+'/'+KNOWLEDGE_BUILDOUT_STEPS.length+' Bereiche erledigt'
+    +(buildout.refinements?' · Verbesserungsdurchläufe: '+buildout.refinements+' (zuletzt '+formatDateTime(buildout.lastRefinedAt)+')':'')+'\n\n'
     +'Diese Dateien bilden die strukturierte Wissensbasis für die automatisierte Weiterarbeit am Projekt. '
     +'Für einen Bereich die passende Datei öffnen; Details stehen jeweils dort.\n\n'
     +'| Nr. | Bereich | Status | Datei | Kurzfassung |\n|---|---|---|---|---|\n'+rows.join('\n')+'\n\n'
@@ -6406,6 +6584,8 @@ function openProjectKnowledgeEditor(projectId,options){
     +'<div class="infohub-usage" data-buildout-progress></div>'
     +'<ol class="kw-steps" data-buildout-steps></ol>'
     +'<label class="kw-buildout-auto"><input type="checkbox" data-buildout-auto checked><span>Automatisch fortfahren, bis die KI Rückfragen hat</span></label>'
+    +'<button type="button" class="btn btn-primary kw-wide" data-knowledge-editor-action="buildout-refine-all"><span class="material-symbols-rounded" aria-hidden="true">auto_fix_high</span>Verbesserungsdurchlauf starten</button>'
+    +'<p class="kw-hint" data-buildout-refine-info>Durchläuft alle Bereiche erneut, schließt Lücken, nutzt bisher ungenutzte Quellen und ergänzt Querverweise. Vorhandene Inhalte bleiben erhalten.</p>'
     +'<button type="button" class="btn btn-secondary" data-knowledge-editor-action="buildout-reset">Fortschritt zurücksetzen</button></section>'
     +'<section class="kw-panel"><h3><span class="material-symbols-rounded" aria-hidden="true">hub</span>Quellen</h3>'
     +'<p class="kw-hint">Vorhandenes Wissen aus App, Repository und Wissensdateien wird den Bereichen automatisch zugeordnet.</p>'
@@ -6851,7 +7031,7 @@ function openProjectKnowledgeEditor(projectId,options){
     var modelInput=byId('ai-model-'+projectId);
     var model=modelInput&&modelInput.value?modelInput.value.trim():aiState.preferredModel;
     var payload={projectId:project.id,projectTitle:getProjectTitle(project),analysisOnly:true,knowledgePrompt:prompt,
-      promptConfig:{temperature:temperature,maxTokens:provider==='ollama'?2048:4096,contextTokens:8192}};
+      promptConfig:{temperature:temperature,maxTokens:provider==='ollama'?2048:6000,contextTokens:8192}};
     if(provider==='ollama'&&model)payload.model=model;
     var signal=state.controller.signal;
     return Promise.resolve().then(function(){
@@ -7093,6 +7273,8 @@ function openProjectKnowledgeEditor(projectId,options){
     log:dialog.querySelector('[data-buildout-log]'),
     sources:dialog.querySelector('[data-buildout-sources]'),
     assign:dialog.querySelector('[data-knowledge-editor-action="buildout-assign"]'),
+    refineAll:dialog.querySelector('[data-knowledge-editor-action="buildout-refine-all"]'),
+    refineInfo:dialog.querySelector('[data-buildout-refine-info]'),
     repo:dialog.querySelector('[data-knowledge-editor-action="buildout-repo"]'),
     current:dialog.querySelector('[data-buildout-current]'),
     process:dialog.querySelector('[data-buildout-process]'),
@@ -7159,6 +7341,7 @@ function openProjectKnowledgeEditor(projectId,options){
         +'<div class="kw-chat-actions"><button type="button" class="btn btn-primary" data-knowledge-editor-action="buildout-answer"'+disabled+'><span class="material-symbols-rounded" aria-hidden="true">send</span>Antworten senden &amp; fortfahren</button></div></div>':'')
       +'<div class="kw-chat-actions">'
       +'<button type="button" class="btn '+(item.questions.length?'btn-secondary':'btn-primary')+'" data-knowledge-editor-action="buildout-run"'+disabled+'><span class="material-symbols-rounded" aria-hidden="true">play_arrow</span>'+runLabel+'</button>'
+      +(doc?'<button type="button" class="btn btn-secondary" data-knowledge-editor-action="buildout-refine"'+disabled+' title="Lücken schließen, ungenutzte Quellen einbeziehen und Querverweise zu anderen Bereichen ergänzen"><span class="material-symbols-rounded" aria-hidden="true">auto_fix_high</span>Lücken schließen &amp; verknüpfen</button>':'')
       +(item.status!=='done'?'<button type="button" class="btn btn-secondary" data-knowledge-editor-action="buildout-done"'+disabled+'><span class="material-symbols-rounded" aria-hidden="true">task_alt</span>Als erledigt markieren</button>':'')
       +'<button type="button" class="btn btn-secondary" data-knowledge-editor-action="buildout-next"'+disabled+'><span class="material-symbols-rounded" aria-hidden="true">skip_next</span>Nächster offener Bereich</button>'
       +'</div>'
@@ -7200,6 +7383,11 @@ function openProjectKnowledgeEditor(projectId,options){
     }).join(''):'<li class="text-muted kw-empty">Noch keine Schritte bearbeitet.</li>';
     buildoutEls.sources.innerHTML=renderBuildoutSources();
     buildoutEls.assign.disabled=state.busy;
+    if(buildoutEls.refineAll){
+      buildoutEls.refineAll.disabled=state.busy;
+      buildoutEls.refineInfo.textContent=(buildout.refinements?'Bisher '+buildout.refinements+' Verbesserungsdurchlauf/-läufe, zuletzt '+formatDateTime(buildout.lastRefinedAt)+'. ':'')
+        +'Durchläuft alle Bereiche erneut, schließt Lücken, nutzt bisher ungenutzte Quellen und ergänzt Querverweise. Vorhandene Inhalte bleiben erhalten.';
+    }
     buildoutEls.repo.disabled=state.busy||!(currentProject().github&&currentProject().github.url);
     buildoutEls.current.innerHTML=renderBuildoutCurrent();
     renderBuildoutProcess();
@@ -7211,6 +7399,7 @@ function openProjectKnowledgeEditor(projectId,options){
     {id:'repo',icon:'cloud_download',label:'Repository einlesen',slowAfter:20000,
       slowHint:'Große Repositories brauchen beim ersten Einlesen länger; danach wird der Stand wiederverwendet.'},
     {id:'sources',icon:'hub',label:'Quellen zuordnen'},
+    {id:'gaps',icon:'troubleshoot',label:'Lücken & Querverweise prüfen'},
     {id:'prompt',icon:'edit_note',label:'KI-Auftrag erstellen'},
     {id:'ai',icon:'smart_toy',label:'KI-Antwort abwarten',slowAfter:20000,
       slowHint:'Vor der ersten Ausgabe lädt das Modell und liest den Auftrag – bei lokalen Modellen kann das 1–3 Minuten dauern.',
@@ -7354,8 +7543,15 @@ function openProjectKnowledgeEditor(projectId,options){
     return buildKnowledgeBuildoutCatalog({project:currentProject(),rawMarkdown:state.rawExpected||'',repo:repo});
   }
   function buildoutSourceLimit(){return currentProvider()==='ollama'?4:12;}
-  function runBuildoutStep(stepId){
+  function readBuildoutDocument(documentId){
+    var found=findKnowledgeDocument(documentId);
+    if(!found)return '';
+    try{return decodeKnowledgeDataUrl(found.dataUrl);}catch(_errRead){return '';}
+  }
+  // runOptions.refine: improvement run – closes gaps, prefers unused sources and adds cross references to other areas.
+  function runBuildoutStep(stepId,runOptions){
     if(state.busy)return Promise.resolve(null);
+    var refine=!!(runOptions&&runOptions.refine);
     if(!window.LocalOllama||typeof window.LocalOllama.generate!=='function'){
       setBuildoutStatus('Der KI-Anbieter ist nicht verfügbar.',true);
       return Promise.resolve(null);
@@ -7372,13 +7568,14 @@ function openProjectKnowledgeEditor(projectId,options){
     var providerLabel=provider==='ollama'?'Ollama (lokal)':(provider==='claude'?'Claude':'ChatGPT');
     var abortCheck=function(){if(state.controller.signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});};
     function askAi(prompt,temperature,attempt){
-      var received=0;
+      var received=0,lastText='';
       var label=providerLabel+(attempt>1?' · Versuch '+attempt:'');
       var aiPhase=buildoutPhase('ai');
       if(aiPhase)aiPhase.streaming=false;
       setBuildoutPhase('ai','active',label+' · Auftrag ('+formatBytes(knowledgeBytes(prompt))+') gesendet – warte auf die erste Ausgabe …');
       return requestKnowledgeAi(prompt,temperature,function(text){
-        received=String(text||'').length;
+        lastText=String(text||'');
+        received=lastText.length;
         var phase=buildoutPhase('ai');
         if(phase){
           if(!phase.streaming)phase.log.push({at:Date.now(),text:label+' · Erste Ausgabe empfangen, Antwort wird geschrieben …'});
@@ -7389,6 +7586,12 @@ function openProjectKnowledgeEditor(projectId,options){
       }).then(function(raw){
         setBuildoutPhase('ai','done',label+' · '+String(raw||'').length.toLocaleString('de-DE')+' Zeichen erhalten');
         return raw;
+      }).catch(function(error){
+        var truncated=error&&(error.code==='AI_OUTPUT_TRUNCATED'||/abgeschnitten/i.test(String(error.message||'')));
+        var salvaged=truncated?salvageKnowledgeBuildoutResult(lastText):null;
+        if(!salvaged)throw error;
+        setBuildoutPhase('ai','done',label+' · Ausgabelimit erreicht nach '+received.toLocaleString('de-DE')+' Zeichen – vollständige Abschnitte werden übernommen');
+        return salvaged;
       });
     }
     state.buildoutStep=step.id;
@@ -7415,34 +7618,65 @@ function openProjectKnowledgeEditor(projectId,options){
     return repoPromise.then(function(){
       abortCheck();
       setBuildoutPhase('sources','active','');
-      sources=selectKnowledgeBuildoutSources(currentBuildoutCatalog(),step.id,buildoutSourceLimit());
-      setBuildoutPhase('sources','done',sources.length?sources.length+' Quelle(n): '+sources.map(function(source){return source.label;}).join(' · ')
+      sources=selectKnowledgeBuildoutSources(currentBuildoutCatalog(),step.id,buildoutSourceLimit(),refine?{used:item.sources}:null);
+      var fresh=refine?sources.filter(function(source){return item.sources.indexOf(source.label)===-1;}).length:0;
+      setBuildoutPhase('sources','done',sources.length?sources.length+' Quelle(n)'+(refine?' ('+fresh+' bisher ungenutzt)':'')+': '
+        +sources.map(function(source){return source.label;}).join(' · ')
         :'Keine passenden Quellen gefunden – die KI wird Rückfragen stellen');
+      var refineContext=null;
+      if(refine){
+        setBuildoutPhase('gaps','active','Pflichtpunkte und offene Punkte werden geprüft …');
+        refineContext={gaps:knowledgeBuildoutGaps(step,stepDocument),related:knowledgeBuildoutRelatedContext(state.buildout,step,readBuildoutDocument)};
+        var relatedCount=refineContext.related?refineContext.related.split('\n').length:0;
+        setBuildoutPhase('gaps','done',(refineContext.gaps.length?refineContext.gaps.length+' mögliche Lücke(n)':'Keine offensichtlichen Lücken')
+          +' · '+relatedCount+' andere Bereichsdokument(e) für Querverweise');
+      }else setBuildoutPhase('gaps','skipped','Nur im Verbesserungsdurchlauf');
       setBuildoutPhase('prompt','active','');
       built=buildKnowledgeBuildoutPrompt({project:currentProject(),step:step,buildout:state.buildout,stepDocument:stepDocument,
-        sources:sources,maxBytes:knowledgeWorkbenchBudget(provider)-knowledgeBytes(retryNote)});
-      setBuildoutPhase('prompt','done',formatBytes(knowledgeBytes(built.prompt))+(stepDocument?' · inkl. bisherigem Bereichsdokument':'')
+        sources:sources,refine:refineContext,maxBytes:knowledgeWorkbenchBudget(provider)-knowledgeBytes(retryNote)});
+      var plan=built.documentPlan;
+      setBuildoutPhase('prompt','done',formatBytes(knowledgeBytes(built.prompt))
+        +(plan?' · bisheriges Dokument: '+(plan.complete?'vollständig':plan.visibleCount+' von '+plan.sectionCount+' Abschnitten vollständig, Rest nur als Überschrift'):'')
         +(item.answers.length?' · '+item.answers.length+' Antwort(en)':'')
         +(built.truncated.length?' · gekürzt: '+built.truncated.join(', '):''));
       return askAi(built.prompt,0.2,1);
     }).then(function(raw){
       abortCheck();
       setBuildoutPhase('parse','active','Format wird geprüft');
-      try{return parseKnowledgeBuildoutResult(raw);}
+      var parseOptions={allowEmpty:!!stepDocument};
+      if(raw&&raw.salvaged)return raw;
+      try{return parseKnowledgeBuildoutResult(raw,parseOptions);}
       catch(formatError){
         setBuildoutPhase('parse','active','Format ungültig ('+formatError.message+') – KI wird erneut angefragt');
         return askAi(built.prompt+retryNote,0,2).then(function(retryRaw){
           setBuildoutPhase('parse','active','Zweite Antwort wird geprüft');
-          return parseKnowledgeBuildoutResult(retryRaw);
+          return retryRaw&&retryRaw.salvaged?retryRaw:parseKnowledgeBuildoutResult(retryRaw,parseOptions);
         });
       }
     }).then(function(result){
       abortCheck();
-      setBuildoutPhase('parse','done',formatBytes(knowledgeBytes(result.document))+' Dokument · '
-        +(result.questions.length?result.questions.length+' Rückfrage(n)':'keine Rückfragen')+' · '+(result.complete?'vollständig':'unvollständig'));
+      var finalDocument=result.document;
+      var mergeNote='';
+      if(stepDocument){
+        var merged=mergeKnowledgeSections(stepDocument,result.document,built.documentPlan?built.documentPlan.visibleKeys:[]);
+        finalDocument=merged.markdown;
+        mergeNote=' · eingemischt: '+merged.stats.replaced+' aktualisiert, '+merged.stats.added+' neu, '+merged.stats.extended+' ergänzt, '
+          +merged.stats.unchanged+' unverändert übernommen';
+      }
+      if(result.salvaged){
+        result.summary=item.summary;
+        result.questions=item.questions;
+      }
+      setBuildoutPhase('parse','done',formatBytes(knowledgeBytes(finalDocument))+' Dokument'+mergeNote+' · '
+        +(result.salvaged?'Antwort war zu lang: nur vollständige Abschnitte übernommen, der Rest folgt beim nächsten Durchlauf':
+          (result.questions.length?result.questions.length+' Rückfrage(n)':'keine Rückfragen')+' · '+(result.complete?'vollständig':'unvollständig')));
       var fileName=doc?doc.name:knowledgeBuildoutFileName(step);
-      setBuildoutPhase('history','active',fileName);
-      return upsertKnowledgeDocument(projectId,doc?doc.id:'',knowledgeBuildoutFileName(step),result.document,function(phase,message){
+      var unchanged=!!stepDocument&&finalDocument.trim()===stepDocument.trim();
+      if(unchanged){
+        setBuildoutPhase('history','skipped','Keine inhaltlichen Änderungen');
+        setBuildoutPhase('document','skipped','Dokument unverändert – kein Upload nötig');
+      }else setBuildoutPhase('history','active',fileName);
+      return (unchanged?Promise.resolve({id:doc.id,name:doc.name}):upsertKnowledgeDocument(projectId,doc?doc.id:'',knowledgeBuildoutFileName(step),finalDocument,function(phase,message){
         if(phase==='history'){setBuildoutPhase('history','active',fileName+' · '+message);return;}
         if(phase==='project'){
           setBuildoutPhase('history','done',fileName+(doc?' · vorherige Version bleibt in der Historie':''));
@@ -7450,19 +7684,21 @@ function openProjectKnowledgeEditor(projectId,options){
           return;
         }
         setBuildoutPhase('document','active',message);
-      }).then(function(saved){
-        setBuildoutPhase('document','done',saved.name+' ('+formatBytes(knowledgeBytes(result.document))+')');
+      })).then(function(saved){
+        if(!unchanged)setBuildoutPhase('document','done',saved.name+' ('+formatBytes(knowledgeBytes(finalDocument))+')');
         item.documentId=saved.id;
         item.fileName=saved.name;
         item.summary=result.summary;
         item.questions=result.questions;
-        item.sources=sources.map(function(source){return source.label;}).slice(0,12);
+        var labels=sources.map(function(source){return source.label;});
+        item.sources=(refine?labels.concat(item.sources.filter(function(label){return labels.indexOf(label)===-1;})):labels).slice(0,16);
         item.rounds+=1;
+        if(refine){item.refineRounds+=1;item.refinedAt=new Date().toISOString();}
         item.updatedAt=new Date().toISOString();
         item.status=result.questions.length?'questions':(result.complete?'done':'in-progress');
         state.buildout.currentStep=step.id;
         delete state.buildoutDrafts[step.id];
-        pushBuildoutLog(step.id,step.title+': '+(item.status==='done'?'erledigt':(item.status==='questions'?result.questions.length+' Rückfrage(n)':'Dokument aktualisiert')));
+        pushBuildoutLog(step.id,step.title+': '+(refine?'verbessert · ':'')+(item.status==='done'?'erledigt':(item.status==='questions'?result.questions.length+' Rückfrage(n)':'Dokument aktualisiert')));
         return persistBuildout(true);
       }).then(function(){
         finishBuildoutProcess('done');
@@ -7507,6 +7743,38 @@ function openProjectKnowledgeEditor(projectId,options){
       renderBuildout();
       return runBuildoutStep(stepId).then(function(outcome){
         if(!outcome)return;
+        counts[outcome.status]=(counts[outcome.status]||0)+1;
+        return nextInQueue();
+      });
+    }
+    return nextInQueue();
+  }
+  // Runs every area once more in improvement mode; areas with questions do not stop the pass.
+  function refineAllBuildout(){
+    var queue=KNOWLEDGE_BUILDOUT_STEPS.map(function(step){return step.id;});
+    var counts={done:0,questions:0,'in-progress':0};
+    var total=queue.length;
+    function finish(completed){
+      if(completed){
+        state.buildout.refinements+=1;
+        state.buildout.lastRefinedAt=new Date().toISOString();
+        pushBuildoutLog('','Verbesserungsdurchlauf '+state.buildout.refinements+' abgeschlossen');
+      }
+      var summary=counts.done+' erledigt, '+counts.questions+' mit Rückfragen, '+counts['in-progress']+' unvollständig';
+      var firstQuestions=KNOWLEDGE_BUILDOUT_STEPS.find(function(step){return state.buildout.steps[step.id].status==='questions';});
+      if(firstQuestions){state.buildoutStep=firstQuestions.id;renderBuildout();}
+      if(!completed){setBuildoutStatus('Verbesserungsdurchlauf unterbrochen nach '+(total-queue.length-1)+' von '+total+' Bereichen ('+summary+').',true);return Promise.resolve();}
+      return saveBuildoutChange('Verbesserungsdurchlauf abgeschlossen: '+summary+'.',function(){renderBuildout();});
+    }
+    function nextInQueue(){
+      if(!dialog.open)return finish(false);
+      if(!queue.length)return finish(true);
+      var stepId=queue.shift();
+      state.buildoutStep=stepId;
+      renderBuildout();
+      setBuildoutStatus('Verbesserungsdurchlauf: Bereich '+(total-queue.length)+' von '+total+' …');
+      return runBuildoutStep(stepId,{refine:true}).then(function(outcome){
+        if(!outcome)return finish(false);
         counts[outcome.status]=(counts[outcome.status]||0)+1;
         return nextInQueue();
       });
@@ -7561,6 +7829,8 @@ function openProjectKnowledgeEditor(projectId,options){
     if(action==='buildout-select'){state.buildoutStep=findBuildoutStep(button.getAttribute('data-step')).id;renderBuildout();return true;}
     if(action==='buildout-run'){continueBuildout(step.id);return true;}
     if(action==='buildout-assign'){assignExistingKnowledge();return true;}
+    if(action==='buildout-refine-all'){refineAllBuildout();return true;}
+    if(action==='buildout-refine'){runBuildoutStep(step.id,{refine:true});return true;}
     if(action==='buildout-repo'){
       setBusy(true);
       ensureBuildoutRepository(true).then(function(repo){
