@@ -6209,18 +6209,24 @@ function renderKnowledgeBuildoutIndex(project,buildout){
     +'## Nächster Schritt\n\n'+(next?next.title+' – '+next.goal:'Alle Bereiche sind erledigt.')+'\n';
 }
 
-function saveKnowledgeBuildout(projectId,buildout){
-  var latest=window.DataLayer.getProjectById(projectId);
-  if(!latest)return Promise.reject(new Error('Projekt nicht gefunden.'));
-  ensureProjectAiKnowledge(latest).buildout=JSON.parse(JSON.stringify(buildout));
-  if(!window.DataLayer.updateProject(latest))return Promise.reject(new Error('Projekt konnte nicht aktualisiert werden.'));
-  return Promise.resolve(window.DataLayer.waitForProjectSave?window.DataLayer.waitForProjectSave():true).then(function(saved){
-    if(!saved)throw new Error('Der Server hat den Fortschritt nicht bestätigt (Zeitüberschreitung oder Verbindungsfehler). Bitte erneut versuchen.');
+// Waits for the server to store the projects, verifying and retrying unconfirmed writes when the DataLayer supports it.
+function confirmKnowledgeProjectSave(onProgress){
+  var dataLayer=window.DataLayer;
+  if(typeof dataLayer.confirmProjectSave==='function')return dataLayer.confirmProjectSave({onProgress:onProgress});
+  return Promise.resolve(dataLayer.waitForProjectSave?dataLayer.waitForProjectSave():true).then(function(saved){
+    return {ok:!!saved,error:''};
   });
 }
 
+function knowledgeSaveError(what,result){
+  return new Error('Der Server hat '+what+' nicht bestätigt ('+(result&&result.error?result.error:'Zeitüberschreitung oder Verbindungsfehler')
+    +'), auch nach mehreren Versuchen. Bitte Verbindung prüfen und erneut versuchen.');
+}
+
 // Creates or updates a KI document; the previous version is kept in the server-side document history.
-function upsertKnowledgeDocument(projectId,documentId,name,markdown,onPhase){
+// options.beforeSave(project,item) may change the project in the same server write (e.g. the buildout progress).
+function upsertKnowledgeDocument(projectId,documentId,name,markdown,onPhase,options){
+  var opts=options||{};
   var project=window.DataLayer.getProjectById(projectId);
   if(!project)return Promise.reject(new Error('Projekt nicht gefunden.'));
   var hub=ensureProjectInfoHub(project);
@@ -6236,11 +6242,11 @@ function upsertKnowledgeDocument(projectId,documentId,name,markdown,onPhase){
     try{previous=decodeKnowledgeDataUrl(existing.dataUrl);}catch(_errDecode){previous=null;}
   }
   var id=existing?existing.id:window.DataLayer.generateId();
-  if(onPhase)onPhase('history');
+  if(onPhase)onPhase('history',(previous!==null?'Vorherige Version und ':'')+'neue Fassung ('+formatBytes(size)+') werden im Server-Verlauf gesichert …');
   return postBackendJson('/api/project-knowledge/document-history',{
     projectId:projectId,documentId:id,name:fileName,previousMarkdown:previous,markdown:markdown
   }).then(function(){
-    if(onPhase)onPhase('project');
+    if(onPhase)onPhase('project','Dokument wird ins Projekt übernommen …');
     var latest=window.DataLayer.getProjectById(projectId);
     if(!latest)throw new Error('Projekt nicht gefunden.');
     var latestHub=ensureProjectInfoHub(latest);
@@ -6254,10 +6260,11 @@ function upsertKnowledgeDocument(projectId,documentId,name,markdown,onPhase){
     item.size=size;
     item.uploadedAt=new Date().toISOString();
     item.dataUrl='data:text/markdown;charset=utf-8,'+encodeURIComponent(markdown);
+    if(opts.beforeSave)opts.beforeSave(latest,item);
     if(!window.DataLayer.updateProject(latest))throw new Error('Projekt konnte nicht aktualisiert werden.');
-    return window.DataLayer.waitForProjectSave();
-  }).then(function(saved){
-    if(!saved)throw new Error('Der Server hat das Speichern des Projekts nicht bestätigt (Zeitüberschreitung oder Verbindungsfehler). Bitte erneut versuchen.');
+    return confirmKnowledgeProjectSave(onPhase?function(message){onPhase('save',message);}:null);
+  }).then(function(result){
+    if(!result.ok)throw knowledgeSaveError('das Speichern des Projekts',result);
     return {id:id,name:fileName};
   });
 }
@@ -7198,20 +7205,27 @@ function openProjectKnowledgeEditor(projectId,options){
     renderBuildoutProcess();
     buildoutEls.stop.hidden=!(state.busy&&state.controller&&state.buildoutRunning);
   }
+  var SLOW_SAVE_HINT='Es wird das gesamte Projekt inklusive aller Anhänge übertragen; bei langsamer Verbindung dauert das. '
+    +'Bleibt die Bestätigung aus, prüft das Dashboard den Serverstand und sendet automatisch erneut.';
   var BUILDOUT_PHASES=[
-    {id:'repo',icon:'cloud_download',label:'Repository einlesen'},
+    {id:'repo',icon:'cloud_download',label:'Repository einlesen',slowAfter:20000,
+      slowHint:'Große Repositories brauchen beim ersten Einlesen länger; danach wird der Stand wiederverwendet.'},
     {id:'sources',icon:'hub',label:'Quellen zuordnen'},
     {id:'prompt',icon:'edit_note',label:'KI-Auftrag erstellen'},
-    {id:'ai',icon:'smart_toy',label:'KI-Antwort abwarten'},
+    {id:'ai',icon:'smart_toy',label:'KI-Antwort abwarten',slowAfter:20000,
+      slowHint:'Vor der ersten Ausgabe lädt das Modell und liest den Auftrag – bei lokalen Modellen kann das 1–3 Minuten dauern.',
+      streamingHint:'Die KI schreibt noch; längere Bereichsdokumente brauchen entsprechend Zeit.'},
     {id:'parse',icon:'rule',label:'Antwort prüfen'},
-    {id:'history',icon:'history',label:'Dokumentversion auf dem Server sichern'},
-    {id:'document',icon:'save',label:'Bereichsdokument im Projekt speichern'},
-    {id:'index',icon:'list_alt',label:'Index-Dokument aktualisieren'},
-    {id:'progress',icon:'flag',label:'Fortschritt speichern'}
+    {id:'history',icon:'history',label:'Dokumentversion auf dem Server sichern',slowAfter:15000,
+      slowHint:'Der Server antwortet langsam. Die Anfrage läuft weiter.'},
+    {id:'document',icon:'save',label:'Bereichsdokument im Projekt speichern',slowAfter:15000,slowHint:SLOW_SAVE_HINT},
+    {id:'index',icon:'list_alt',label:'Index-Dokument aktualisieren',slowAfter:15000,
+      slowHint:'Der Server antwortet langsam. Die Anfrage läuft weiter.'},
+    {id:'progress',icon:'flag',label:'Fortschritt speichern',slowAfter:15000,slowHint:SLOW_SAVE_HINT}
   ];
   function startBuildoutProcess(step){
     state.buildoutProcess={stepId:step.id,stepTitle:step.title,startedAt:Date.now(),finishedAt:0,result:'',
-      phases:BUILDOUT_PHASES.map(function(phase){return {id:phase.id,status:'pending',detail:'',startedAt:0,endedAt:0};})};
+      phases:BUILDOUT_PHASES.map(function(phase){return {id:phase.id,status:'pending',detail:'',startedAt:0,endedAt:0,log:[],streaming:false};})};
     if(state.buildoutTicker)clearInterval(state.buildoutTicker);
     state.buildoutTicker=setInterval(function(){
       if(!dialog.open||!state.buildoutProcess||state.buildoutProcess.finishedAt){clearInterval(state.buildoutTicker);state.buildoutTicker=null;return;}
@@ -7234,6 +7248,8 @@ function openProjectKnowledgeEditor(projectId,options){
     }
     phase.status=status;
     if(detail!==undefined)phase.detail=detail;
+    var last=phase.log[phase.log.length-1];
+    if(phase.detail&&(!last||last.text!==phase.detail))phase.log.push({at:now,text:phase.detail});
     var label=(BUILDOUT_PHASES.find(function(entry){return entry.id===id;})||{}).label||id;
     if(status==='active')setBuildoutStatus('„'+state.buildoutProcess.stepTitle+'“ · '+label+' …'+(phase.detail?' '+phase.detail:''));
     renderBuildoutProcess();
@@ -7246,6 +7262,7 @@ function openProjectKnowledgeEditor(projectId,options){
         phase.status=error?'error':'done';
         phase.endedAt=Date.now();
         if(error)phase.detail=String(error.name==='AbortError'?'Abgebrochen':(error.message||error));
+        if(error)phase.log.push({at:phase.endedAt,text:phase.detail});
       }else if(phase.status==='pending'){
         phase.status='skipped';
       }
@@ -7257,6 +7274,19 @@ function openProjectKnowledgeEditor(projectId,options){
   function formatBuildoutDuration(ms){
     var seconds=Math.max(0,Math.round(ms/1000));
     return seconds<60?seconds+' s':Math.floor(seconds/60)+' min '+(seconds%60)+' s';
+  }
+  function renderBuildoutPhaseLog(phase){
+    if(phase.log.length<2)return '';
+    var items=phase.log.slice(-8).map(function(entry){
+      return '<li><span class="kw-phase-log-time">+'+formatBuildoutDuration(entry.at-phase.startedAt)+'</span>'+escapeHtml(entry.text)+'</li>';
+    }).join('');
+    if(phase.status==='active'||phase.status==='error')return '<ul class="kw-phase-log">'+items+'</ul>';
+    return '<details class="kw-phase-log-details"><summary>Ablaufdetails ('+phase.log.length+')</summary><ul class="kw-phase-log">'+items+'</ul></details>';
+  }
+  function buildoutPhaseHint(phase,meta,now){
+    if(phase.status!=='active'||!meta.slowAfter||!phase.startedAt||now-phase.startedAt<meta.slowAfter)return '';
+    var text=phase.streaming&&meta.streamingHint?meta.streamingHint:meta.slowHint;
+    return '<small class="kw-phase-hint"><span class="material-symbols-rounded" aria-hidden="true">hourglass_top</span>'+escapeHtml(text)+'</small>';
   }
   function renderBuildoutProcess(){
     var target=buildoutEls.process;
@@ -7278,26 +7308,30 @@ function openProjectKnowledgeEditor(projectId,options){
         return '<li class="kw-phase is-'+phase.status+'"'+(phase.status==='active'?' aria-current="step"':'')+'>'
           +'<span class="material-symbols-rounded kw-phase-icon" aria-hidden="true">'+icons[phase.status]+'</span>'
           +'<span class="kw-phase-body"><strong><span class="material-symbols-rounded" aria-hidden="true">'+meta.icon+'</span>'+escapeHtml(meta.label)+'</strong>'
-          +(phase.detail?'<small>'+escapeHtml(phase.detail)+'</small>':'')+'</span>'
+          +(phase.detail?'<small>'+escapeHtml(phase.detail)+'</small>':'')+buildoutPhaseHint(phase,meta,now)+renderBuildoutPhaseLog(phase)+'</span>'
           +'<span class="kw-phase-time">'+(phase.status==='skipped'?'übersprungen':duration)+'</span></li>';
       }).join('')+'</ol>';
   }
-  function updateBuildoutIndex(onPhase){
+  function updateBuildoutIndex(onPhase,beforeSave){
     return upsertKnowledgeDocument(projectId,state.buildout.indexDocumentId,'Wissensbasis-00-Index.md',
-      renderKnowledgeBuildoutIndex(currentProject(),state.buildout),onPhase).then(function(doc){state.buildout.indexDocumentId=doc.id;});
+      renderKnowledgeBuildoutIndex(currentProject(),state.buildout),onPhase,{beforeSave:beforeSave}).then(function(doc){state.buildout.indexDocumentId=doc.id;});
   }
+  // Index document and buildout progress go to the server in one project write instead of two.
   function persistBuildout(tracked){
-    if(tracked)setBuildoutPhase('index','active','Wissensbasis-00-Index.md');
-    return updateBuildoutIndex(tracked?function(phase){
-      setBuildoutPhase('index','active',phase==='history'?'Index-Version wird gesichert …':'Index wird im Projekt gespeichert …');
-    }:null).then(function(){
-      if(tracked){
+    if(tracked)setBuildoutPhase('index','active','Wissensbasis-00-Index.md wird erstellt …');
+    return updateBuildoutIndex(tracked?function(phase,message){
+      if(phase==='history'){setBuildoutPhase('index','active',message);return;}
+      if(phase==='project'){
         setBuildoutPhase('index','done','Wissensbasis-00-Index.md aktualisiert');
-        setBuildoutPhase('progress','active','Status, Antworten und Verlauf');
+        setBuildoutPhase('progress','active','Index, Status, Antworten und Verlauf werden ins Projekt übernommen …');
+        return;
       }
-      return saveKnowledgeBuildout(projectId,state.buildout);
+      setBuildoutPhase('progress','active',message);
+    }:null,function(project,indexItem){
+      state.buildout.indexDocumentId=indexItem.id;
+      ensureProjectAiKnowledge(project).buildout=JSON.parse(JSON.stringify(state.buildout));
     }).then(function(){
-      if(tracked)setBuildoutPhase('progress','done','Im Projekt gespeichert – der Modus setzt beim nächsten Öffnen hier fort');
+      if(tracked)setBuildoutPhase('progress','done','Vom Server bestätigt – der Modus setzt beim nächsten Öffnen hier fort');
       renderDocuments();
     });
   }
@@ -7339,13 +7373,21 @@ function openProjectKnowledgeEditor(projectId,options){
     var abortCheck=function(){if(state.controller.signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});};
     function askAi(prompt,temperature,attempt){
       var received=0;
-      setBuildoutPhase('ai','active',providerLabel+(attempt>1?' · Versuch '+attempt:'')+' · Anfrage gesendet');
+      var label=providerLabel+(attempt>1?' · Versuch '+attempt:'');
+      var aiPhase=buildoutPhase('ai');
+      if(aiPhase)aiPhase.streaming=false;
+      setBuildoutPhase('ai','active',label+' · Auftrag ('+formatBytes(knowledgeBytes(prompt))+') gesendet – warte auf die erste Ausgabe …');
       return requestKnowledgeAi(prompt,temperature,function(text){
         received=String(text||'').length;
         var phase=buildoutPhase('ai');
-        if(phase){phase.detail=providerLabel+(attempt>1?' · Versuch '+attempt:'')+' · '+received.toLocaleString('de-DE')+' Zeichen empfangen';renderBuildoutProcess();}
+        if(phase){
+          if(!phase.streaming)phase.log.push({at:Date.now(),text:label+' · Erste Ausgabe empfangen, Antwort wird geschrieben …'});
+          phase.streaming=true;
+          phase.detail=label+' · '+received.toLocaleString('de-DE')+' Zeichen empfangen';
+          renderBuildoutProcess();
+        }
       }).then(function(raw){
-        setBuildoutPhase('ai','done',providerLabel+(attempt>1?' · Versuch '+attempt:'')+' · '+String(raw||'').length.toLocaleString('de-DE')+' Zeichen erhalten');
+        setBuildoutPhase('ai','done',label+' · '+String(raw||'').length.toLocaleString('de-DE')+' Zeichen erhalten');
         return raw;
       });
     }
@@ -7400,11 +7442,14 @@ function openProjectKnowledgeEditor(projectId,options){
         +(result.questions.length?result.questions.length+' Rückfrage(n)':'keine Rückfragen')+' · '+(result.complete?'vollständig':'unvollständig'));
       var fileName=doc?doc.name:knowledgeBuildoutFileName(step);
       setBuildoutPhase('history','active',fileName);
-      return upsertKnowledgeDocument(projectId,doc?doc.id:'',knowledgeBuildoutFileName(step),result.document,function(phase){
+      return upsertKnowledgeDocument(projectId,doc?doc.id:'',knowledgeBuildoutFileName(step),result.document,function(phase,message){
+        if(phase==='history'){setBuildoutPhase('history','active',fileName+' · '+message);return;}
         if(phase==='project'){
           setBuildoutPhase('history','done',fileName+(doc?' · vorherige Version bleibt in der Historie':''));
-          setBuildoutPhase('document','active',fileName+' · Projekt wird an den Server übertragen');
+          setBuildoutPhase('document','active',fileName+' · '+message);
+          return;
         }
+        setBuildoutPhase('document','active',message);
       }).then(function(saved){
         setBuildoutPhase('document','done',saved.name+' ('+formatBytes(knowledgeBytes(result.document))+')');
         item.documentId=saved.id;

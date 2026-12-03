@@ -6127,6 +6127,12 @@ body.light-mode .team-load-done-section button.team-load-done-open:hover {
 .kw-phase.is-error .kw-phase-icon,
 .kw-phase.is-error small { color: var(--accent-red); }
 .kw-phase.is-skipped { opacity: 0.5; }
+.kw-phase-hint { display: flex; align-items: flex-start; gap: 0.3rem; color: var(--accent-yellow) !important; }
+.kw-phase-hint .material-symbols-rounded { font-size: 0.95rem; }
+.kw-phase-log { list-style: none; margin: 0.2rem 0 0; padding: 0 0 0 0.6rem; border-left: 2px solid var(--border-color); display: grid; gap: 0.1rem; }
+.kw-phase-log li { color: var(--text-secondary); font-size: 0.74rem; overflow-wrap: anywhere; }
+.kw-phase-log-time { color: var(--text-muted); font-variant-numeric: tabular-nums; margin-right: 0.4rem; }
+.kw-phase-log-details summary { cursor: pointer; color: var(--text-muted); font-size: 0.74rem; }
 @keyframes kw-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .kw-phase.is-active .kw-phase-icon { animation: none; } }
 .kw-buildout-sources li { padding: 0.4rem 0.55rem; }

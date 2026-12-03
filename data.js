@@ -76,6 +76,11 @@
   var REMOTE_SYNC_INTERVAL_MS = 8000;
   var REMOTE_STREAM_RETRY_MS = 3000;
   var REMOTE_KV_WRITE_TIMEOUT_MS = 45000;
+  // Large values (e.g. all projects incl. attachments) need more time on slow links: +1 s per 50 KB beyond the base.
+  var REMOTE_KV_WRITE_BYTES_PER_SECOND = 50000;
+  var REMOTE_KV_CONFIRM_ATTEMPTS = 3;
+  var remoteKvWriteQueue = Object.create(null);
+  var remoteKvLastWriteFailure = Object.create(null);
   var pendingLocalWritesCount = 0;
   var dirtyRemoteSyncKeys = Object.create(null);
   var DIRTY_REMOTE_SYNC_STATE_KEY = '__pd_remote_dirty_sync_v1';
@@ -223,13 +228,22 @@
       requestOptions.body = JSON.stringify(payload);
     }
 
+    var writeTimeoutMs = REMOTE_KV_WRITE_TIMEOUT_MS + Math.ceil(
+      (requestOptions.body ? requestOptions.body.length : 0) / REMOTE_KV_WRITE_BYTES_PER_SECOND
+    ) * 1000;
+    var lastAttemptError = '';
+
+    function giveUp(message, timedOut) {
+      remoteKvLastCheckedAt = new Date().toISOString();
+      remoteKvLastError = message;
+      remoteKvReachable = false;
+      emitStorageStatusChanged();
+      return Promise.resolve({ ok: false, path: '', payload: null, error: message, timedOut: !!timedOut });
+    }
+
     function tryNext(index) {
       if (index >= candidates.length) {
-        remoteKvLastCheckedAt = new Date().toISOString();
-        remoteKvLastError = 'Kein KV-Endpunkt erreichbar';
-        remoteKvReachable = false;
-        emitStorageStatusChanged();
-        return Promise.resolve({ ok: false, path: '', payload: null });
+        return giveUp(lastAttemptError || 'Kein KV-Endpunkt erreichbar');
       }
 
       var endpoint = candidates[index];
@@ -241,7 +255,7 @@
       if (method !== 'GET' && typeof AbortController === 'function') {
         var controller = new AbortController();
         attemptOptions = Object.assign({}, requestOptions, { signal: controller.signal });
-        timeoutId = setTimeout(function () { controller.abort(); }, REMOTE_KV_WRITE_TIMEOUT_MS);
+        timeoutId = setTimeout(function () { controller.abort(); }, writeTimeoutMs);
       }
       return fetch(requestEndpoint, attemptOptions)
         .finally(function () {
@@ -264,7 +278,10 @@
               };
             });
           }
-          if (!res.ok) return null;
+          if (!res.ok) {
+            lastAttemptError = 'HTTP ' + res.status + ' von ' + endpoint;
+            return null;
+          }
           return res.json().catch(function () { return {}; });
         })
         .then(function (json) {
@@ -297,7 +314,13 @@
           emitStorageStatusChanged();
           return { ok: true, path: endpoint, payload: json };
         })
-        .catch(function () {
+        .catch(function (err) {
+          // A timed-out write reached a slow but reachable server; re-sending it to an alias of the same server only
+          // doubles the wait. The caller verifies the stored value and retries instead.
+          if (err && err.name === 'AbortError') {
+            return giveUp('Zeitüberschreitung nach ' + Math.round(writeTimeoutMs / 1000) + ' s', true);
+          }
+          lastAttemptError = 'Verbindungsfehler zu ' + endpoint;
           return tryNext(index + 1);
         });
     }
@@ -438,14 +461,7 @@
     markKeyDirtyForRemoteSync(normalizedKey, 'set');
 
     if (REMOTE_ONLY_MODE) {
-      beginLocalWrite();
-      var remoteWrite = persistRemoteValueAsync(normalizedKey, normalizedValue).then(function (remoteOk) {
-        if (remoteOk) clearDirtyKeyForRemoteSync(normalizedKey);
-        return !!remoteOk;
-      }).finally(function () {
-        endLocalWrite();
-      });
-      trackStorageWrite(normalizedKey, remoteWrite);
+      trackStorageWrite(normalizedKey, enqueueRemoteWrite(normalizedKey));
       return true;
     }
 
@@ -474,6 +490,111 @@
     tracked.then(function () {
       if (pendingStorageWrites[key] === tracked) delete pendingStorageWrites[key];
     });
+  }
+
+  function currentStorageValue(key) {
+    return Object.prototype.hasOwnProperty.call(memoryStorage, key) ? memoryStorage[key] : null;
+  }
+
+  // Writes of the same key run one after another and always send the newest value. Changes made while a write is in
+  // flight are coalesced into a single follow-up write, so large values are not uploaded several times in parallel and
+  // an older request can never overwrite a newer one on the server.
+  function enqueueRemoteWrite(key) {
+    var entry = remoteKvWriteQueue[key] || (remoteKvWriteQueue[key] = { running: false, next: null });
+    if (entry.running) {
+      if (!entry.next) {
+        var deferred = {};
+        deferred.promise = new Promise(function (resolve) { deferred.resolve = resolve; });
+        entry.next = deferred;
+      }
+      return entry.next.promise;
+    }
+    return runRemoteWrite(key, entry);
+  }
+
+  function runRemoteWrite(key, entry) {
+    entry.running = true;
+    var value = currentStorageValue(key);
+    beginLocalWrite();
+    return persistRemoteValueAsync(key, value).then(function (remoteOk) {
+      return !!remoteOk;
+    }, function () {
+      return false;
+    }).then(function (remoteOk) {
+      endLocalWrite();
+      entry.running = false;
+      if (remoteOk && currentStorageValue(key) === value) clearDirtyKeyForRemoteSync(key);
+      var next = entry.next;
+      entry.next = null;
+      if (next) runRemoteWrite(key, entry).then(next.resolve);
+      return remoteOk;
+    });
+  }
+
+  function verifyRemoteValue(key) {
+    return fetchRemoteKv('GET', undefined, 'key=' + encodeURIComponent(key)).then(function (result) {
+      if (!result || !result.ok || !result.payload) return false;
+      var remoteValue = result.payload.exists ? normalizeStorageValue(result.payload.value) : null;
+      return remoteValue === currentStorageValue(key);
+    }, function () {
+      return false;
+    });
+  }
+
+  function formatStorageSize(length) {
+    if (length >= 1048576) return (length / 1048576).toFixed(1).replace('.', ',') + ' MB';
+    return Math.max(1, Math.round(length / 1024)) + ' KB';
+  }
+
+  function delay(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  // Waits until the newest value of a key is stored on the server. If the server does not confirm a write (timeout,
+  // connection error, 5xx) it first checks whether the value arrived anyway and otherwise sends it again.
+  // options.onProgress(message) reports every step; resolves with {ok, error}.
+  function confirmStorageSave(key, options) {
+    var opts = options || {};
+    var report = typeof opts.onProgress === 'function' ? opts.onProgress : function () {};
+    var attempts = Math.max(1, opts.attempts || REMOTE_KV_CONFIRM_ATTEMPTS);
+    var size = String(currentStorageValue(key) || '').length;
+    var sizeLabel = formatStorageSize(size);
+    var timeoutSeconds = Math.round((REMOTE_KV_WRITE_TIMEOUT_MS + Math.ceil(size / REMOTE_KV_WRITE_BYTES_PER_SECOND) * 1000) / 1000);
+
+    function check(attempt) {
+      var pending = pendingStorageWrites[key];
+      var wait = pending || Promise.resolve(!dirtyRemoteSyncKeys[key]);
+      return wait.then(function (saved) {
+        if (saved) return { ok: true, error: '' };
+        if (pendingStorageWrites[key] && pendingStorageWrites[key] !== pending) return check(attempt);
+        var failure = remoteKvLastWriteFailure[key] || {};
+        var reason = failure.error || remoteKvLastError || 'keine Antwort';
+        if (failure.authRequired) return { ok: false, error: 'Anmeldung abgelaufen – bitte neu anmelden.' };
+        report('Keine Bestätigung (' + reason + ') – prüfe, ob der Server den Stand bereits hat …');
+        return verifyRemoteValue(key).then(function (matches) {
+          if (matches) {
+            clearDirtyKeyForRemoteSync(key);
+            report('Server hat den aktuellen Stand bereits gespeichert');
+            return { ok: true, error: '' };
+          }
+          if (attempt >= attempts) return { ok: false, error: reason };
+          var waitMs = attempt * (opts.retryDelayMs === undefined ? 2000 : opts.retryDelayMs);
+          report('Erneuter Versuch ' + (attempt + 1) + ' von ' + attempts + ' in ' + Math.round(waitMs / 1000) + ' s …');
+          return delay(waitMs).then(function () {
+            report('Versuch ' + (attempt + 1) + ' von ' + attempts + ': ' + sizeLabel + ' werden übertragen (Zeitlimit ' + timeoutSeconds + ' s) …');
+            trackStorageWrite(key, enqueueRemoteWrite(key));
+            return check(attempt + 1);
+          });
+        });
+      });
+    }
+
+    report(sizeLabel + ' werden an den Server übertragen – warte auf Bestätigung (Zeitlimit ' + timeoutSeconds + ' s) …');
+    return check(1);
+  }
+
+  function confirmProjectSave(options) {
+    return confirmStorageSave(KEYS.projects, options);
   }
 
   function waitForEmployeeSave() {
@@ -509,12 +630,7 @@
     markKeyDirtyForRemoteSync(normalizedKey, 'deleted');
 
     if (REMOTE_ONLY_MODE) {
-      beginLocalWrite();
-      persistRemoteValueAsync(normalizedKey, null).then(function (remoteOk) {
-        if (remoteOk) clearDirtyKeyForRemoteSync(normalizedKey);
-      }).finally(function () {
-        endLocalWrite();
-      });
+      trackStorageWrite(normalizedKey, enqueueRemoteWrite(normalizedKey));
       return true;
     }
 
@@ -693,6 +809,8 @@
 
   function persistRemoteValueAsync(key, value) {
     return fetchRemoteKv('POST', { key: key, value: value }).then(function (result) {
+      if (result && result.ok) delete remoteKvLastWriteFailure[key];
+      else remoteKvLastWriteFailure[key] = { error: result && result.error || '', authRequired: !!(result && result.authRequired) };
       return !!result.ok;
     });
   }
@@ -3399,6 +3517,7 @@
     createTasks:        createTasks,
     waitForTaskAndCalendarSave: waitForTaskAndCalendarSave,
     waitForProjectSave: waitForProjectSave,
+    confirmProjectSave: confirmProjectSave,
     getTaskById:        getTaskById,
     updateTask:         updateTask,
     updateTaskResponse: updateTaskResponse,

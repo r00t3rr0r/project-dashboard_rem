@@ -1121,3 +1121,35 @@ test('Wissensaufbau zeigt jede Phase eines Schritts und meldet einen fehlgeschla
   assert.equal(dialog.querySelector('[data-knowledge-editor-action="buildout-stop"]').hidden,true);
   assert.equal(h.project.aiKnowledge.buildout.steps.stack.status,'open');
 });
+
+test('Wissensaufbau speichert Index und Fortschritt gemeinsam und zeigt Wiederholungsversuche beim Fortschritt',async()=>{
+  const h=harness('ollama',{tree:[]});
+  delete h.project.github;
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen');
+  let id=0;
+  h.window.DataLayer.generateId=()=> 'doc-'+(++id);
+  let writes=0;
+  h.window.DataLayer.updateProject=()=>{writes+=1;return true;};
+  let confirms=0;
+  h.window.DataLayer.confirmProjectSave=async({onProgress})=>{
+    confirms+=1;
+    if(confirms===1)return {ok:true,error:''};
+    onProgress('3,6 MB werden an den Server übertragen – warte auf Bestätigung (Zeitlimit 118 s) …');
+    onProgress('Erneuter Versuch 2 von 3 in 2 s …');
+    return {ok:false,error:'Zeitüberschreitung nach 118 s'};
+  };
+  h.window.LocalOllama.generate=async()=>({markdown:'===DOKUMENT===\n# Projektziel & Umfang\nInhalt\n===ZUSAMMENFASSUNG===\nOk.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'});
+  const flush=async()=>{for(let i=0;i<40;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-run':null})}});
+  await flush();
+  assert.equal(writes,2);
+  const failed=dialog.querySelector('[data-buildout-process]').innerHTML;
+  assert.match(failed,/kw-phase is-done[^]*?Index-Dokument aktualisieren/);
+  assert.match(failed,/kw-phase is-error[^]*?Fortschritt speichern[^]*?kw-phase-log[^]*?Erneuter Versuch 2 von 3[^]*?Zeitüberschreitung nach 118 s/);
+  assert.match(dialog.querySelector('[data-buildout-status]').textContent,/fehlgeschlagen bei „Fortschritt speichern“: .*Zeitüberschreitung nach 118 s/);
+});
