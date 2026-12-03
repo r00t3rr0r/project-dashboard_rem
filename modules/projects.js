@@ -5918,14 +5918,20 @@ function decodeGitHubFileContent(body){
 
 // Reads the repository file tree and a bounded set of knowledge-relevant files (AI instructions, README, manifests, CI).
 function loadRepoKnowledge(github,onProgress){
+  return fetchKnowledgeTree(github,onProgress).then(function(tree){return loadRepoKnowledgeFiles(github,tree,onProgress);});
+}
+
+// Reads the knowledge-relevant files of an already loaded tree; unreadable files are counted, not fatal.
+function loadRepoKnowledgeFiles(github,tree,onProgress,signal){
   var repo=normalizeRepoUrl(github&&github.url);
   if(!repo)return Promise.reject(new Error('Kein gültiges GitHub-Repository verknüpft.'));
   var base='https://api.github.com/repos/'+encodeURIComponent(repo.owner)+'/'+encodeURIComponent(repo.repo);
-  return fetchKnowledgeTree(github,onProgress).then(function(tree){
+  return Promise.resolve().then(function(){
     var selected=selectRepoKnowledgeFiles(tree.entries);
     var failed=0;
     return selected.reduce(function(chain,file){
       return chain.then(function(files){
+        if(signal&&signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});
         if(onProgress)onProgress('Repository-Datei wird gelesen: '+file.path);
         var url=base+'/contents/'+file.path.split('/').map(encodeURIComponent).join('/')+'?ref='+encodeURIComponent(tree.branch);
         return fetchGitHubJson(url).then(function(body){
@@ -5972,8 +5978,12 @@ var KNOWLEDGE_RAW_CHUNK_BYTES=800;
 var KNOWLEDGE_RAW_NEW_NOTE='[Neu in der Rohdatei]';
 var KNOWLEDGE_RAW_CHANGED_NOTE='[Geändert in der Rohdatei]';
 
-// Every raw chunk goes to its best matching areas (at most 3); chunks without any match land in "Projektziel & Umfang".
+// Every raw chunk goes to its best matching areas (at most 3); a heading equal to an area title (as written by
+// "Projektwissen KI erzeugen") assigns it to that area only; chunks without any match land in "Projektziel & Umfang".
 function assignRawKnowledgeChunk(heading,text){
+  var title=String(heading||'').replace(/\s*\(Teil \d+\/\d+\)\s*$/,'').trim().toLowerCase();
+  var titled=KNOWLEDGE_BUILDOUT_STEPS.find(function(step){return step.title.toLowerCase()===title;});
+  if(titled)return [titled.id];
   var scores=KNOWLEDGE_BUILDOUT_STEPS.map(function(step){
     return {id:step.id,score:knowledgeKeywordScore(heading,text,KNOWLEDGE_BUILDOUT_KEYWORDS[step.id]||[])};
   });
@@ -6447,11 +6457,41 @@ function knowledgeBuildoutRelatedContext(buildout,step,readDocument){
 var KNOWLEDGE_BUILDOUT_MAX_PARTS=20;
 var KNOWLEDGE_BUILDOUT_MAX_RAW_ROUNDS=40;
 var KNOWLEDGE_BUILDOUT_MARKER=/^[ \t]*=+\s*(DOKUMENT|ZUSAMMENFASSUNG|STATUS|RÜCKFRAGEN|RUECKFRAGEN)\s*=+[ \t]*$/i;
+var KNOWLEDGE_BUILDOUT_LOOSE_MARKER=/^[ \t>]*(?:#{1,6}[ \t]*)?[*_`]*[ \t]*=+[ \t]*[*_`]*[ \t]*(DOKUMENT|ZUSAMMENFASSUNG|STATUS|RÜCKFRAGEN|RUECKFRAGEN)[ \t]*:?[ \t]*[*_`]*[ \t]*=+[ \t]*[*_`]*[ \t]*(.*)$/i;
+var KNOWLEDGE_BUILDOUT_NO_CHANGES=/^\s*[*_]*keine\s+(?:inhaltlichen\s+)?änderungen[*_.!]*\s*$/i;
+
+// Writes marker variants of the models (bold, as heading, with content on the same line) as "===NAME===" lines and
+// drops reasoning blocks, so the answer can be parsed and continued.
+function canonicalKnowledgeBuildoutMarkers(raw){
+  var text=String(raw||'').replace(/\r\n/g,'\n').replace(/<think>[\s\S]*?<\/think>\s*/gi,'');
+  var lines=[];
+  text.split('\n').forEach(function(line){
+    var marker=line.match(KNOWLEDGE_BUILDOUT_LOOSE_MARKER);
+    if(!marker){lines.push(line);return;}
+    lines.push('==='+marker[1].toUpperCase().replace('UE','Ü')+'===');
+    if(marker[2].trim())lines.push(marker[2].trim());
+  });
+  return lines.join('\n');
+}
+
+// Without a DOKUMENT marker, a Markdown document (or "keine Änderungen") before the remaining blocks is the document.
+function ensureKnowledgeBuildoutDocumentMarker(text){
+  var lines=canonicalKnowledgeBuildoutMarkers(text).split('\n');
+  if(lines.some(function(line){return line==='===DOKUMENT===';}))return lines.join('\n');
+  var end=lines.findIndex(function(line){return /^===(ZUSAMMENFASSUNG|STATUS|RÜCKFRAGEN)===$/.test(line);});
+  if(end===-1)end=lines.length;
+  var start=-1;
+  for(var index=0;index<end&&start===-1;index++){
+    if(/^#{1,6}\s+\S/.test(lines[index])||KNOWLEDGE_BUILDOUT_NO_CHANGES.test(lines[index]))start=index;
+  }
+  if(start!==-1)lines.splice(start,0,'===DOKUMENT===');
+  return lines.join('\n');
+}
 
 // An answer is only complete once the closing STATUS and RÜCKFRAGEN blocks have arrived.
 function knowledgeBuildoutOutputComplete(text){
   var found={};
-  String(text||'').replace(/\r\n/g,'\n').split('\n').forEach(function(line){
+  canonicalKnowledgeBuildoutMarkers(text).split('\n').forEach(function(line){
     var marker=line.match(KNOWLEDGE_BUILDOUT_MARKER);
     if(marker)found[marker[1].toUpperCase().replace('UE','Ü')]=true;
   });
@@ -6512,7 +6552,7 @@ function knowledgeBuildoutContinuationBlock(received,part,maxBytes){
 
 // Keeps the complete sections of a response that hit the output limit, so they are saved instead of failing the step.
 function salvageKnowledgeBuildoutResult(raw){
-  var text=String(raw||'').replace(/\r\n/g,'\n');
+  var text=ensureKnowledgeBuildoutDocumentMarker(raw);
   var start=text.match(/^[ \t]*=+\s*DOKUMENT\s*=+[ \t]*$/im);
   if(!start)return null;
   var body=text.slice(start.index+start[0].length);
@@ -6533,15 +6573,20 @@ function salvageKnowledgeBuildoutResult(raw){
 function parseKnowledgeBuildoutResult(raw,options){
   var allowEmpty=!!(options&&options.allowEmpty);
   var sections={},current='';
-  String(raw||'').replace(/\r\n/g,'\n').split('\n').forEach(function(line){
+  var normalized=ensureKnowledgeBuildoutDocumentMarker(raw);
+  normalized.split('\n').forEach(function(line){
     var marker=line.trim().match(/^=+\s*(DOKUMENT|ZUSAMMENFASSUNG|STATUS|RÜCKFRAGEN|RUECKFRAGEN)\s*=+$/i);
     if(marker){current=marker[1].toUpperCase().replace('UE','Ü');sections[current]=[];return;}
     if(current)sections[current].push(line);
   });
   var text=function(key){return (sections[key]||[]).join('\n').trim();};
   var document=text('DOKUMENT').replace(/^```(?:markdown|md)?\s*\n/i,'').replace(/\n```\s*$/,'').trim();
-  if(!document&&!(allowEmpty&&Object.prototype.hasOwnProperty.call(sections,'DOKUMENT')))
-    throw new Error('Die KI hat kein Bereichsdokument im erwarteten Format geliefert.');
+  if(KNOWLEDGE_BUILDOUT_NO_CHANGES.test(document))document='';
+  if(!document&&!(allowEmpty&&Object.prototype.hasOwnProperty.call(sections,'DOKUMENT'))){
+    var start=normalized.replace(/\s+/g,' ').trim();
+    throw new Error('Die KI hat kein Bereichsdokument im erwarteten Format geliefert.'
+      +(start?' Antwortbeginn: „'+knowledgeUtf8Slice(start,160,false)+(knowledgeBytes(start)>160?' …':'')+'“':' Die Antwort war leer.'));
+  }
   var questions=(sections['RÜCKFRAGEN']||[]).map(function(line){return line.trim();}).filter(function(line){
     return /^[-*\d]/.test(line)&&!/^[-*]?\s*keine\.?$/i.test(line);
   }).map(function(line){
@@ -7954,7 +7999,8 @@ function openProjectKnowledgeEditor(projectId,options){
     var doc=findKnowledgeDocument(item.documentId);
     var stepDocument='';
     if(doc){try{stepDocument=decodeKnowledgeDataUrl(doc.dataUrl);}catch(_errDoc){stepDocument='';}}
-    var retryNote='\n\nHalte dich exakt an das Ausgabeformat mit ===DOKUMENT===, ===ZUSAMMENFASSUNG===, ===STATUS=== und ===RÜCKFRAGEN===.';
+    var retryNote='\n\nWICHTIG: Deine letzte Antwort hatte nicht das geforderte Format. Beginne die Antwort mit der Zeile ===DOKUMENT=== '
+      +'und schreibe danach die Zeilen ===ZUSAMMENFASSUNG===, ===STATUS=== und ===RÜCKFRAGEN=== jeweils allein auf eine eigene Zeile, ohne Fettdruck oder Codeblock.';
     var sources=[];
     var catalog=null,rawBatch=[],truncatedLabels=[],rawProcessed=0,rawRemaining=0;
     var built,promptOptions,visibleKeys=null;
@@ -7980,9 +8026,9 @@ function openProjectKnowledgeEditor(projectId,options){
         }
       }).then(function(raw){
         setBuildoutPhase('ai','done',label+' · '+String(raw||'').length.toLocaleString('de-DE')+' Zeichen erhalten');
-        return raw;
+        return canonicalKnowledgeBuildoutMarkers(raw);
       }).catch(function(error){
-        if(error&&(error.code==='AI_OUTPUT_TRUNCATED'||/abgeschnitten/i.test(String(error.message||''))))error.partialText=lastText;
+        if(error&&(error.code==='AI_OUTPUT_TRUNCATED'||/abgeschnitten/i.test(String(error.message||''))))error.partialText=canonicalKnowledgeBuildoutMarkers(lastText);
         throw error;
       });
     }
@@ -8006,14 +8052,14 @@ function openProjectKnowledgeEditor(projectId,options){
       }
       function request(){
         return askAi(prompt(),temperature,attempt,part,received.length).then(function(raw){
-          var text=part===1?String(raw||''):joinKnowledgeContinuation(received,raw);
+          var text=part===1?ensureKnowledgeBuildoutDocumentMarker(raw):joinKnowledgeContinuation(received,raw);
           if(knowledgeBuildoutOutputComplete(text)||!/^[ \t]*=+\s*DOKUMENT\s*=+[ \t]*$/im.test(text))return text;
           // Finished without the closing blocks: ask for the rest, but accept the answer when nothing new arrives.
           if(part>1&&text.length<=received.length)return text;
           return proceed(text,false);
         },function(error){
           if(typeof error.partialText!=='string')throw error;
-          var text=cutKnowledgeOutputAtLine(part===1?error.partialText:joinKnowledgeContinuation(received,cutKnowledgeOutputAtLine(error.partialText)));
+          var text=cutKnowledgeOutputAtLine(part===1?ensureKnowledgeBuildoutDocumentMarker(error.partialText):joinKnowledgeContinuation(received,cutKnowledgeOutputAtLine(error.partialText)));
           if(knowledgeBytes(text)<=knowledgeBytes(received))return giveUp(error);
           return proceed(text,true,error);
         });
@@ -9234,6 +9280,89 @@ function buildKnowledgeSections(snapshot,entries){
   return sections.concat(chunkKnowledgeRecords('Repository-Struktur',fileRecords,'Beschreibe die Dateien und ihre erkennbare Rolle. Dateiinhalte sind unbekannt.'));
 }
 
+var KNOWLEDGE_GENERATION_AREAS=['stack','structure','data','interfaces','setup','deploy'];
+var KNOWLEDGE_AREA_MAX_BYTES=8000;
+
+// Material for the buildout areas 2-7 from repository files, the file tree and app data. Every area becomes its own
+// "## <area title>" block in the raw file, which the knowledge buildout assigns directly to that area.
+function buildKnowledgeAreaSections(project,entries,files){
+  var materials={};
+  KNOWLEDGE_GENERATION_AREAS.forEach(function(id){materials[id]=[];});
+  function add(stepId,source,text){
+    if(String(text||'').trim())materials[stepId].push({source:String(source).slice(0,150),text:String(text).trim()});
+  }
+  var paths=(entries||[]).filter(function(entry){return entry.type==='blob'&&!isIgnoredRepoPath(entry.path);}).map(function(entry){return entry.path;});
+  var hosting=project.hosting||{};
+  add('deploy','App: Hosting',[['Live-URL',hosting.url],['Anbieter',hosting.provider],['Tarif',hosting.plan],['Umgebung',hosting.environment],
+    ['Server',hosting.server],['Region',hosting.region],['Plattform',hosting.runtime],['Domain',hosting.domain],['DNS-Anbieter',hosting.dnsProvider],
+    ['Zertifikat',hosting.certificateProvider]].filter(function(row){return row[1];}).map(function(row){return row[0]+': '+row[1];}).join('\n'));
+  add('setup','App: .env-Schlüssel (nur Namen)',parseEnvAssignments(ensureProjectInfoHub(project).envText).map(function(entry){return entry.key;}).join('\n'));
+  var extensions={};
+  paths.forEach(function(path){
+    var match=path.match(/\.([A-Za-z0-9]{1,8})$/);
+    if(match)extensions[match[1].toLowerCase()]=(extensions[match[1].toLowerCase()]||0)+1;
+  });
+  add('stack','Dateibaum: Dateitypen',Object.keys(extensions).sort(function(a,b){return extensions[b]-extensions[a]||a.localeCompare(b);})
+    .slice(0,12).map(function(ext){return '.'+ext+': '+extensions[ext]+' Datei(en)';}).join('\n'));
+  var dirs={};
+  paths.forEach(function(path){
+    var parts=path.split('/');
+    if(parts.length>1){var key=parts.slice(0,Math.min(2,parts.length-1)).join('/')+'/';dirs[key]=(dirs[key]||0)+1;}
+  });
+  add('structure','Dateibaum: Verzeichnisse',Object.keys(dirs).sort().slice(0,80).map(function(key){return key+' ('+dirs[key]+' Dateien)';}).join('\n'));
+  add('structure','Dateibaum: mögliche Einstiegspunkte',paths.filter(function(path){
+    return path.split('/').length<=2&&/(^|\/)(index|main|app|server|cli|manage|wsgi|asgi)\.[a-z]+$/i.test(path);
+  }).slice(0,20).join('\n'));
+  ['data','interfaces','deploy'].forEach(function(stepId){
+    add(stepId,'Dateibaum: relevante Pfade',paths.filter(function(path){return REPO_TREE_VIEWS[stepId].test(path);}).slice(0,120).join('\n'));
+  });
+  (files||[]).forEach(function(file){
+    var markdown=/\.(md|markdown|mdc|txt)$|cursorrules$|windsurfrules$/i.test(file.path);
+    var tagged=KNOWLEDGE_GENERATION_AREAS.filter(function(id){return (file.tags||[]).indexOf(id)!==-1;});
+    if(!markdown){tagged.forEach(function(id){add(id,file.path,redactKnowledgeSecrets(file.text));});return;}
+    splitKnowledgeSections(file.text).forEach(function(section){
+      var scores=KNOWLEDGE_GENERATION_AREAS.map(function(id){
+        return {id:id,score:knowledgeKeywordScore(section.heading,section.text,KNOWLEDGE_BUILDOUT_KEYWORDS[id]||[])};
+      });
+      var best=Math.max.apply(null,scores.map(function(entry){return entry.score;}));
+      scores.filter(function(entry){return entry.score>=3&&entry.score>=best*0.6;}).sort(function(a,b){return b.score-a.score;}).slice(0,2)
+        .forEach(function(entry){add(entry.id,file.path+(section.heading?' › '+section.heading:''),section.text);});
+    });
+  });
+  var sections=[];
+  KNOWLEDGE_GENERATION_AREAS.forEach(function(stepId){
+    var step=KNOWLEDGE_BUILDOUT_STEPS.find(function(item){return item.id===stepId;});
+    var records=[],used=0;
+    materials[stepId].some(function(material){
+      var text=trimKnowledgeToBytes(material.text,KNOWLEDGE_AREA_MAX_BYTES-used).text;
+      used+=knowledgeBytes(text);
+      var fragments=splitKnowledgeText(text,700);
+      fragments.forEach(function(fragment,index){
+        records.push({path:[stepId,material.source],part:index+1,total:fragments.length,text:fragment});
+      });
+      return used>=KNOWLEDGE_AREA_MAX_BYTES-200;
+    });
+    if(!records.length)return;
+    chunkKnowledgeRecords(step.title,records,'Bereich "'+step.title+'": Sammle nur belegte Fakten zu: '+step.checklist.join('; ')
+      +'. Kurze Stichpunkte mit Quelle (Pfad) in Klammern; Unbelegtes weglassen; keine Secret-Werte.').forEach(function(section){
+      section.area=stepId;
+      sections.push(section);
+    });
+  });
+  return sections;
+}
+
+// Headings inside an area block are demoted, so the block stays one section of the raw file for the buildout.
+function demoteKnowledgeAreaHeadings(text){
+  return String(text||'').replace(/^#{1,3}(?=\s)/gm,'####');
+}
+
+// Masks values of secret-like keys (KEY=value, key: value) before file contents are sent to the AI.
+function redactKnowledgeSecrets(text){
+  return String(text||'').replace(/^(\s*-?\s*["']?[\w.-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|private[_-]?key|credential|authorization|auth(?!or))[\w.-]*["']?\s*[:=]\s*)(?!\$\{\{)(\S.*)$/gim,
+    function(_match,prefix){return prefix+'***';});
+}
+
 function knowledgeCacheKey(prompt){
   return 'v2:'+knowledgeChecksum(prompt)+':'+prompt.length;
 }
@@ -9353,6 +9482,7 @@ function generateAiKnowledgeForProject(projectId){
   var actualModel='';
   var existingKnowledge='';
   var existingPath=aiState.filePath;
+  var repoFiles=[];
   return Promise.resolve().then(function(){
     openKnowledgeProgressDialog(project,run);
     updateKnowledgeProgress(projectId,'Start · Anbieter: '+provider+' · Kontext: 8192 Tokens · Antwortbudget: 4096 Tokens · Reserve: 1024 Tokens');
@@ -9375,12 +9505,22 @@ function generateAiKnowledgeForProject(projectId){
       delete snapshot.generatedAt;
       snapshot.github.recentCommits=commits.sort(function(a,b){return Date.parse(b.date)-Date.parse(a.date);}).slice(0,25);
       updateKnowledgeProgress(projectId,commits.length+' GitHub-Commits geladen; die 25 neuesten werden beruecksichtigt.');
+      return loadRepoKnowledgeFiles(project.github,tree,function(message){updateKnowledgeProgress(projectId,message);},run.controller.signal);
+    }).then(function(repo){
+      checkKnowledgeAbort(run);
+      repoFiles=repo.files;
+      updateKnowledgeProgress(projectId,repoFiles.length+' Wissens- und Konfigurationsdateien gelesen'+(repo.failed?', '+repo.failed+' nicht lesbar':'')
+        +' (README, Manifeste, Build/Deploy, CI, Dokumentation).');
       return tree;
     });
   }).then(function(tree){
-    var sections=buildKnowledgeSections(snapshot,tree.entries);
+    var areaSections=buildKnowledgeAreaSections(project,tree.entries,repoFiles);
+    var sections=buildKnowledgeSections(snapshot,tree.entries).concat(areaSections);
     run.total=sections.length;
-    updateKnowledgeProgress(projectId,sections.length+' kleine Chunks vorbereitet; '+tree.entries.length+' Repository-Eintraege.');
+    updateKnowledgeProgress(projectId,sections.length+' kleine Chunks vorbereitet; '+tree.entries.length+' Repository-Eintraege; '
+      +areaSections.length+' davon mit Fakten fuer den Wissensaufbau ('+KNOWLEDGE_GENERATION_AREAS.map(function(id){
+        return KNOWLEDGE_BUILDOUT_STEPS.find(function(step){return step.id===id;}).title;
+      }).join(', ')+').');
     var parts=[];
     var cache;
     var usedCache={};
@@ -9390,7 +9530,7 @@ function generateAiKnowledgeForProject(projectId){
       return (pending?parts.concat([pending]):parts).map(function(part){
         var heading=part.label===label?'':'## '+part.label+'\n\n';
         label=part.label;
-        return heading+part.text;
+        return heading+(part.area?demoteKnowledgeAreaHeadings(part.text):part.text);
       }).join('\n\n');
     }
     function processSection(section){
@@ -9402,7 +9542,7 @@ function generateAiKnowledgeForProject(projectId){
           usedCache[cacheKey]=cached;
           reused++;
           actualModel=cached.model||actualModel;
-          parts.push({label:section.label,text:cached.text});
+          parts.push({label:section.label,text:cached.text,area:section.area});
           run.completed++;
           updateKnowledgeProgress(projectId,'Abschnitt '+run.completed+' von '+run.total+' aus dem Server-Zwischenstand uebernommen.',formattedParts());
           return Promise.resolve();
@@ -9416,14 +9556,14 @@ function generateAiKnowledgeForProject(projectId){
           model:model,analysisOnly:true,knowledgePrompt:prompt,
           promptConfig:{temperature:0.2,maxTokens:4096,contextTokens:8192}
         },{provider:provider,signal:run.controller.signal,onProgress:function(text){
-          if(!run.controller.signal.aborted)updateKnowledgeProgress(projectId,null,formattedParts(text?{label:section.label,text:text}:null));
+          if(!run.controller.signal.aborted)updateKnowledgeProgress(projectId,null,formattedParts(text?{label:section.label,text:text,area:section.area}:null));
         }}).then(function(result){
           checkKnowledgeAbort(run);
           var text=String(result.markdown||'').trim();
           if(!text)throw new Error('Die KI hat einen leeren Abschnitt geliefert: '+section.label);
           actualModel=result.model||actualModel;
           usedCache[cacheKey]={text:text,model:actualModel};
-          parts.push({label:section.label,text:text});
+          parts.push({label:section.label,text:text,area:section.area});
           run.completed++;
           generated++;
           updateKnowledgeProgress(projectId,'Abschnitt '+run.completed+' von '+run.total+' fertig · Modell: '+actualModel,formattedParts());
@@ -9473,7 +9613,9 @@ function generateAiKnowledgeForProject(projectId){
       var markdown='# Projektwissen: '+getProjectTitle(project)+'\n\n'
         +'- Repository: '+project.github.url+'\n- Branch: '+tree.branch+'\n- Commit: '+tree.commit
         +'\n- Generiert: '+new Date().toISOString()+'\n- Anbieter: '+provider+'\n- Modell: '+actualModel
-        +'\n\n> Grundlage: Dashboard-Projektkontext und GitHub-Dateibaum. Dateiinhalte, Abhaengigkeiten und Implementierungsdetails wurden nicht gelesen; Aussagen dazu sind zu verifizieren.\n\n'
+        +'\n\n> Grundlage: Dashboard-Projektkontext und GitHub-Dateibaum'+(repoFiles.length?' sowie '+repoFiles.length+' Wissens- und Konfigurationsdateien ('
+          +repoFiles.map(function(file){return file.path;}).join(', ')+'). Andere ':'. ')
+          +'Dateiinhalte, Abhaengigkeiten und Implementierungsdetails wurden nicht gelesen; Aussagen dazu sind zu verifizieren.\n\n'
         +formattedParts()+'\n\n## Vollstaendiger Repository-Dateibaum\n\n'
         +tree.entries.map(function(entry){return '- '+JSON.stringify(entry.path)+' ('+entry.type+')';}).join('\n')+'\n';
       markdown=mergeKnowledgeDocument(existingKnowledge,markdown);

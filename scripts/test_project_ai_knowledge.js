@@ -137,6 +137,48 @@ for (const provider of ['ollama','claude','openai']) {
   });
 }
 
+test('Projektwissen KI erzeugen liefert dem Wissensaufbau belegte Fakten für die Bereiche 2 bis 7',async()=>{
+  const files={
+    'README.md':'# Demo\n\n## Installation\nnpm install und npm start; Konfiguration über .env\n\n## Architektur\nExpress-Server mit SQLite-Datenbank',
+    'package.json':JSON.stringify({name:'demo',author:'Max',dependencies:{express:'^4.19.0','better-sqlite3':'^9.0.0'},scripts:{start:'node server.js'}},null,2),
+    'docker-compose.yml':'services:\n  db:\n    environment:\n      POSTGRES_PASSWORD: supergeheim\n',
+    '.github/workflows/deploy.yml':'name: Deploy\non: push\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n'
+  };
+  const tree={tree:[...Object.keys(files),'server.js','src/api/routes.js','migrations/001_init.sql'].map(path=>({path,type:'blob',size:200})),truncated:false};
+  const h=harness('ollama',tree);
+  h.window.testOverrides.fetchGitHubJson=async url=>{
+    if(url.includes('/commits/'))return {sha:'commit-123',commit:{tree:{sha:'tree-123'}}};
+    const match=url.match(/\/contents\/(.+)\?ref=/);
+    if(match)return {encoding:'base64',content:Buffer.from(files[match[1].split('/').map(decodeURIComponent).join('/')],'utf8').toString('base64')};
+    return tree;
+  };
+  h.window.LocalOllama.generate=async(path,payload)=>{
+    h.requests.push(payload.knowledgePrompt);
+    const area=payload.knowledgePrompt.match(/Bereich "([^"]+)"/);
+    return {markdown:area?'### '+area[1]+' Fakten\n- belegt ('+h.requests.length+')':'Kontext '+h.requests.length,model:'m'};
+  };
+  await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  assert(h.requests.every(prompt=>new TextEncoder().encode(prompt).length+4096+1024<=8192));
+  assert(h.requests.every(prompt=>!/supergeheim/.test(prompt)));
+  assert(h.requests.some(prompt=>/POSTGRES_PASSWORD: \*\*\*/.test(prompt)));
+  assert(h.requests.some(prompt=>/Bereich "Datenmodell & Speicherung"[^]*migrations\/001_init\.sql/.test(prompt)));
+  assert(h.requests.some(prompt=>/Bereich "Schnittstellen & Integrationen"[^]*src\/api\/routes\.js/.test(prompt)));
+  assert(h.requests.some(prompt=>/Bereich "Architektur & Tech-Stack"[^]*better-sqlite3/.test(prompt)));
+  assert(h.requests.some(prompt=>/Bereich "Setup, Build & Konfiguration"[^]*npm install/.test(prompt)));
+  const markdown=h.saved[0].payload.markdown;
+  assert.match(markdown,/Wissens- und Konfigurationsdateien \(README\.md, package\.json/);
+  const {chunks,pending,ensure,steps}=h.window.testBuildout;
+  const open=pending(ensure({}),chunks(markdown));
+  for(const id of ['stack','structure','data','interfaces','setup','deploy']){
+    const title=steps.find(step=>step.id===id).title;
+    assert.match(markdown,new RegExp('## '+title.replace(/[&,]/g,m=>'\\'+m)+'\\n\\n#### '+title.replace(/[&,]/g,m=>'\\'+m)+' Fakten'));
+    assert(open[id].some(chunk=>chunk.heading===title),id);
+  }
+  chunks(markdown).filter(chunk=>steps.some(step=>step.title===chunk.heading)).forEach(chunk=>{
+    assert.deepEqual(Array.from(chunk.steps),[steps.find(step=>step.title===chunk.heading).id]);
+  });
+});
+
 test('ein unvollstaendiger GitHub-Dateibaum wird nicht als vollstaendig gespeichert',async()=>{
   const h=harness('openai',{tree:[],truncated:true});
   await assert.rejects(h.window.ProjectsModule.generateAiKnowledgeForProject('p1'),/unvollstaendigen Repository-Dateibaum/);
@@ -170,14 +212,14 @@ test('nur geaenderte Abschnitte werden nach einem neuen Commit erneut verarbeite
     ?{sha,commit:{tree:{sha:'tree-123'}}}:{tree:[{path:'app.js',type:'blob'}]};
   await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
   const firstCalls=h.requests.length;
-  assert.equal(firstCalls,2);
+  assert.equal(firstCalls,4);
   title='Neuer Stand';
   sha='two';
   await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
   assert.equal(h.requests.length,firstCalls+1);
-  assert.match(h.saved[1].payload.markdown,/Dokumentierter Abschnitt 3/);
+  assert.match(h.saved[1].payload.markdown,/Dokumentierter Abschnitt 5/);
   assert.match(h.saved[1].payload.markdown,/Dokumentierter Abschnitt 2/);
-  assert.equal(Object.keys(h.drafts.at(-1).items).length,2);
+  assert.equal(Object.keys(h.drafts.at(-1).items).length,4);
 });
 
 test('ein anderes Cloud-Modell verwendet keine Abschnitte des vorherigen Modells',async()=>{
@@ -328,7 +370,7 @@ test('Fortschritt und vorhandene Abschnitte bleiben waehrend langer KI-Anfragen 
   h.elements['knowledge-preview-p1'].scrollHeight=200;
   h.window.testRuns.p1.startedAt=Date.now()-31000;
   h.tick();
-  assert.match(h.elements['knowledge-progress-p1'].textContent,/Abschnitt 1 von 2.*31 Sekunden/);
+  assert.match(h.elements['knowledge-progress-p1'].textContent,/Abschnitt 1 von 4.*31 Sekunden/);
   progress('Live <code>');
   assert.match(preview.textContent,/Live <code>/);
   assert.equal(preview.scrollTop,400);
@@ -350,6 +392,10 @@ test('Fortschritt und vorhandene Abschnitte bleiben waehrend langer KI-Anfragen 
   preview.scrollHeight=800;
   body.scrollHeight=900;
   finish({markdown:'Zweiter Abschnitt',model:'test'});
+  for(const text of ['Architektur-Fakt','Struktur-Fakt']){
+    await new Promise(resolve=>setImmediate(resolve));
+    finish({markdown:text,model:'test'});
+  }
   await pending;
   assert.equal(preview.textContent,h.saved[0].payload.markdown);
   assert.match(preview.textContent,/Erster Abschnitt <code>[\s\S]*Zweiter Abschnitt/);
@@ -400,7 +446,7 @@ for(const code of ['AI_OUTPUT_TRUNCATED','AI_CONTEXT_LIMIT']){
       return {markdown:'Erfolg '+calls,model:'test'};
     };
     await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
-    assert.equal(calls,4);
+    assert.equal(calls,6);
     assert.match(h.dialogs[0].querySelector('[data-run-log]').textContent,/halbiert/);
     assert.match(h.saved[0].payload.markdown,/Erfolg 2/);
     assert.match(h.saved[0].payload.markdown,/Erfolg 3/);
@@ -958,7 +1004,22 @@ test('Wissensaufbau liest das Antwortformat robust und erkennt Rückfragen',()=>
   assert.equal(result.complete,false);
   assert.equal(parse('===DOKUMENT===\n# A\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine').complete,true);
   assert.equal(parse('===DOKUMENT===\n# A\n===STATUS===\nunvollständig\n===RUECKFRAGEN===\nkeine').complete,false);
-  assert.throws(()=>parse('Nur Freitext'),/kein Bereichsdokument/);
+  assert.throws(()=>parse('Nur Freitext'),/kein Bereichsdokument im erwarteten Format geliefert\. Antwortbeginn: „Nur Freitext“/);
+});
+
+test('Wissensaufbau akzeptiert abweichende Markierungen, fehlende DOKUMENT-Zeile und "keine Änderungen"',()=>{
+  const {parse}=harness('ollama',{tree:[]}).window.testBuildout;
+  const bold=parse('**===DOKUMENT===**\n# Ziel\n\n## Zweck\nApp\n## ===ZUSAMMENFASSUNG===\nKlar.\n=== STATUS: === vollständig\n**=== Rückfragen ===**\nkeine');
+  assert.equal(bold.document,'# Ziel\n\n## Zweck\nApp');
+  assert.equal(bold.summary,'Klar.');
+  assert.equal(bold.complete,true);
+  const unmarked=parse('<think>Format ===DOKUMENT=== überlegen</think>\nHier ist das Dokument:\n\n# Ziel\n\n## Zweck\nApp\n\n===ZUSAMMENFASSUNG===\nOk.\n===STATUS===\nunvollständig\n===RÜCKFRAGEN===\n- Wer nutzt es? | fehlt');
+  assert.equal(unmarked.document,'# Ziel\n\n## Zweck\nApp');
+  assert.equal(unmarked.questions.length,1);
+  assert.equal(parse('```markdown\n# Ziel\n\n## Zweck\nNur Markdown\n```').document,'# Ziel\n\n## Zweck\nNur Markdown');
+  assert.equal(parse('Keine Änderungen.\n===ZUSAMMENFASSUNG===\nUnverändert.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine',{allowEmpty:true}).document,'');
+  assert.throws(()=>parse('keine Änderungen'),/kein Bereichsdokument/);
+  assert.equal(parse('===DOKUMENT===\n## Status\nIn Arbeit\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine').document,'## Status\nIn Arbeit');
 });
 
 test('Wissensaufbau hält das Kontextbudget ein und überträgt Antworten, aber keine Secrets',()=>{
@@ -1112,6 +1173,32 @@ test('Wissensaufbau arbeitet die Rohdatei beim ersten Durchlauf vollständig ein
   assert.match(prompts.at(-1),/Aktueller Bereich \(8\/10\)[^]*\[Neu in der Rohdatei\]\n## Tests\nnpm test mit Jest/);
   assert.match(assign.innerHTML,/Vorhandenes Wissen zuordnen/);
   assert.match(dialog.querySelector('[data-buildout-sources]').innerHTML,/vollständig eingearbeitet/);
+});
+
+test('Wissensaufbau speichert Antworten mit abweichenden Markierungen ohne Wiederholung oder Fortsetzung',async()=>{
+  const h=harness('ollama',{tree:[]});
+  delete h.project.github;
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen');
+  let id=0;
+  h.window.DataLayer.generateId=()=> 'doc-'+(++id);
+  const prompts=[];
+  h.window.LocalOllama.generate=async(path,payload)=>{
+    prompts.push(payload.knowledgePrompt);
+    return {markdown:'Gern, hier das Ergebnis:\n\n# Projektziel & Umfang\n\n## Zweck\nPlanung\n\n**===ZUSAMMENFASSUNG===**\nZweck beschrieben.\n### === STATUS ===\nvollständig\n**===RÜCKFRAGEN===**\nkeine'};
+  };
+  const flush=async()=>{for(let i=0;i<80;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-run':null})}});
+  await flush();
+  assert.equal(prompts.length,1);
+  const goal=h.project.aiKnowledge.buildout.steps.goal;
+  assert.equal(goal.status,'done');
+  assert.equal(goal.summary,'Zweck beschrieben.');
+  assert.equal(h.documentHistory.filter(entry=>entry.name==='Wissensbasis-01-Projektziel-und-Umfang.md').at(-1).markdown,'# Projektziel & Umfang\n\n## Zweck\nPlanung');
 });
 
 test('Wissensaufbau übernimmt nur vollständige Abschnitte, wenn die Fortsetzung keinen Fortschritt bringt',async()=>{
