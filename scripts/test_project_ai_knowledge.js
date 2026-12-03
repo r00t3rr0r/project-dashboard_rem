@@ -93,7 +93,8 @@ function harness(provider, tree) {
      window.testCollectKnowledgeContextSources=collectKnowledgeContextSources;
      window.testHandleInfoHubAction=handleInfoHubAction;
      window.testBuildout={parse:parseKnowledgeBuildoutResult,prompt:buildKnowledgeBuildoutPrompt,ensure:ensureKnowledgeBuildout,steps:KNOWLEDGE_BUILDOUT_STEPS,
-       catalog:buildKnowledgeBuildoutCatalog,select:selectKnowledgeBuildoutSources,repoFiles:selectRepoKnowledgeFiles,loadRepo:loadRepoKnowledge,merge:mergeKnowledgeSections,join:joinKnowledgeContinuation,codeAnswer:parseKnowledgeCodeAnswer};
+       catalog:buildKnowledgeBuildoutCatalog,select:selectKnowledgeBuildoutSources,repoFiles:selectRepoKnowledgeFiles,loadRepo:loadRepoKnowledge,merge:mergeKnowledgeSections,join:joinKnowledgeContinuation,codeAnswer:parseKnowledgeCodeAnswer,
+       chunks:rawKnowledgeChunks,pending:pendingRawKnowledge};
      window[NAMESPACE]={`
   );
   const sandbox={window,document,URL,URLSearchParams,Date,console,TextEncoder,TextDecoder,atob,AbortController,
@@ -973,9 +974,9 @@ test('Wissensaufbau hält das Kontextbudget ein und überträgt Antworten, aber 
   assert.match(built.prompt,/Eventagenturen/);
   assert.match(built.prompt,/# Projektziel\nAlt/);
   assert.match(built.prompt,/Node\.js mit SQLite/);
-  assert.match(built.prompt,/Quelle: Rohprojektwissen › Projektziel und Zweck/);
+  assert.match(built.prompt,/Quelle: Rohprojektwissen › Projektziel und Zweck \(Teil 1\/\d+\)/);
   assert.match(built.prompt,/===RÜCKFRAGEN===/);
-  assert.deepEqual(Array.from(built.truncated),['Quelle: Rohprojektwissen › Projektziel und Zweck']);
+  assert.deepEqual(Array.from(built.truncated),[]);
   assert.doesNotMatch(built.prompt,/geheim/);
 });
 
@@ -1037,6 +1038,80 @@ test('Verbesserungsdurchlauf schließt Lücken, ergänzt Querverweise und behäl
   assert.equal(buildout.steps.goal.refineRounds,1);
   assert.equal(buildout.steps.goal.status,'done');
   assert.match(h.documentHistory.filter(entry=>entry.name==='Wissensbasis-00-Index.md').at(-1).markdown,/Verbesserungsdurchläufe: 1/);
+});
+
+test('Rohdatei wird vollständig in begrenzte Abschnitte zerlegt, Bereichen zugeordnet und Änderungen werden erkannt',()=>{
+  const {chunks,pending,ensure}=harness('ollama',{tree:[]}).window.testBuildout;
+  const raw='Einleitung ohne Stichwort\n\n## API-Endpunkte\nGET /api/items liefert alle Einträge\n\n## Deployment\nDeploy per Docker auf Hetzner\n\n## Notizen\n'
+    +'Zeile mit Inhalt\n'.repeat(120)+'\n## Langtext\n'+'ä'.repeat(3000);
+  const list=chunks(raw);
+  assert(list.every(chunk=>chunk.steps.length>=1));
+  assert(list.every(chunk=>new TextEncoder().encode(chunk.text).length<=900));
+  assert(list.find(chunk=>chunk.heading==='API-Endpunkte').steps.includes('interfaces'));
+  assert(list.find(chunk=>chunk.heading==='Deployment').steps.includes('deploy'));
+  assert.deepEqual(Array.from(list.find(chunk=>!chunk.heading).steps),['goal']);
+  const notes=list.filter(chunk=>chunk.heading==='Notizen');
+  assert(notes.length>1);
+  assert.match(notes[1].text,/^## Notizen \(Teil 2\/\d+\)\n/);
+  assert.equal(notes.map(chunk=>chunk.text.split('\n').filter(line=>line==='Zeile mit Inhalt').length).reduce((a,b)=>a+b),120);
+  assert.equal(list.filter(chunk=>chunk.heading==='Langtext').map(chunk=>chunk.text.replace(/^## Langtext.*\n/,'')).join(''),'ä'.repeat(3000));
+  const buildout=ensure({});
+  assert(Object.values(pending(buildout,list)).every(items=>items.every(chunk=>chunk.change==='new')));
+  list.forEach(chunk=>chunk.steps.forEach(stepId=>{buildout.steps[stepId].rawSeen[chunk.key]=chunk.hash;}));
+  assert(Object.values(pending(buildout,chunks(raw))).every(items=>!items.length));
+  const open=pending(buildout,chunks(raw.replace('Hetzner','Hetzner Cloud')+'\n\n## Tests\nnpm test mit Jest'));
+  assert.deepEqual(Array.from(open.deploy,chunk=>chunk.change),['changed']);
+  assert.deepEqual(Array.from(open.quality,chunk=>chunk.change),['new']);
+  assert.equal(open.interfaces.length,0);
+});
+
+test('Wissensaufbau arbeitet die Rohdatei beim ersten Durchlauf vollständig ein und übernimmt später nur neue Inhalte',async()=>{
+  const h=harness('ollama',{tree:[]});
+  delete h.project.github;
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  const raw='## API-Endpunkte\nGET /api/items liefert alle Einträge\n\n## Projektziel\n'+'Zweck der App für Eventagenturen.\n'.repeat(60)
+    +'\n## Deployment\nDeploy per Docker auf Hetzner';
+  h.setKnowledge(raw);
+  const goalChunks=h.window.testBuildout.chunks(raw).filter(chunk=>chunk.steps.includes('goal')).length;
+  assert(goalChunks>1);
+  let id=0;
+  h.window.DataLayer.generateId=()=> 'doc-'+(++id);
+  const prompts=[];
+  h.window.LocalOllama.generate=async(path,payload)=>{
+    prompts.push(payload.knowledgePrompt);
+    const title=payload.knowledgePrompt.match(/Aktueller Bereich \(\d+\/10\): ([^–]+) –/)[1].trim();
+    return {markdown:'===DOKUMENT===\n# '+title+'\n\n## Stand\nLauf '+prompts.length+'\n===ZUSAMMENFASSUNG===\nOk.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'};
+  };
+  const flush=async()=>{for(let i=0;i<200;i++)await new Promise(resolve=>setImmediate(resolve));};
+  const open=async()=>{h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});await flush();return h.dialogs.at(-1);};
+  const click=(dialog,action)=>dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?action:null})}});
+  let dialog=await open();
+  click(dialog,'buildout-assign');
+  await flush();
+  const firstPass=prompts.length;
+  const goalRuns=prompts.filter(prompt=>/Aktueller Bereich \(1\/10\)/.test(prompt)).length;
+  assert(goalRuns>1&&goalRuns<=goalChunks);
+  assert.equal(firstPass,9+goalRuns);
+  assert(prompts.every(prompt=>new TextEncoder().encode(prompt).length<=5120));
+  assert.match(prompts.find(prompt=>/Aktueller Bereich \(5\/10\)/.test(prompt)),/\[Neu in der Rohdatei\]\n## API-Endpunkte\nGET \/api\/items/);
+  const buildout=h.project.aiKnowledge.buildout;
+  assert.equal(Object.keys(buildout.steps.goal.rawSeen).length,goalChunks);
+  assert.match(dialog.querySelector('[data-buildout-sources]').innerHTML,/vollständig eingearbeitet/);
+  dialog.close();
+
+  h.setKnowledge(raw.replace('Hetzner','Hetzner Cloud')+'\n\n## Tests\nnpm test mit Jest');
+  dialog=await open();
+  const assign=dialog.querySelector('[data-knowledge-editor-action="buildout-assign"]');
+  assert.match(assign.innerHTML,/Neue Rohdaten einarbeiten \(2\)/);
+  assert.match(dialog.querySelector('[data-buildout-sources]').innerHTML,/2 neu\/geändert, noch nicht eingearbeitet/);
+  click(dialog,'buildout-assign');
+  await flush();
+  assert.equal(prompts.length,firstPass+2);
+  assert.match(prompts.at(-2),/Aktueller Bereich \(7\/10\)[^]*\[Geändert in der Rohdatei\]\n## Deployment\nDeploy per Docker auf Hetzner Cloud/);
+  assert.match(prompts.at(-2),/gilt die Rohdatei/);
+  assert.match(prompts.at(-1),/Aktueller Bereich \(8\/10\)[^]*\[Neu in der Rohdatei\]\n## Tests\nnpm test mit Jest/);
+  assert.match(assign.innerHTML,/Vorhandenes Wissen zuordnen/);
+  assert.match(dialog.querySelector('[data-buildout-sources]').innerHTML,/vollständig eingearbeitet/);
 });
 
 test('Wissensaufbau übernimmt nur vollständige Abschnitte, wenn die Fortsetzung keinen Fortschritt bringt',async()=>{
