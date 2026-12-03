@@ -84,7 +84,7 @@ Alle folgenden Schlüssel speichern **JSON-encoded Arrays** (`[]`). Der Default-
 | `infoHub`      | `object` | Lokale Wissensobjekte (Links, Notizen, Attachments, Secrets, `.env`) |
 | `meetingProtocol` | `object` | Meeting-Protokoll-Metadaten: `status` (`open` \| `closed`), `closedAt`, `updatedAt` |
 | `aiKnowledge`  | `object` | Status/Metadaten für lokale KI-Aufbereitung via Ollama |
-| `aiKnowledge.buildout` | `object` | Fortschritt des Wissensaufbaus: `steps.<bereich>` (`status` open/in-progress/questions/done, `documentId`, `fileName`, `summary`, `questions[]`, `answers[]`, `sources[]` (zugeordnete Quellen), `rawSeen` (eingearbeitete Rohdatei-Abschnitte: Schlüssel → Inhalts-Prüfsumme), `rounds`, `updatedAt`), `currentStep`, `indexDocumentId`, `log[]` (max. 30) |
+| `aiKnowledge.buildout` | `object` | Fortschritt des Wissensaufbaus: `steps.<bereich>` (`status` open/in-progress/questions/done, `documentId`, `fileName`, `summary`, `questions[]`, `answers[]`, `sources[]` (zugeordnete Quellen), `rawSeen` (eingearbeitete Rohdatei-Abschnitte: Schlüssel → Inhalts-Prüfsumme), `rounds`, `updatedAt`), `currentStep`, `indexDocumentId`, `rawScan` (letzte vollständige Durchsuchung der Rohdatei nach „Projektwissen KI erzeugen“: `scannedAt`, `sections`, `facts`, `areas`, `pending`, `steps.<bereich>` mit `sections`, `facts`, `pending`, `changed`), `log[]` (max. 30) |
 | `blocked`      | `boolean` | Kennzeichnet aktiven Projekt-Blocker |
 | `blockedReason`| `string` | Aktueller Blocker-Grund |
 | `blockedAt`    | `string` | Startzeit des aktiven Blockers (ISO-8601) |

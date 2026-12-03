@@ -5978,19 +5978,88 @@ var KNOWLEDGE_RAW_CHUNK_BYTES=800;
 var KNOWLEDGE_RAW_NEW_NOTE='[Neu in der Rohdatei]';
 var KNOWLEDGE_RAW_CHANGED_NOTE='[Geändert in der Rohdatei]';
 
-// Every raw chunk goes to its best matching areas (at most 3); a heading equal to an area title (as written by
-// "Projektwissen KI erzeugen") assigns it to that area only; chunks without any match land in "Projektziel & Umfang".
-function assignRawKnowledgeChunk(heading,text){
+var KNOWLEDGE_CHECKLIST_GENERIC=['schritt','ablauf','wieder','arbeit','wichtig','zwisch','welche','finden','werden','aktuel','lokale','offene','bekann','nächst','wissen','projek'];
+var knowledgeStepTermsCache=null;
+
+// Search terms per buildout area: its keywords plus word stems of its checklist items. Stems that are too general or
+// already a keyword of another area (e.g. "Aufgabe" for the roadmap) are left out, so they cannot pull facts away.
+function knowledgeStepTerms(){
+  if(knowledgeStepTermsCache)return knowledgeStepTermsCache;
+  knowledgeStepTermsCache={};
+  KNOWLEDGE_BUILDOUT_STEPS.forEach(function(step){
+    var terms=(KNOWLEDGE_BUILDOUT_KEYWORDS[step.id]||[]).slice();
+    step.checklist.join(' ').toLowerCase().split(/[^a-zäöüß]+/).forEach(function(word){
+      var stem=word.slice(0,6);
+      var related=function(term){return term.indexOf(stem)===0||stem.indexOf(term)===0;};
+      var foreign=KNOWLEDGE_BUILDOUT_STEPS.some(function(other){return other!==step&&(KNOWLEDGE_BUILDOUT_KEYWORDS[other.id]||[]).some(related);});
+      if(word.length>=6&&KNOWLEDGE_CHECKLIST_GENERIC.indexOf(stem)===-1&&!foreign&&!terms.some(related))terms.push(stem);
+    });
+    knowledgeStepTermsCache[step.id]=terms;
+  });
+  return knowledgeStepTermsCache;
+}
+
+function knowledgeTermHits(text,terms){
+  var value=' '+String(text||'').toLowerCase()+' ';
+  return terms.filter(function(term){return value.indexOf(term)!==-1;}).length;
+}
+
+// Systematic assignment of a raw chunk: every fact line is checked against all areas (keywords, checklist terms and
+// the heading as context) and counts for the areas it matches best. A chunk belongs to an area that is the clear best
+// match of at least one line or has at least two facts (at most 4), so a single shared side mention does not pull it
+// into an area. A heading equal to an area title (as written by "Projektwissen KI erzeugen") assigns it to that area
+// only; chunks without any match land in "Projektziel & Umfang". Returns the areas and the number of facts per area.
+function classifyRawKnowledgeChunk(heading,text){
+  var first=KNOWLEDGE_BUILDOUT_STEPS[0].id;
+  var lines=[],fence=false;
+  String(text||'').split('\n').forEach(function(line){
+    if(/^\s*(```|~~~)/.test(line)){fence=!fence;return;}
+    if(fence||!line.trim()||/^#{1,6}\s/.test(line))return;
+    if(knowledgeFact(line).size>=2)lines.push(line);
+  });
   var title=String(heading||'').replace(/\s*\(Teil \d+\/\d+\)\s*$/,'').trim().toLowerCase();
   var titled=KNOWLEDGE_BUILDOUT_STEPS.find(function(step){return step.title.toLowerCase()===title;});
-  if(titled)return [titled.id];
-  var scores=KNOWLEDGE_BUILDOUT_STEPS.map(function(step){
-    return {id:step.id,score:knowledgeKeywordScore(heading,text,KNOWLEDGE_BUILDOUT_KEYWORDS[step.id]||[])};
+  var facts={};
+  if(titled){facts[titled.id]=lines.length;return {steps:[titled.id],facts:facts};}
+  var terms=knowledgeStepTerms();
+  var headingHits={},primary={};
+  KNOWLEDGE_BUILDOUT_STEPS.forEach(function(step){headingHits[step.id]=knowledgeTermHits(heading,terms[step.id]);});
+  lines.forEach(function(line){
+    var scores=KNOWLEDGE_BUILDOUT_STEPS.map(function(step){
+      return {id:step.id,score:knowledgeTermHits(line,terms[step.id])+headingHits[step.id]};
+    });
+    var best=Math.max.apply(null,scores.map(function(entry){return entry.score;}));
+    if(!best)return;
+    var matched=scores.filter(function(entry){return entry.score>=Math.max(1,best*0.6);});
+    matched.forEach(function(entry){facts[entry.id]=(facts[entry.id]||0)+1;});
+    var leaders=matched.filter(function(entry){return entry.score===best;});
+    if(leaders.length===1)primary[leaders[0].id]=(primary[leaders[0].id]||0)+1;
   });
-  var best=Math.max.apply(null,scores.map(function(entry){return entry.score;}));
-  if(!best)return [KNOWLEDGE_BUILDOUT_STEPS[0].id];
-  return scores.filter(function(entry){return entry.score===best||entry.score>=Math.max(2,best*0.6);})
-    .sort(function(a,b){return b.score-a.score;}).slice(0,3).map(function(entry){return entry.id;});
+  var ranked=Object.keys(facts).sort(function(a,b){return facts[b]-facts[a];});
+  if(!ranked.length){facts[first]=lines.length;return {steps:[first],facts:facts};}
+  var steps=ranked.filter(function(id){return primary[id]||facts[id]>=2;}).slice(0,4);
+  if(!steps.length)steps=ranked.filter(function(id){return facts[id]===facts[ranked[0]];}).slice(0,4);
+  Object.keys(facts).forEach(function(id){if(steps.indexOf(id)===-1)delete facts[id];});
+  return {steps:steps,facts:facts};
+}
+
+// Complete search of the raw file for the knowledge buildout: per area the assigned sections and facts and how many
+// of them are new or changed since the area last processed them.
+function scanRawKnowledgeForBuildout(markdown,buildout){
+  var chunks=rawKnowledgeChunks(markdown);
+  var pending=pendingRawKnowledge(buildout,chunks);
+  var steps={};
+  KNOWLEDGE_BUILDOUT_STEPS.forEach(function(step){
+    steps[step.id]={sections:0,facts:0,pending:pending[step.id].length,
+      changed:pending[step.id].filter(function(chunk){return chunk.change==='changed';}).length};
+  });
+  var facts=0;
+  chunks.forEach(function(chunk){
+    chunk.steps.forEach(function(id){steps[id].sections+=1;steps[id].facts+=chunk.facts[id]||0;});
+    facts+=Object.keys(chunk.facts).reduce(function(max,id){return Math.max(max,chunk.facts[id]);},0);
+  });
+  return {scannedAt:new Date().toISOString(),sections:chunks.length,facts:facts,pending:countPendingRawKnowledge(pending),
+    areas:KNOWLEDGE_BUILDOUT_STEPS.filter(function(step){return steps[step.id].sections;}).length,steps:steps};
 }
 
 // Splits the raw project knowledge into bounded chunks with stable keys and content hashes, so new or changed
@@ -6026,8 +6095,9 @@ function rawKnowledgeChunks(markdown){
     parts.forEach(function(part,index){
       var suffix=parts.length>1?' (Teil '+(index+1)+'/'+parts.length+')':'';
       var text=index&&section.heading?'## '+section.heading+suffix+'\n'+part:part;
+      var assigned=classifyRawKnowledgeChunk(section.heading,text);
       chunks.push({key:key+(index?':'+(index+1):''),hash:knowledgeChecksum(part),heading:section.heading,text:text,
-        label:'Rohprojektwissen'+(section.heading?' › '+section.heading:'')+suffix,steps:assignRawKnowledgeChunk(section.heading,text)});
+        label:'Rohprojektwissen'+(section.heading?' › '+section.heading:'')+suffix,steps:assigned.steps,facts:assigned.facts});
     });
   });
   return chunks;
@@ -7909,11 +7979,13 @@ function openProjectKnowledgeEditor(projectId,options){
     var catalog=currentBuildoutCatalog();
     var labels=item.sources.length?item.sources:selectKnowledgeBuildoutSources(catalog,step.id,buildoutSourceLimit()).map(function(source){return source.label;});
     var rawPending=pendingRawKnowledge(state.buildout,catalog.raw)[step.id];
-    var rawAssigned=catalog.raw.filter(function(chunk){return chunk.steps.indexOf(step.id)!==-1;}).length;
+    var assignedChunks=catalog.raw.filter(function(chunk){return chunk.steps.indexOf(step.id)!==-1;});
+    var rawAssigned=assignedChunks.length;
+    var rawFacts=assignedChunks.reduce(function(sum,chunk){return sum+(chunk.facts[step.id]||0);},0);
     return '<div class="kw-buildout-source-list"><span class="kw-hint">'+(item.sources.length?'Zuletzt zugeordnete Quellen':'Automatisch zugeordnete Quellen')+':</span>'
       +(labels.length?labels.map(function(label){return '<span class="infohub-badge" title="'+infohubAttr(label)+'">'+escapeHtml(label)+'</span>';}).join('')
         :'<span class="kw-hint">Keine passenden Quellen gefunden – die KI stellt Rückfragen.</span>')+'</div>'
-      +(rawAssigned?'<p class="kw-hint" data-buildout-raw-status>Rohdatei: '+rawAssigned+' Abschnitt(e) diesem Bereich zugeordnet · '
+      +(rawAssigned?'<p class="kw-hint" data-buildout-raw-status>Rohdatei: '+rawAssigned+' Abschnitt(e) mit '+rawFacts+' Fakt(en) diesem Bereich zugeordnet · '
         +(rawPending.length?rawPending.length+' neu/geändert – werden beim nächsten Lauf eingearbeitet':'alle eingearbeitet')+'</p>':'');
   }
   function renderBuildout(){
@@ -8579,8 +8651,10 @@ function openProjectKnowledgeEditor(projectId,options){
       :(!repo?'Wird beim ersten Schritt eingelesen':(repo.error?'Fehler: '+repo.error
         :stats.repoFiles+' Dateien · '+stats.repoPaths+' Pfade ('+repo.branch+')'+(repo.failed?' · '+repo.failed+' nicht lesbar':'')));
     var rawOpen=countPendingRawKnowledge(pendingRawKnowledge(state.buildout,catalog.raw));
+    var scan=state.buildout.rawScan;
     var rawText=!state.rawReady?'Nicht geladen':(stats.rawSections?stats.rawSections+' Abschnitt(e) · '
-      +(rawOpen?rawOpen+' neu/geändert, noch nicht eingearbeitet':'vollständig eingearbeitet'):'Leer');
+      +(rawOpen?rawOpen+' neu/geändert, noch nicht eingearbeitet':'vollständig eingearbeitet')
+      +(scan&&scan.scannedAt?' · zuletzt vollständig durchsucht '+formatDateTime(scan.scannedAt)+' ('+scan.facts+' Fakten in '+scan.areas+' Phasen)':''):'Leer');
     return [
       ['description','Rohprojektwissen',rawText],
       ['auto_awesome','KI-Dokumente & Anhänge',stats.documents+' Datei(en)'],
@@ -9399,7 +9473,8 @@ var KNOWLEDGE_RUN_STEPS=[
   {id:'commits',short:'Commits',title:'GitHub-Commits laden'},
   {id:'files',short:'Dateien',title:'Wissens- und Konfigurationsdateien lesen'},
   {id:'ai',short:'KI-Abschnitte',title:'KI erstellt die Abschnitte'},
-  {id:'save',short:'Speichern',title:'Wissensdatei speichern'}
+  {id:'save',short:'Speichern',title:'Wissensdatei speichern'},
+  {id:'scan',short:'Zuordnen',title:'Rohdatei den Wissensaufbau-Phasen zuordnen'}
 ];
 
 // Marks one step of the generation; an active step closes all earlier ones.
@@ -9436,7 +9511,9 @@ function formatKnowledgeElapsed(ms){
 function knowledgeRunCallout(run){
   var active=KNOWLEDGE_RUN_STEPS[run.current];
   if(run.finished&&run.saved)return {kind:'done',icon:'check_circle',title:'Fertig',
-    text:'Die Wissensdatei ist gespeichert. Nächster Schritt: „Wissensaufbau öffnen“ – dort werden die neuen Inhalte den 10 Bereichen zugeordnet und eingearbeitet.'};
+    text:'Die Wissensdatei ist gespeichert'+(run.scan?' und vollständig durchsucht: '+run.scan.facts+' Fakten in '+run.scan.areas+' von '
+      +KNOWLEDGE_BUILDOUT_STEPS.length+' Phasen erkannt, '+run.scan.pending+' Abschnitt(e) neu oder geändert':'')
+      +'. Nächster Schritt: „Wissensaufbau öffnen“ – dort werden '+(run.scan&&run.scan.pending?'die neuen Inhalte':'die Inhalte')+' in die Phasen eingearbeitet.'};
   if(run.finished&&run.aborted)return {kind:'action',icon:'pause_circle',title:'Pausiert',
     text:'Bereits erzeugte Abschnitte sind auf dem Server zwischengespeichert. „Fortsetzen“ macht dort weiter.'};
   if(run.finished)return {kind:'error',icon:'error',title:'Fehler',
@@ -9446,8 +9523,30 @@ function knowledgeRunCallout(run){
     text:(active?'Der Schritt „'+active.short+'“ läuft':'Die Erstellung läuft')+' automatisch. Sie müssen nichts tun; „Pausieren“ ist jederzeit möglich, der Fortschritt bleibt erhalten.'};
 }
 
+function renderKnowledgeScan(run){
+  var ui=run.ui;
+  var scan=run.scan;
+  ui.scan.hidden=!scan;
+  if(!scan)return;
+  ui.scanSummary.textContent=scan.sections+' Abschnitt(e) · '+scan.facts+' Fakt(en) · '+scan.areas+' von '+KNOWLEDGE_BUILDOUT_STEPS.length
+    +' Phasen zugeordnet · '+scan.pending+' neu/geändert';
+  ui.scanList.innerHTML=KNOWLEDGE_BUILDOUT_STEPS.map(function(step,index){
+    var item=scan.steps[step.id];
+    var state=!item.sections?'skipped':(item.pending?'pending':'done');
+    var icon={skipped:'remove_circle_outline',pending:'fiber_new',done:'check_circle'}[state];
+    var label=!item.sections?'Keine Fakten':(item.pending?item.pending+' neu/geändert':'eingearbeitet');
+    return '<li class="kw-phase is-'+(state==='pending'?'new':state)+'" data-scan-step="'+step.id+'">'
+      +'<span class="material-symbols-rounded kw-phase-icon" aria-hidden="true">'+icon+'</span>'
+      +'<span class="kw-phase-body"><strong><span class="material-symbols-rounded" aria-hidden="true">'+step.icon+'</span>'+(index+1)+'. '+escapeHtml(step.title)+'</strong>'
+      +(item.sections?'<small>'+item.sections+' Abschnitt(e) · '+item.facts+' Fakt(en)'+(item.changed?' · '+item.changed+' geändert':'')+'</small>'
+        :'<small>Keine passenden Inhalte in der Rohdatei – der Wissensaufbau stellt dazu Rückfragen.</small>')+'</span>'
+      +'<span class="kw-phase-time">'+escapeHtml(label)+'</span></li>';
+  }).join('');
+}
+
 function renderKnowledgeRunStatus(run){
   var ui=run.ui;
+  renderKnowledgeScan(run);
   var steps=run.steps||{};
   var marks={done:'check',error:'priority_high',skipped:'remove',waiting:'pause'};
   var labels={pending:'ausstehend',active:'läuft',waiting:'pausiert',done:'erledigt',error:'Fehler',skipped:'übersprungen'};
@@ -9541,6 +9640,10 @@ function openKnowledgeProgressDialog(project,run){
     +'<span class="kw-hint" data-run-area-summary role="status" aria-live="polite"></span></div>'
     +'<div class="update-progress-track" role="progressbar" aria-label="Verarbeitete Abschnitte für die Bereiche 2 bis 7" aria-valuemin="0" data-run-area-progress><span class="update-progress-fill" data-run-area-fill></span></div>'
     +'<ol class="kw-process" data-run-areas></ol></section>'
+    +'<section class="knowledge-area-progress knowledge-scan" aria-label="Zuordnung zu den Wissensaufbau-Phasen" data-run-scan hidden>'
+    +'<div class="knowledge-area-head"><h3><span class="material-symbols-rounded" aria-hidden="true">account_tree</span>Zuordnung der Rohdatei zu den Wissensaufbau-Phasen</h3>'
+    +'<span class="kw-hint" data-run-scan-summary role="status" aria-live="polite"></span></div>'
+    +'<ol class="kw-process" data-run-scan-list></ol></section>'
     +'<details class="knowledge-run-preview" open><summary><span class="material-symbols-rounded" aria-hidden="true">description</span><span>Erzeugte Wissensdatei (Live-Vorschau)</span>'
     +'<span class="commit-ai-log-count" data-run-preview-size></span></summary><pre data-run-preview tabindex="0" aria-label="Erzeugtes Wissen als Markdown"></pre></details>'
     +'<details class="commit-ai-log"><summary><span class="material-symbols-rounded" aria-hidden="true">terminal</span><span>Ablaufprotokoll</span>'
@@ -9561,6 +9664,7 @@ function openKnowledgeProgressDialog(project,run){
     preview:find('[data-run-preview]'),previewSize:find('[data-run-preview-size]'),
     stop:find('[data-run-stop]'),restart:find('[data-run-restart]'),restartLabel:find('[data-run-restart-label]'),tasks:find('[data-run-tasks]'),
     buildout:find('[data-run-buildout]'),close:find('[data-run-close]'),closeIcon:find('[data-run-x]'),
+    scan:find('[data-run-scan]'),scanSummary:find('[data-run-scan-summary]'),scanList:find('[data-run-scan-list]'),
     areas:find('[data-run-areas]'),areaProgress:find('[data-run-area-progress]'),areaFill:find('[data-run-area-fill]'),areaSummary:find('[data-run-area-summary]')
   };
   run.ui.stop.addEventListener('click',function(){
@@ -10101,23 +10205,32 @@ function generateAiKnowledgeForProject(projectId){
         });
     });
   }).then(function(body){
-    run.finished=true;run.saved=true;run.finishedAt=Date.now();
+    run.saved=true;
     setKnowledgeRunStep(projectId,'save','done',formatBytes(Number(body.bytes)||knowledgeBytes(body.markdown||'')));
+    setKnowledgeRunStep(projectId,'scan','active');
     updateKnowledgeProgress(projectId,'Wissensdatei erfolgreich gespeichert.',body.markdown);
+    var freshProject=window.DataLayer.getProjectById(projectId);
+    var freshAiState=freshProject?ensureProjectAiKnowledge(freshProject):null;
+    if(freshAiState){
+      if(provider==='ollama')freshAiState.preferredModel=model;
+      freshAiState.lastModel=body.model||model;
+      freshAiState.lastStatus='ready';
+      freshAiState.lastError='';
+      freshAiState.lastGeneratedAt=body.generatedAt||new Date().toISOString();
+      freshAiState.filePath=body.filePath||'';
+      freshAiState.lastKnowledgeSize=Number(body.bytes)||0;
+      freshAiState.sourceCommitSha=sourceCommit;
+    }
+    // The complete raw file (including manual parts) is searched once more and every fact assigned to the buildout areas.
+    var freshBuildout=ensureKnowledgeBuildout(freshAiState||{});
+    run.scan=freshBuildout.rawScan=scanRawKnowledgeForBuildout(body.markdown||'',freshBuildout);
+    setKnowledgeRunStep(projectId,'scan','done',run.scan.facts+' Fakten in '+run.scan.areas+' Phasen · '+run.scan.pending+' neu/geändert');
+    run.finished=true;run.finishedAt=Date.now();
+    updateKnowledgeProgress(projectId,'Rohdatei vollständig durchsucht: '+run.scan.sections+' Abschnitte, '+run.scan.facts+' Fakten, '
+      +run.scan.areas+' von '+KNOWLEDGE_BUILDOUT_STEPS.length+' Phasen zugeordnet, '+run.scan.pending+' Abschnitt(e) neu oder geändert.');
     clearInterval(timer);
     delete KNOWLEDGE_RUNS[projectId];
-    var freshProject=window.DataLayer.getProjectById(projectId);
     if(!freshProject)return body;
-
-    var freshAiState=ensureProjectAiKnowledge(freshProject);
-    if(provider==='ollama')freshAiState.preferredModel=model;
-    freshAiState.lastModel=body.model||model;
-    freshAiState.lastStatus='ready';
-    freshAiState.lastError='';
-    freshAiState.lastGeneratedAt=body.generatedAt||new Date().toISOString();
-    freshAiState.filePath=body.filePath||'';
-    freshAiState.lastKnowledgeSize=Number(body.bytes)||0;
-    freshAiState.sourceCommitSha=sourceCommit;
     window.DataLayer.updateProject(freshProject);
 
     return window.DataLayer.waitForProjectSave().then(function(saved){

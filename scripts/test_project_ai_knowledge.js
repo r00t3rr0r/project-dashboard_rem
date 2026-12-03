@@ -513,6 +513,39 @@ test('ein neuer Commit und eine neue Datei erzeugen nur wenige Abschnitte neu',a
   assert(Object.keys(h.drafts.at(-1).items).every(key=>/^v2:[a-f0-9]{16}:\d+$/.test(key)));
 });
 
+test('Rohdatei wird zeilenweise systematisch den Wissensaufbau-Phasen zugeordnet',()=>{
+  const {chunks,steps}=harness('ollama',{tree:[]}).window.testBuildout;
+  const raw=['# Projektwissen: Demo','',
+    '## Projektkontext',
+    '- Zweck: Planung von Events für Agenturen (Zielgruppe: Eventagenturen)',
+    '- Offene Aufgabe: Export als PDF [todo, high, fällig 2026-12-20]',
+    '- Nächster Meilenstein: Beta-Release am 2026-12-15',
+    '- Team: Anna (Backend), Ben (Frontend)',
+    '',
+    '## Technik',
+    '- Express-Server mit SQLite-Datenbank, Tabellen tasks und projects',
+    '- REST-API unter /api/tasks mit Token-Authentifizierung',
+    '- Tests laufen mit Jest über npm test',
+    '',
+    '## Architektur & Tech-Stack',
+    '#### Fakten','- Node.js 20 (package.json)'].join('\n');
+  const list=chunks(raw);
+  const context=list.find(chunk=>chunk.heading==='Projektkontext');
+  assert.deepEqual(Array.from(context.steps).sort(),['goal','roadmap']);
+  assert(context.facts.roadmap>=2&&context.facts.goal>=1);
+  const tech=list.find(chunk=>chunk.heading==='Technik');
+  for(const id of ['data','interfaces','quality'])assert(tech.steps.includes(id),id);
+  assert(tech.steps.length<=4);
+  assert.equal(tech.facts.quality,1);
+  const area=list.find(chunk=>chunk.heading==='Architektur & Tech-Stack');
+  assert.deepEqual(Array.from(area.steps),['stack']);
+  assert.equal(area.facts.stack,1);
+  const preamble=chunks('# Projektwissen: Demo\n- Repository: https://github.com/acme/demo\n> Grundlage: Dashboard-Daten und 3 Wissens- und Konfigurationsdateien')[0];
+  assert(!preamble.steps.includes('agent'));
+  assert(!chunks('## Projektkontext\n- Offene Aufgabe: Export als PDF\n- Offene Aufgabe: Import aus CSV')[0].steps.includes('agent'));
+  assert.equal(steps.length,10);
+});
+
 test('Erzeugungsdialog zeigt Prozessschritte, Hinweis und passende Aktionen',async()=>{
   const h=harness('ollama',{tree:[{path:'app.js',type:'blob'}]});
   let release;
@@ -524,9 +557,10 @@ test('Erzeugungsdialog zeigt Prozessschritte, Hinweis und passende Aktionen',asy
   const dialog=h.dialogs[0];
   const el=selector=>dialog.querySelector(selector);
   assert.match(dialog.innerHTML,/KI-Projektwissen erzeugen[^]*Demo · acme\/demo · Ollama \(lokal\) · \S+<\/p>/);
-  assert.match(el('[data-run-steps]').innerHTML,/is-done[^]*Vorbereiten[^]*is-done[^]*Dateibaum[^]*is-done[^]*Commits[^]*is-done[^]*Dateien[^]*is-active" aria-current="step"[^]*KI-Abschnitte[^]*is-pending[^]*Speichern/);
-  assert.match(el('[data-run-progress-label]').textContent,/^Schritt 5\/6 · KI erstellt die Abschnitte \(0 von 4\)$/);
-  assert.equal(el('[data-run-percent]').textContent,'67 %');
+  assert.match(el('[data-run-steps]').innerHTML,/is-done[^]*Vorbereiten[^]*is-done[^]*Dateibaum[^]*is-done[^]*Commits[^]*is-done[^]*Dateien[^]*is-active" aria-current="step"[^]*KI-Abschnitte[^]*is-pending[^]*Speichern[^]*is-pending[^]*Zuordnen/);
+  assert.match(el('[data-run-progress-label]').textContent,/^Schritt 5\/7 · KI erstellt die Abschnitte \(0 von 4\)$/);
+  assert.equal(el('[data-run-percent]').textContent,'57 %');
+  assert.equal(el('[data-run-scan]').hidden,true);
   assert.match(el('[data-run-callout]').innerHTML,/Bitte warten:[^]*Der Schritt „KI-Abschnitte“ läuft automatisch/);
   assert.equal(el('[data-run-stop]').hidden,false);
   assert.equal(el('[data-run-buildout]').hidden,true);
@@ -536,7 +570,12 @@ test('Erzeugungsdialog zeigt Prozessschritte, Hinweis und passende Aktionen',asy
   assert.match(el('[data-run-steps]').innerHTML,/^(?:(?!is-active|is-pending)[^])*$/);
   assert.equal(el('[data-run-percent]').textContent,'100 %');
   assert.match(el('[data-run-callout]').className,/is-done/);
-  assert.match(el('[data-run-callout]').innerHTML,/Wissensaufbau öffnen/);
+  assert.match(el('[data-run-callout]').innerHTML,/vollständig durchsucht: \d+ Fakten in \d+ von 10 Phasen erkannt[^]*Wissensaufbau öffnen/);
+  assert.equal(el('[data-run-scan]').hidden,false);
+  assert.equal((el('[data-run-scan-list]').innerHTML.match(/data-scan-step=/g)||[]).length,10);
+  const scan=h.project.aiKnowledge.buildout.rawScan;
+  assert(scan&&scan.sections>0&&scan.pending===scan.sections);
+  assert.match(el('[data-run-scan-summary]').textContent,new RegExp('^'+scan.sections+' Abschnitt\\(e\\) · '+scan.facts+' Fakt\\(en\\) · '+scan.areas+' von 10 Phasen zugeordnet'));
   assert.equal(el('[data-run-stop]').hidden,true);
   assert.equal(el('[data-run-restart]').hidden,true);
   assert.equal(el('[data-run-tasks]').hidden,false);
@@ -546,6 +585,10 @@ test('Erzeugungsdialog zeigt Prozessschritte, Hinweis und passende Aktionen',asy
   assert.equal(dialog.removed,true);
   assert.equal(h.dialogs.length,2);
   assert.match(h.dialogs[1].innerHTML,/data-knowledge-editor-action="mode" data-mode="buildout"/);
+  for(let i=0;i<40;i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.match(h.dialogs[1].querySelector('[data-buildout-sources]').innerHTML,
+    new RegExp(scan.sections+' Abschnitt\\(e\\) · '+scan.pending+' neu/geändert, noch nicht eingearbeitet · zuletzt vollständig durchsucht .+ \\('+scan.facts+' Fakten in '+scan.areas+' Phasen\\)'));
+  assert.match(h.dialogs[1].querySelector('[data-buildout-current]').innerHTML,/Rohdatei: \d+ Abschnitt\(e\) mit \d+ Fakt\(en\) diesem Bereich zugeordnet/);
 });
 
 test('Abbrechen im Popup beendet die Anfrage und speichert keine Datei',async()=>{

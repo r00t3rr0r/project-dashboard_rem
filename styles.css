@@ -5839,6 +5839,11 @@ body.light-mode .team-load-done-section button.team-load-done-open:hover {
   font-size: 0.76rem;
 }
 
+.knowledge-scan .kw-phase.is-new .kw-phase-icon,
+.knowledge-scan .kw-phase.is-new .kw-phase-time {
+  color: var(--accent-yellow);
+}
+
 .knowledge-area-progress .update-progress-track {
   height: 0.35rem;
 }
