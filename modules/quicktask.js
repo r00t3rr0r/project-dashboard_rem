@@ -1375,15 +1375,18 @@ function openQuickTaskModal(prefill){
               });});
               return window.DataLayer.waitForLabelSave().then(function(saved){
                 if(!saved)throw new Error('Labels konnten nicht dauerhaft gespeichert werden. Bitte erneut versuchen.');
-                return requestedNames.reduce(function(chain,name){return chain.then(function(){
-                  var label=labelList.find(function(entry){return String(entry.name||'').trim().toLowerCase()===name.toLowerCase();});
-                  if(label)return;
-                  label=window.DataLayer.createLabel({name:name});
+                // Label writes are coalesced by the DataLayer, so all missing labels share one server confirmation.
+                var missingNames=requestedNames.filter(function(name){
+                  return !labelList.some(function(entry){return String(entry.name||'').trim().toLowerCase()===name.toLowerCase();});
+                });
+                if(!missingNames.length)return;
+                missingNames.forEach(function(name){
+                  var label=window.DataLayer.createLabel({name:name});
                   if(!label||!label.id)throw new Error('Label '+name+' konnte nicht erstellt werden.');
-                  return window.DataLayer.waitForLabelSave().then(function(persisted){
-                    if(!persisted)throw new Error('Label '+name+' konnte nicht dauerhaft gespeichert werden. Bitte erneut versuchen.');
-                  });
-                });},Promise.resolve());
+                });
+                return window.DataLayer.waitForLabelSave().then(function(persisted){
+                  if(!persisted)throw new Error('Label '+missingNames.join(', ')+' konnte nicht dauerhaft gespeichert werden. Bitte erneut versuchen.');
+                });
               }).then(function(){
                 payloads.forEach(function(item){item.labels=item.labels.map(function(value){
                   if(value.indexOf('new-label:')!==0)return value;

@@ -282,9 +282,12 @@ test('AI Conf saves editable labels separately per topic, reuses names and creat
   assert.match(element('qtm-github-daily-drafts').innerHTML,/new-label:Backend" selected/);
   element('qtm-labels').selectedOptions=[{value:'new-label:Frontend'},{value:'existing-ux'}];
   element('qtm-topic-labels-1').selectedOptions=[{value:'new-label:Backend'},{value:'new-label:Frontend'}];
+  let labelWaits=0;
+  h.window.DataLayer.waitForLabelSave=()=>{labelWaits++;return Promise.resolve(true);};
   element('qt-submit').click();
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(created.length,2);
+  assert.equal(labelWaits,2,'missing labels must share one persistence wait');
   assert.equal(created[0].labels.join(','),'label-Frontend,existing-ux');
   assert.equal(created[1].labels.join(','),'label-Backend,label-Frontend');
   assert.equal(labels.filter(label=>label.name==='Frontend').length,1);

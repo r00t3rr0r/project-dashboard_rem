@@ -274,10 +274,28 @@ function getContributionDayKey(value){
   return date.toISOString().slice(0,10);
 }
 
+var contributionDayLabelFormat=new Intl.DateTimeFormat('de-DE',{day:'2-digit',month:'2-digit'});
+// Every data change re-renders project cards several times; the matrix spans the whole commit history, so it is cached
+// per commits array until the commits or the current day change.
+var contributionMatrixCache=typeof WeakMap==='function'?new WeakMap():null;
+
+function getContributionMatrixSignature(commits){
+  var first=commits[0]||{},last=commits[commits.length-1]||{};
+  return [commits.length,first.sha,first.date,last.sha,last.date,getContributionDayKey(new Date())].join('|');
+}
+
 function buildProjectContributionMatrix(project){
   var commits=Array.isArray(project&&project.githubCommits)?project.githubCommits:[];
   if(!commits.length)return [];
+  var signature=getContributionMatrixSignature(commits);
+  var cached=contributionMatrixCache&&contributionMatrixCache.get(commits);
+  if(cached&&cached.signature===signature)return cached.days;
+  var days=computeProjectContributionMatrix(commits);
+  if(contributionMatrixCache)contributionMatrixCache.set(commits,{signature:signature,days:days});
+  return days;
+}
 
+function computeProjectContributionMatrix(commits){
   var earliestTs=Infinity;
   var latestTs=-Infinity;
   commits.forEach(function(commit){
@@ -301,7 +319,7 @@ function buildProjectContributionMatrix(project){
     countsByDay[key]=0;
     days.push({
       key:key,
-      label:day.toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit'}),
+      label:contributionDayLabelFormat.format(day),
       count:0
     });
   }
@@ -6159,7 +6177,8 @@ function buildKnowledgeBuildoutPrompt(options){
   var suffix='\n\nAntworte exakt in diesem Format:\n===DOKUMENT===\n'+documentRule
     +'===ZUSAMMENFASSUNG===\nZwei Sätze zum Stand dieses Bereichs.\n'
     +'===STATUS===\nvollständig oder unvollständig\n'
-    +'===RÜCKFRAGEN===\nHöchstens 5 Zeilen "- Frage | Grund", nur für Informationen, die fehlen und die nur der Nutzer kennt; sonst "keine".';
+    +'===RÜCKFRAGEN===\nHöchstens 5 Zeilen "- Frage | Grund", nur für Informationen, die fehlen und die nur der Nutzer kennt; sonst "keine".'
+    +(options.appendix||'');
   var parts=[];
   var answers=stepState.answers.map(function(item){return '- Frage: '+item.question+'\n  Antwort: '+item.answer;}).join('\n');
   if(answers)parts.push({label:'Antworten des Nutzers zu diesem Bereich',text:answers});
@@ -6320,6 +6339,71 @@ function knowledgeBuildoutRelatedContext(buildout,step,readDocument){
     return '- '+state.fileName+' ('+item.title+')'+(headings.length?': '+headings.join('; '):'')
       +(state.summary?' – '+knowledgeUtf8Slice(state.summary,200,false):'');
   }).join('\n');
+}
+
+var KNOWLEDGE_BUILDOUT_MAX_PARTS=20;
+var KNOWLEDGE_BUILDOUT_MARKER=/^[ \t]*=+\s*(DOKUMENT|ZUSAMMENFASSUNG|STATUS|RÜCKFRAGEN|RUECKFRAGEN)\s*=+[ \t]*$/i;
+
+// An answer is only complete once the closing STATUS and RÜCKFRAGEN blocks have arrived.
+function knowledgeBuildoutOutputComplete(text){
+  var found={};
+  String(text||'').replace(/\r\n/g,'\n').split('\n').forEach(function(line){
+    var marker=line.match(KNOWLEDGE_BUILDOUT_MARKER);
+    if(marker)found[marker[1].toUpperCase().replace('UE','Ü')]=true;
+  });
+  return !!(found.DOKUMENT&&found.STATUS&&found['RÜCKFRAGEN']);
+}
+
+// Drops the unfinished last line of an output that was cut off, so only complete lines are kept and continued.
+function cutKnowledgeOutputAtLine(text){
+  var value=String(text||'').replace(/\r\n/g,'\n');
+  var end=value.lastIndexOf('\n');
+  return end===-1?'':value.slice(0,end+1);
+}
+
+// Appends the next part of a continued answer: removes a repeated DOKUMENT marker or Markdown fence and lines the AI
+// repeated from the end of the previous part.
+function joinKnowledgeContinuation(received,next){
+  var lines=String(next||'').replace(/\r\n/g,'\n').split('\n');
+  while(lines.length&&!lines[0].trim())lines.shift();
+  if(lines.length&&/^[ \t]*=+\s*DOKUMENT\s*=+[ \t]*$/i.test(lines[0]))lines.shift();
+  while(lines.length&&!lines[0].trim())lines.shift();
+  if(lines.length&&/^\s*```(?:markdown|md)?\s*$/i.test(lines[0]))lines.shift();
+  var before=String(received||'').replace(/\s+$/,'').split('\n').filter(function(line){return line.trim();});
+  var first=lines.filter(function(line){return line.trim();});
+  for(var size=Math.min(30,before.length,first.length);size>0;size--){
+    var tail=before.slice(-size).map(function(line){return line.trim();}).join('\n');
+    if(tail!==first.slice(0,size).map(function(line){return line.trim();}).join('\n'))continue;
+    var skipped=0;
+    while(skipped<size){if(lines.shift().trim())skipped++;}
+    break;
+  }
+  var addition=lines.join('\n');
+  if(!addition.trim())return String(received||'');
+  var base=String(received||'');
+  if(base&&!/\n$/.test(base))base+='\n';
+  if(/^(#{1,6}\s|=+\s*[A-ZÄÖÜ]+\s*=+)/.test(addition.trim())&&!/\n\n$/.test(base))base+='\n';
+  return base+addition.replace(/^\n+/,'');
+}
+
+// Prompt appendix for the next part: completed headings plus the end of the previous output, cut at a line boundary.
+function knowledgeBuildoutContinuationBlock(received,part,maxBytes){
+  var text=String(received||'').replace(/\r\n/g,'\n');
+  var headings=splitBuildoutSections(text.replace(/^[\s\S]*?^[ \t]*=+\s*DOKUMENT\s*=+[ \t]*$/im,'')).sections.map(function(section){return section.heading;});
+  var done=headings.slice(0,-1);
+  var head='\n\n=== Fortsetzung (Teil '+part+') ===\nDeine Antwort auf diesen Auftrag war zu lang für eine Ausgabe und wird in Teilen erstellt. '
+    +(done.length?'Bereits vollständig ausgegebene Abschnitte (nicht wiederholen): '+knowledgeUtf8Slice(done.join('; '),600,false)+'. ':'')
+    +'Die bisherige Ausgabe endet mit:\n<<<\n';
+  var foot='\n>>>\nSetze die Antwort genau nach diesem Text fort. Schreibe weder ===DOKUMENT=== noch bereits ausgegebene Zeilen erneut, '
+    +'beginne direkt mit der nächsten Zeile und halte das Ausgabeformat ein. Nach dem Dokument folgen wie gefordert ===ZUSAMMENFASSUNG===, ===STATUS=== und ===RÜCKFRAGEN===.';
+  var room=Math.max(200,maxBytes-knowledgeBytes(head)-knowledgeBytes(foot));
+  var tail=text.replace(/\s+$/,'');
+  if(knowledgeBytes(tail)>room){
+    tail=knowledgeUtf8Slice(tail,room,true);
+    var lineStart=tail.indexOf('\n');
+    if(lineStart!==-1&&lineStart<tail.length-1)tail=tail.slice(lineStart+1);
+  }
+  return head+tail+foot;
 }
 
 // Keeps the complete sections of a response that hit the output limit, so they are saved instead of failing the step.
@@ -7563,13 +7647,14 @@ function openProjectKnowledgeEditor(projectId,options){
     if(doc){try{stepDocument=decodeKnowledgeDataUrl(doc.dataUrl);}catch(_errDoc){stepDocument='';}}
     var retryNote='\n\nHalte dich exakt an das Ausgabeformat mit ===DOKUMENT===, ===ZUSAMMENFASSUNG===, ===STATUS=== und ===RÜCKFRAGEN===.';
     var sources=[];
-    var built;
+    var built,promptOptions,visibleKeys=null;
+    var promptBudget=knowledgeWorkbenchBudget(currentProvider())-knowledgeBytes(retryNote);
     var provider=currentProvider();
     var providerLabel=provider==='ollama'?'Ollama (lokal)':(provider==='claude'?'Claude':'ChatGPT');
     var abortCheck=function(){if(state.controller.signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});};
-    function askAi(prompt,temperature,attempt){
+    function askAi(prompt,temperature,attempt,part,previousLength){
       var received=0,lastText='';
-      var label=providerLabel+(attempt>1?' · Versuch '+attempt:'');
+      var label=providerLabel+(attempt>1?' · Versuch '+attempt:'')+(part>1?' · Teil '+part:'');
       var aiPhase=buildoutPhase('ai');
       if(aiPhase)aiPhase.streaming=false;
       setBuildoutPhase('ai','active',label+' · Auftrag ('+formatBytes(knowledgeBytes(prompt))+') gesendet – warte auf die erste Ausgabe …');
@@ -7580,19 +7665,61 @@ function openProjectKnowledgeEditor(projectId,options){
         if(phase){
           if(!phase.streaming)phase.log.push({at:Date.now(),text:label+' · Erste Ausgabe empfangen, Antwort wird geschrieben …'});
           phase.streaming=true;
-          phase.detail=label+' · '+received.toLocaleString('de-DE')+' Zeichen empfangen';
+          phase.detail=label+' · '+(previousLength+received).toLocaleString('de-DE')+' Zeichen empfangen';
           renderBuildoutProcess();
         }
       }).then(function(raw){
         setBuildoutPhase('ai','done',label+' · '+String(raw||'').length.toLocaleString('de-DE')+' Zeichen erhalten');
         return raw;
       }).catch(function(error){
-        var truncated=error&&(error.code==='AI_OUTPUT_TRUNCATED'||/abgeschnitten/i.test(String(error.message||'')));
-        var salvaged=truncated?salvageKnowledgeBuildoutResult(lastText):null;
-        if(!salvaged)throw error;
-        setBuildoutPhase('ai','done',label+' · Ausgabelimit erreicht nach '+received.toLocaleString('de-DE')+' Zeichen – vollständige Abschnitte werden übernommen');
-        return salvaged;
+        if(error&&(error.code==='AI_OUTPUT_TRUNCATED'||/abgeschnitten/i.test(String(error.message||''))))error.partialText=lastText;
+        throw error;
       });
+    }
+    // Long answers are produced in parts: when the output limit is reached (or the closing blocks are missing), the
+    // complete lines received so far are kept and the AI continues exactly after them until the answer is complete.
+    function askAiComplete(appendNote,temperature,attempt){
+      var received='',part=1;
+      function prompt(){
+        if(part===1)return built.prompt+appendNote;
+        var appendix=knowledgeBuildoutContinuationBlock(received,part,Math.min(3000,Math.floor(promptBudget*0.25)));
+        var next=buildKnowledgeBuildoutPrompt(Object.assign({},promptOptions,{appendix:appendix}));
+        if(next.documentPlan&&visibleKeys)visibleKeys=visibleKeys.filter(function(key){return next.documentPlan.visibleKeys.indexOf(key)!==-1;});
+        return next.prompt+appendNote;
+      }
+      function giveUp(error){
+        var salvaged=salvageKnowledgeBuildoutResult(received);
+        if(!salvaged)throw error;
+        setBuildoutPhase('ai','done','Antwort nach '+part+' Teil(en) nicht vollständig – nur vollständige Abschnitte werden übernommen');
+        return salvaged;
+      }
+      function request(){
+        return askAi(prompt(),temperature,attempt,part,received.length).then(function(raw){
+          var text=part===1?String(raw||''):joinKnowledgeContinuation(received,raw);
+          if(knowledgeBuildoutOutputComplete(text)||!/^[ \t]*=+\s*DOKUMENT\s*=+[ \t]*$/im.test(text))return text;
+          // Finished without the closing blocks: ask for the rest, but accept the answer when nothing new arrives.
+          if(part>1&&text.length<=received.length)return text;
+          return proceed(text,false);
+        },function(error){
+          if(typeof error.partialText!=='string')throw error;
+          var text=cutKnowledgeOutputAtLine(part===1?error.partialText:joinKnowledgeContinuation(received,cutKnowledgeOutputAtLine(error.partialText)));
+          if(knowledgeBytes(text)<=knowledgeBytes(received))return giveUp(error);
+          return proceed(text,true,error);
+        });
+      }
+      function proceed(text,cut,error){
+        received=text;
+        if(part>=KNOWLEDGE_BUILDOUT_MAX_PARTS){
+          if(!cut)return text;
+          return giveUp(error||new Error('Die KI-Antwort ist auch nach '+part+' Teilen nicht vollständig.'));
+        }
+        abortCheck();
+        part+=1;
+        setBuildoutPhase('ai','active',(cut?'Ausgabelimit erreicht':'Antwort ohne Abschluss')+' nach '+received.length.toLocaleString('de-DE')
+          +' Zeichen – vollständige Zeilen bleiben erhalten, Teil '+part+' wird angefordert …');
+        return request();
+      }
+      return request();
     }
     state.buildoutStep=step.id;
     state.controller=new AbortController();
@@ -7632,14 +7759,16 @@ function openProjectKnowledgeEditor(projectId,options){
           +' · '+relatedCount+' andere Bereichsdokument(e) für Querverweise');
       }else setBuildoutPhase('gaps','skipped','Nur im Verbesserungsdurchlauf');
       setBuildoutPhase('prompt','active','');
-      built=buildKnowledgeBuildoutPrompt({project:currentProject(),step:step,buildout:state.buildout,stepDocument:stepDocument,
-        sources:sources,refine:refineContext,maxBytes:knowledgeWorkbenchBudget(provider)-knowledgeBytes(retryNote)});
+      promptOptions={project:currentProject(),step:step,buildout:state.buildout,stepDocument:stepDocument,
+        sources:sources,refine:refineContext,maxBytes:promptBudget};
+      built=buildKnowledgeBuildoutPrompt(promptOptions);
       var plan=built.documentPlan;
+      visibleKeys=plan?plan.visibleKeys.slice():null;
       setBuildoutPhase('prompt','done',formatBytes(knowledgeBytes(built.prompt))
         +(plan?' · bisheriges Dokument: '+(plan.complete?'vollständig':plan.visibleCount+' von '+plan.sectionCount+' Abschnitten vollständig, Rest nur als Überschrift'):'')
         +(item.answers.length?' · '+item.answers.length+' Antwort(en)':'')
         +(built.truncated.length?' · gekürzt: '+built.truncated.join(', '):''));
-      return askAi(built.prompt,0.2,1);
+      return askAiComplete('',0.2,1);
     }).then(function(raw){
       abortCheck();
       setBuildoutPhase('parse','active','Format wird geprüft');
@@ -7648,7 +7777,7 @@ function openProjectKnowledgeEditor(projectId,options){
       try{return parseKnowledgeBuildoutResult(raw,parseOptions);}
       catch(formatError){
         setBuildoutPhase('parse','active','Format ungültig ('+formatError.message+') – KI wird erneut angefragt');
-        return askAi(built.prompt+retryNote,0,2).then(function(retryRaw){
+        return askAiComplete(retryNote,0,2).then(function(retryRaw){
           setBuildoutPhase('parse','active','Zweite Antwort wird geprüft');
           return retryRaw&&retryRaw.salvaged?retryRaw:parseKnowledgeBuildoutResult(retryRaw,parseOptions);
         });
@@ -7658,7 +7787,7 @@ function openProjectKnowledgeEditor(projectId,options){
       var finalDocument=result.document;
       var mergeNote='';
       if(stepDocument){
-        var merged=mergeKnowledgeSections(stepDocument,result.document,built.documentPlan?built.documentPlan.visibleKeys:[]);
+        var merged=mergeKnowledgeSections(stepDocument,result.document,visibleKeys||[]);
         finalDocument=merged.markdown;
         mergeNote=' · eingemischt: '+merged.stats.replaced+' aktualisiert, '+merged.stats.added+' neu, '+merged.stats.extended+' ergänzt, '
           +merged.stats.unchanged+' unverändert übernommen';
@@ -7668,7 +7797,7 @@ function openProjectKnowledgeEditor(projectId,options){
         result.questions=item.questions;
       }
       setBuildoutPhase('parse','done',formatBytes(knowledgeBytes(finalDocument))+' Dokument'+mergeNote+' · '
-        +(result.salvaged?'Antwort war zu lang: nur vollständige Abschnitte übernommen, der Rest folgt beim nächsten Durchlauf':
+        +(result.salvaged?'Antwort konnte nicht vollständig fortgesetzt werden: nur vollständige Abschnitte übernommen, der Rest folgt beim nächsten Durchlauf':
           (result.questions.length?result.questions.length+' Rückfrage(n)':'keine Rückfragen')+' · '+(result.complete?'vollständig':'unvollständig')));
       var fileName=doc?doc.name:knowledgeBuildoutFileName(step);
       var unchanged=!!stepDocument&&finalDocument.trim()===stepDocument.trim();

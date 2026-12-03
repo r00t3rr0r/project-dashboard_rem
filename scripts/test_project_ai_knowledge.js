@@ -93,7 +93,7 @@ function harness(provider, tree) {
      window.testCollectKnowledgeContextSources=collectKnowledgeContextSources;
      window.testHandleInfoHubAction=handleInfoHubAction;
      window.testBuildout={parse:parseKnowledgeBuildoutResult,prompt:buildKnowledgeBuildoutPrompt,ensure:ensureKnowledgeBuildout,steps:KNOWLEDGE_BUILDOUT_STEPS,
-       catalog:buildKnowledgeBuildoutCatalog,select:selectKnowledgeBuildoutSources,repoFiles:selectRepoKnowledgeFiles,loadRepo:loadRepoKnowledge,merge:mergeKnowledgeSections};
+       catalog:buildKnowledgeBuildoutCatalog,select:selectKnowledgeBuildoutSources,repoFiles:selectRepoKnowledgeFiles,loadRepo:loadRepoKnowledge,merge:mergeKnowledgeSections,join:joinKnowledgeContinuation};
      window[NAMESPACE]={`
   );
   const sandbox={window,document,URL,URLSearchParams,Date,console,TextEncoder,TextDecoder,atob,AbortController,
@@ -1039,7 +1039,7 @@ test('Verbesserungsdurchlauf schließt Lücken, ergänzt Querverweise und behäl
   assert.match(h.documentHistory.filter(entry=>entry.name==='Wissensbasis-00-Index.md').at(-1).markdown,/Verbesserungsdurchläufe: 1/);
 });
 
-test('Wissensaufbau übernimmt bei abgeschnittener KI-Antwort die vollständigen Abschnitte statt abzubrechen',async()=>{
+test('Wissensaufbau übernimmt nur vollständige Abschnitte, wenn die Fortsetzung keinen Fortschritt bringt',async()=>{
   const h=harness('ollama',{tree:[]});
   delete h.project.github;
   h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
@@ -1060,7 +1060,77 @@ test('Wissensaufbau übernimmt bei abgeschnittener KI-Antwort die vollständigen
   const saved=h.documentHistory.find(entry=>entry.name==='Wissensbasis-01-Projektziel-und-Umfang.md');
   assert.equal(saved.markdown,'# Projektziel & Umfang\n\n## Zweck\nVollständig beschrieben.');
   assert.equal(h.project.aiKnowledge.buildout.steps.goal.status,'in-progress');
-  assert.match(dialog.querySelector('[data-buildout-process]').innerHTML,/Antwort war zu lang/);
+  assert.match(dialog.querySelector('[data-buildout-process]').innerHTML,/nicht vollständig fortgesetzt/);
+});
+
+test('Wissensaufbau setzt abgeschnittene KI-Antworten in Teilen fort und speichert das vollständige Dokument',async()=>{
+  const h=harness('ollama',{tree:[]});
+  delete h.project.github;
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen');
+  let id=0;
+  h.window.DataLayer.generateId=()=> 'doc-'+(++id);
+  const prompts=[];
+  const parts=[
+    '===DOKUMENT===\n# Projektziel & Umfang\n\n## Zweck\nVollständig beschrieben.\n\n## Zielgruppe\nAgenturen und',
+    // The AI repeats the DOKUMENT marker and the last complete line before continuing.
+    '===DOKUMENT===\n## Zielgruppe\nAgenturen und Messeveranstalter.\n\n## Erfolgskriterien\n- 100 Nutzer\n- Umsa',
+    '- Umsatz 10 k€\n\n## Offene Punkte\nKeine.\n===ZUSAMMENFASSUNG===\nAlles beschrieben.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'
+  ];
+  h.window.LocalOllama.generate=async(path,payload,options)=>{
+    prompts.push(payload.knowledgePrompt);
+    const text=parts[prompts.length-1];
+    options.onProgress(text);
+    if(prompts.length<parts.length)throw Object.assign(new Error('Die KI-Antwort wurde abgeschnitten.'),{code:'AI_OUTPUT_TRUNCATED'});
+    return {markdown:text};
+  };
+  const flush=async()=>{for(let i=0;i<60;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-run':null})}});
+  await flush();
+  assert.equal(prompts.length,3);
+  assert.match(prompts[1],/=== Fortsetzung \(Teil 2\) ===[^]*Bereits vollständig ausgegebene Abschnitte \(nicht wiederholen\): Zweck\.[^]*<<<\n[^]*## Zielgruppe\n>>>/);
+  assert.doesNotMatch(prompts[1],/Agenturen und\n>>>/);
+  assert.match(prompts[2],/- 100 Nutzer\n>>>/);
+  assert(prompts.every(prompt=>new TextEncoder().encode(prompt).length<=8192-2048-1024));
+  const saved=h.documentHistory.find(entry=>entry.name==='Wissensbasis-01-Projektziel-und-Umfang.md');
+  assert.equal(saved.markdown,'# Projektziel & Umfang\n\n## Zweck\nVollständig beschrieben.\n\n## Zielgruppe\nAgenturen und Messeveranstalter.\n\n'
+    +'## Erfolgskriterien\n- 100 Nutzer\n- Umsatz 10 k€\n\n## Offene Punkte\nKeine.');
+  assert.equal(h.project.aiKnowledge.buildout.steps.goal.status,'done');
+  assert.equal(h.project.aiKnowledge.buildout.steps.goal.summary,'Alles beschrieben.');
+});
+
+test('Wissensaufbau fordert den Rest an, wenn eine Antwort ohne Abschlussblöcke endet',async()=>{
+  const h=harness('ollama',{tree:[]});
+  delete h.project.github;
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen');
+  let id=0;
+  h.window.DataLayer.generateId=()=> 'doc-'+(++id);
+  const parts=['===DOKUMENT===\n# Projektziel & Umfang\n\n## Zweck\nTeil eins.',
+    '## Zielgruppe\nAgenturen.\n===ZUSAMMENFASSUNG===\nOk.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'];
+  let calls=0;
+  h.window.LocalOllama.generate=async()=>({markdown:parts[calls++]});
+  const flush=async()=>{for(let i=0;i<60;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-run':null})}});
+  await flush();
+  assert.equal(calls,2);
+  const saved=h.documentHistory.find(entry=>entry.name==='Wissensbasis-01-Projektziel-und-Umfang.md');
+  assert.equal(saved.markdown,'# Projektziel & Umfang\n\n## Zweck\nTeil eins.\n\n## Zielgruppe\nAgenturen.');
+});
+
+test('Fortsetzungsteile werden ohne Wiederholungen angefügt',()=>{
+  const {join}=harness('ollama',{tree:[]}).window.testBuildout;
+  assert.equal(join('===DOKUMENT===\n## A\nx\n','```markdown\n## A\nx\ny'),'===DOKUMENT===\n## A\nx\ny');
+  assert.equal(join('## A\nx\n','\n\n## B\nz'),'## A\nx\n\n## B\nz');
+  assert.equal(join('## A\nx\n',''),'## A\nx\n');
 });
 
 test('Wissensaufbau ordnet App-Daten, Wissensdateien und Repository-Inhalte den passenden Bereichen zu',()=>{
