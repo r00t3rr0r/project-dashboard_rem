@@ -3367,6 +3367,7 @@ function renderAttachments(attachments,projectId){
       +'<div class="infohub-item-body"><strong title="'+infohubAttr(item.name)+'">'+escapeHtml(item.name)+'</strong>'
       +'<small>'+(item.kind==='ki-dokument'?'<span class="infohub-badge is-ai">KI-Dokument</span>':'')+formatBytes(item.size)+' · '+formatDateTime(item.uploadedAt)+'</small></div>'
       +'<div class="infohub-item-actions">'
+      +(attachmentPreviewMode(item)?infohubIconButton('visibility','Inhalt anzeigen','preview-attachment',projectId,extra):'')
       +infohubIconButton('download','Herunterladen','download-attachment',projectId,extra)
       +infohubIconButton('delete','Datei entfernen','delete-attachment',projectId,extra,'danger')
       +'</div></li>';
@@ -10707,6 +10708,92 @@ function downloadAttachment(projectId,attachmentId){
   document.body.removeChild(a);
 }
 
+function attachmentPreviewMode(item){
+  if(!item||!item.dataUrl)return '';
+  var type=String(item.type||'').toLowerCase(),name=String(item.name||'').toLowerCase();
+  if(item.kind==='ki-dokument'||isKnowledgeTextFile(item.name,item.type))return 'text';
+  if(/^image\//.test(type))return 'image';
+  if(/pdf/.test(type)||/\.pdf$/.test(name))return 'pdf';
+  return '';
+}
+
+function dataUrlToBlob(dataUrl,fallbackType){
+  var url=String(dataUrl||''),comma=url.indexOf(',');
+  if(!/^data:/i.test(url)||comma<0)throw new Error('Die Datei hat keinen lesbaren Inhalt.');
+  var meta=url.slice(5,comma),body=url.slice(comma+1);
+  var type=meta.split(';')[0]||fallbackType||'application/octet-stream';
+  if(/;base64$/i.test(meta)){
+    var binary=atob(body),bytes=new Uint8Array(binary.length);
+    for(var index=0;index<binary.length;index++)bytes[index]=binary.charCodeAt(index);
+    return new Blob([bytes],{type:type});
+  }
+  return new Blob([decodeURIComponent(body)],{type:type});
+}
+
+function previewAttachment(projectId,attachmentId){
+  var project=window.DataLayer.getProjectById(projectId);
+  if(!project)return;
+  var hub=ensureProjectInfoHub(project);
+  var attachment=hub.attachments.find(function(item){return item.id===attachmentId;});
+  var mode=attachmentPreviewMode(attachment);
+  if(!attachment||!mode){
+    notify('Für diese Datei ist keine Vorschau verfügbar.','error');
+    return;
+  }
+
+  var content='',objectUrl='';
+  try{
+    if(mode==='text'){
+      content=decodeKnowledgeDataUrl(attachment.dataUrl);
+    }else{
+      objectUrl=URL.createObjectURL(dataUrlToBlob(attachment.dataUrl,attachment.type||(mode==='pdf'?'application/pdf':'')));
+    }
+  }catch(error){
+    notify('Datei konnte nicht angezeigt werden: '+String(error&&error.message||error),'error');
+    return;
+  }
+
+  var name=attachment.name||'Datei';
+  var lineCount=mode==='text'?content.split('\n').length:0;
+  var meta=formatBytes(attachment.size)+(lineCount?' · '+lineCount+' Zeilen':'')+(attachment.uploadedAt?' · '+formatDateTime(attachment.uploadedAt):'');
+  var body;
+  if(mode==='text')body='<pre class="attachment-preview-text"></pre>';
+  else if(mode==='image')body='<img class="attachment-preview-image" src="'+infohubAttr(objectUrl)+'" alt="'+infohubAttr(name)+'">';
+  else body='<iframe class="attachment-preview-frame" src="'+infohubAttr(objectUrl)+'" title="'+infohubAttr(name)+'"></iframe>';
+
+  var dialog=document.createElement('dialog');
+  dialog.className='project-knowledge-dialog attachment-preview-dialog';
+  dialog.setAttribute('aria-labelledby','attachment-preview-title');
+  dialog.innerHTML='<header class="project-knowledge-header"><div><p class="section-kicker">'+(attachment.kind==='ki-dokument'?'KI-Dokument':'Dateianhang')+' · Vorschau</p>'
+    +'<h2 id="attachment-preview-title">'+escapeHtml(name)+'</h2><p>'+escapeHtml(meta)+'</p></div>'
+    +'<div class="attachment-preview-actions">'
+    +(mode==='text'?'<button type="button" class="toolbar-icon-btn" data-preview-copy aria-label="Inhalt kopieren" title="Inhalt kopieren"><span class="material-symbols-rounded" aria-hidden="true">content_copy</span></button>':'')
+    +'<button type="button" class="toolbar-icon-btn" data-preview-download aria-label="Herunterladen" title="Herunterladen"><span class="material-symbols-rounded" aria-hidden="true">download</span></button>'
+    +'<button type="button" class="toolbar-icon-btn" data-preview-close aria-label="Dialog schließen" title="Dialog schließen"><span class="material-symbols-rounded" aria-hidden="true">close</span></button>'
+    +'</div></header>'
+    +'<div class="attachment-preview-body">'+body+'</div>';
+  if(mode==='text')dialog.querySelector('.attachment-preview-text').textContent=content;
+
+  dialog.addEventListener('click',function(evt){
+    if(evt.target===dialog){dialog.close();return;}
+    var button=evt.target.closest('button');
+    if(!button)return;
+    if(button.hasAttribute('data-preview-close'))dialog.close();
+    else if(button.hasAttribute('data-preview-download'))downloadAttachment(projectId,attachmentId);
+    else if(button.hasAttribute('data-preview-copy')){
+      if(!navigator.clipboard||!navigator.clipboard.writeText){notify('Zwischenablage nicht verfügbar.','error');return;}
+      navigator.clipboard.writeText(content).then(function(){notify('Inhalt kopiert.','info');})
+        .catch(function(){notify('Inhalt konnte nicht kopiert werden.','error');});
+    }
+  });
+  dialog.addEventListener('close',function(){
+    if(objectUrl)URL.revokeObjectURL(objectUrl);
+    dialog.remove();
+  });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+}
+
 function bindForm(){
   var form=byId('project-form');
   if(form){
@@ -11042,6 +11129,11 @@ function handleInfoHubAction(target,action,projectId){
 
   if(action==='download-attachment'){
     downloadAttachment(projectId,target.dataset.attachmentId);
+    return true;
+  }
+
+  if(action==='preview-attachment'){
+    previewAttachment(projectId,target.dataset.attachmentId);
     return true;
   }
   return false;

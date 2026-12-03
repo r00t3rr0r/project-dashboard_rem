@@ -5930,6 +5930,58 @@ body.light-mode .team-load-done-section button.team-load-done-open:hover {
   backdrop-filter: blur(3px);
 }
 
+.attachment-preview-dialog {
+  width: min(96vw, 1200px);
+  max-width: 1200px;
+  height: 90vh;
+  max-height: 90vh;
+}
+
+.attachment-preview-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 0.35rem;
+}
+
+.attachment-preview-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 1rem 1.5rem 1.25rem;
+}
+
+.attachment-preview-text {
+  flex: 1;
+  margin: 0;
+  padding: 1rem;
+  overflow: visible;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  font: 0.8rem/1.55 'JetBrains Mono', Consolas, monospace;
+  tab-size: 2;
+}
+
+.attachment-preview-image {
+  max-width: 100%;
+  height: auto;
+  margin: auto;
+  object-fit: contain;
+}
+
+.attachment-preview-frame {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: #fff;
+}
+
 .project-knowledge-header {
   display: flex;
   flex-shrink: 0;
