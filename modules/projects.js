@@ -19,6 +19,9 @@ var MEETING_ACTIVE_PROJECT_KEY='meeting_active_project';
 var MEETING_PROTOCOL_DEFAULT_STATUS='open';
 var PROJECT_PAGE_DRAFT_KEY='projektDashboard.projectPageDraft';
 var PROJECT_PAGE_STATE_KEY='projektDashboard.projectPageState';
+var PROJECT_PAGE_STATE_SAVE_DELAY_MS=500;
+var projectPageStateSaveTimer=null;
+var lastSavedProjectPageState=null;
 var SECRET_VIEW_STATE={};
 var HOSTING_CHECKS={};
 var HOSTING_CHECKS_ERROR='';
@@ -4892,9 +4895,27 @@ function saveProjectPageState(){
     }
   };
 
+  // localStorage writes are synced to the server, so unchanged snapshots must not be written again.
+  var serialized=JSON.stringify(snapshot);
+  if(serialized===lastSavedProjectPageState)return;
   try {
-    window.localStorage.setItem(PROJECT_PAGE_STATE_KEY, JSON.stringify(snapshot));
+    window.localStorage.setItem(PROJECT_PAGE_STATE_KEY, serialized);
+    lastSavedProjectPageState=serialized;
   } catch(_err) {}
+}
+
+function scheduleProjectPageStateSave(){
+  window.clearTimeout(projectPageStateSaveTimer);
+  projectPageStateSaveTimer=window.setTimeout(function(){
+    projectPageStateSaveTimer=null;
+    saveProjectPageState();
+  },PROJECT_PAGE_STATE_SAVE_DELAY_MS);
+}
+
+function flushProjectPageStateSave(){
+  window.clearTimeout(projectPageStateSaveTimer);
+  projectPageStateSaveTimer=null;
+  saveProjectPageState();
 }
 
 function restoreProjectPageState(){
@@ -10963,12 +10984,12 @@ function bindForm(){
   document.addEventListener('scroll',function(){
     var projectList=byId('project-list');
     if(projectList && document.getElementById('projects')&&document.getElementById('projects').classList.contains('active')){
-      saveProjectPageState();
+      scheduleProjectPageStateSave();
     }
   },true);
 
-  window.addEventListener('beforeunload',saveProjectPageState);
-  window.addEventListener('pagehide',saveProjectPageState);
+  window.addEventListener('beforeunload',flushProjectPageStateSave);
+  window.addEventListener('pagehide',flushProjectPageStateSave);
 }
 
 function readProjectWorkflow(projectId,workflowId){

@@ -120,3 +120,42 @@ test('project details group counts, status and effort without losing the task ac
   assert.match(html, /Aufwand & Zeitraum[\s\S]*Restaufwand[\s\S]*Arbeitszeit/);
   assert.match(html, /data-action="open-task" data-id="one" data-task-id="t1"/);
 });
+
+test('project page state is written once after scrolling and not rewritten when unchanged', () => {
+  const writes = [];
+  const timers = new Map();
+  let nextTimer = 1;
+  const list = {scrollTop: 0, querySelectorAll() { return []; }};
+  const window = {
+    location: {hash: '#page=projects', origin: 'http://localhost'},
+    scrollY: 0,
+    localStorage: {getItem() { return null; }, setItem(key, value) { writes.push([key, value]); }},
+    setTimeout(fn) { const id = nextTimer++; timers.set(id, fn); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    DataLayer: {}
+  };
+  const document = {
+    readyState: 'loading',
+    addEventListener() {},
+    querySelector() { return null; },
+    documentElement: {scrollTop: 0},
+    getElementById(id) { return id === 'project-list' ? list : null; }
+  };
+  const source = fs.readFileSync(path.join(__dirname, '../modules/projects.js'), 'utf8')
+    .replace('var projectPageWasActive=false;', 'window.projectPageStateTest={schedule:scheduleProjectPageStateSave,flush:flushProjectPageStateSave};\nvar projectPageWasActive=false;');
+  vm.runInNewContext(source, {window, document, console, URL, Date});
+  const state = window.projectPageStateTest;
+
+  for (let top = 1; top <= 30; top++) { list.scrollTop = top; state.schedule(); }
+  assert.equal(writes.length, 0);
+  assert.equal(timers.size, 1);
+  timers.forEach(fn => fn());
+  timers.clear();
+  assert.equal(writes.length, 1);
+  assert.equal(JSON.parse(writes[0][1]).listScrollTop, 30);
+
+  state.schedule();
+  timers.forEach(fn => fn());
+  state.flush();
+  assert.equal(writes.length, 1);
+});
