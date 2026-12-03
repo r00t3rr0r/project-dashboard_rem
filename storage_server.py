@@ -21,6 +21,7 @@ import tempfile
 import time
 import urllib.request
 import hosting_monitor
+import repo_search
 import screenshot_capture
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,6 +35,7 @@ BACKUP_STAMP_PATH = os.path.join(ROOT, 'data', 'projekt-dashboard.backup.stamp')
 KV_SNAPSHOT_PATH = os.path.join(ROOT, 'data', '.projekt-dashboard.snapshot.json')
 KV_SNAPSHOT_GZIP_PATH = KV_SNAPSHOT_PATH + '.gz'
 KNOWLEDGE_DIR = os.path.join(ROOT, 'data', 'project-knowledge')
+REPO_CACHE_DIR = os.path.join(ROOT, 'data', 'repo-cache')
 KNOWLEDGE_DRAFT_DIR = os.path.join(ROOT, 'data', 'project-knowledge-drafts')
 MEETINGS_DIR = os.path.join(ROOT, 'data', 'meetings')
 TASK_ATTACHMENT_DIR = os.path.join(ROOT, 'data', 'task-attachments')
@@ -758,6 +760,9 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == '/api/github/e2e-workflow':
             self._handle_github_e2e_workflow_post()
+            return
+        if parsed.path == '/api/github/repo-search':
+            self._handle_github_repo_search_post()
             return
         if parsed.path == '/api/routines/execute':
             self._handle_routine_execute_post()
@@ -2798,6 +2803,26 @@ class StorageHandler(BaseHTTPRequestHandler):
 
     def _read_github_token_header(self):
         return str(self.headers.get('X-GitHub-Token', '') or '').strip()
+
+    def _handle_github_repo_search_post(self):
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        try:
+            copy = repo_search.ensure_repo_copy(REPO_CACHE_DIR, payload.get('owner'), payload.get('repo'),
+                                                payload.get('branch') or '', self._read_github_token_header())
+            result = repo_search.search_repo(copy['path'], payload.get('terms'), payload.get('maxBytes') or 24000)
+        except repo_search.RepoSearchError as exc:
+            self._send_json({'error': str(exc)}, status=exc.status)
+            return
+        except Exception as exc:
+            print('[RepoSearch] ' + str(exc))
+            self._send_json({'error': 'Codesuche fehlgeschlagen.'}, status=500)
+            return
+        result.update({'ok': True, 'branch': copy['branch'], 'commit': copy['commit'], 'copy': copy['action'],
+                       'checkedAt': copy['checkedAt']})
+        self._send_json(result)
 
     def _handle_github_e2e_workflow_post(self):
         payload, error = self._read_json_payload()

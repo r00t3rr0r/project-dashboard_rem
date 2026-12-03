@@ -93,7 +93,7 @@ function harness(provider, tree) {
      window.testCollectKnowledgeContextSources=collectKnowledgeContextSources;
      window.testHandleInfoHubAction=handleInfoHubAction;
      window.testBuildout={parse:parseKnowledgeBuildoutResult,prompt:buildKnowledgeBuildoutPrompt,ensure:ensureKnowledgeBuildout,steps:KNOWLEDGE_BUILDOUT_STEPS,
-       catalog:buildKnowledgeBuildoutCatalog,select:selectKnowledgeBuildoutSources,repoFiles:selectRepoKnowledgeFiles,loadRepo:loadRepoKnowledge,merge:mergeKnowledgeSections,join:joinKnowledgeContinuation};
+       catalog:buildKnowledgeBuildoutCatalog,select:selectKnowledgeBuildoutSources,repoFiles:selectRepoKnowledgeFiles,loadRepo:loadRepoKnowledge,merge:mergeKnowledgeSections,join:joinKnowledgeContinuation,codeAnswer:parseKnowledgeCodeAnswer};
      window[NAMESPACE]={`
   );
   const sandbox={window,document,URL,URLSearchParams,Date,console,TextEncoder,TextDecoder,atob,AbortController,
@@ -1124,6 +1124,62 @@ test('Wissensaufbau fordert den Rest an, wenn eine Antwort ohne Abschlussblöcke
   assert.equal(calls,2);
   const saved=h.documentHistory.find(entry=>entry.name==='Wissensbasis-01-Projektziel-und-Umfang.md');
   assert.equal(saved.markdown,'# Projektziel & Umfang\n\n## Zweck\nTeil eins.\n\n## Zielgruppe\nAgenturen.');
+});
+
+test('Rückfrage wird per Codesuche im verknüpften Repository beantwortet und nur als Entwurf eingetragen',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen');
+  let id=0;
+  h.window.DataLayer.generateId=()=> 'doc-'+(++id);
+  const prompts=[];
+  const answers=[
+    '===DOKUMENT===\n# Projektziel & Umfang\n\n## Zweck\nPlattform.\n===ZUSAMMENFASSUNG===\nOk.\n===STATUS===\nunvollständig\n===RÜCKFRAGEN===\n- Welche Datenbank wird genutzt? | Persistenz unklar',
+    '- createPool\nDATABASE_URL\nDas ist keine: Erklärung',
+    '===ANTWORT===\nPostgreSQL über einen Connection-Pool.\n===BELEGE===\n- src/db.js:2\n- unbelegt'
+  ];
+  h.window.LocalOllama.generate=async(path,payload)=>{prompts.push(payload.knowledgePrompt);return {markdown:answers[prompts.length-1]};};
+  let searchRequest=null;
+  h.window.testOverrides.githubFetch=async(url,options)=>{
+    if(url!=='/api/github/repo-search')return {ok:true,json:async()=>[]};
+    searchRequest={options,body:JSON.parse(options.body)};
+    return {ok:true,json:async()=>({ok:true,branch:'main',commit:'abcdef1234567',matchedFiles:1,totalFiles:9,
+      snippets:[{path:'src/db.js',startLine:1,endLine:3,text:'    1| const { Pool } = require("pg");\n    2| const pool = new Pool();',terms:['createPool']}]})};
+  };
+  const flush=async()=>{for(let i=0;i<80;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  const click=(action,attrs={})=>dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?action:(attrs[name]??null)})}});
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  click('buildout-run');
+  await flush();
+  const current=dialog.querySelector('[data-buildout-current]');
+  assert.match(current.innerHTML,/data-knowledge-editor-action="buildout-code-search" data-question-index="0"/);
+  dialog.listeners.input({target:{value:'Eigene Notiz',getAttribute:name=>name==='data-buildout-answer'?'0':null}});
+  click('buildout-code-search',{'data-question-index':'0'});
+  await flush();
+  assert.equal(prompts.length,3);
+  assert.match(prompts[1],/Frage: Welche Datenbank wird genutzt\?/);
+  assert.deepEqual(searchRequest.body.terms.slice(0,2),['createPool','DATABASE_URL']);
+  assert(searchRequest.body.terms.includes('Datenbank'));
+  assert(!searchRequest.body.terms.some(term=>/Erklärung/.test(term)));
+  assert.equal(searchRequest.body.owner,'acme');
+  assert.equal(searchRequest.body.repo,'demo');
+  assert.match(prompts[2],/=== Fundstelle: src\/db\.js ===\n    1\| const \{ Pool \}/);
+  assert.match(current.innerHTML,/Eigene Notiz\n\nPostgreSQL über einen Connection-Pool\.\n\(Quelle: Repository acme\/demo @ abcdef1 – src\/db\.js:2\)<\/textarea>/);
+  assert.match(current.innerHTML,/Antwort aus dem Code eingetragen/);
+  assert.equal(h.project.aiKnowledge.buildout.steps.goal.questions.length,1);
+  assert.equal(h.project.aiKnowledge.buildout.steps.goal.answers.length,0);
+});
+
+test('Codesuche übernimmt nichts, wenn die Fundstellen die Frage nicht belegen',()=>{
+  const {codeAnswer}=harness('ollama',{tree:[]}).window.testBuildout;
+  assert.equal(codeAnswer('===ANTWORT===\nNICHT GEFUNDEN\n===BELEGE===\n').found,false);
+  assert.equal(codeAnswer('===ANTWORT===\n**Nicht gefunden.**').found,false);
+  const found=codeAnswer('===ANTWORT===\nExpress 4.\n===BELEGE===\n- package.json:12\n- Begründung ohne Pfad');
+  assert.equal(found.answer,'Express 4.');
+  assert.deepEqual(Array.from(found.evidence),['package.json:12']);
 });
 
 test('Fortsetzungsteile werden ohne Wiederholungen angefügt',()=>{

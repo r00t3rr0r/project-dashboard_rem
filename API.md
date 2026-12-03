@@ -293,6 +293,29 @@ Wie alle GitHub-Routen erfordert sie eine angemeldete Sitzung; der Token wird pe
 
 Liefert die Branch-Liste (100 pro Seite) analog GitHub REST API v3.
 
+### `POST /api/github/repo-search`
+
+Durchsucht eine serverseitige Kopie des Repositorys (`repo_search.py`). Body:
+`{"owner":"acme","repo":"app","branch":"main","terms":["createPool","DATABASE_URL"],"maxBytes":24000}`
+(`branch` optional, sonst Standard-Branch; 1–16 Suchbegriffe mit 3–80 Zeichen; `maxBytes` 1000–60000).
+
+- Die Kopie liegt unter `data/repo-cache/<owner>__<repo>` (flacher Klon, Tiefe 1). Vor jeder Suche prüft
+  `git ls-remote` mit dem Token aus `X-GitHub-Token` den Zugriff und den aktuellen Stand; nur wenn sich der
+  Remote-Stand geändert hat, wird nachgeladen. Der Token wird nur als HTTP-Header des jeweiligen Git-Aufrufs
+  übergeben und nie gespeichert.
+- Gesucht wird mit `git grep` (Groß-/Kleinschreibung egal, nur Textdateien). Dateien werden nach der Anzahl
+  verschiedener Treffer in Inhalt und Pfad gewichtet; Abhängigkeits-, Build-, Binär- und Secret-Dateien
+  (`.env`, Schlüssel, Lockfiles, `node_modules` …) werden übersprungen, `.env.example` u. ä. bleiben erlaubt.
+  Werte von Passwort-, Token- und Key-Zuweisungen sowie bekannte Token-Formate werden mit `***` maskiert.
+- Antwort: `{"ok":true,"branch":"main","commit":"<sha>","copy":"cloned|updated|unchanged","terms":[...],
+  "matchedFiles":3,"totalFiles":120,"snippets":[{"path":"src/db.js","startLine":1,"endLine":9,"text":"    2| ...","terms":[...]}]}`
+- Fehler: 400 ungültige Eingaben, 403 Repository nicht gefunden oder kein Zugriff, 404 Branch/leeres
+  Repository, 502/504 Git- oder Netzwerkfehler.
+
+Genutzt von „Im Code suchen“ bei den Rückfragen im Wissensaufbau: Die KI leitet Suchbegriffe ab und beantwortet
+die Frage ausschließlich anhand der Fundstellen, mit Pfad:Zeile als Beleg. Die Antwort wird nur als Entwurf in das
+Antwortfeld eingetragen. Abgelehnte Tokens fallen auf den zentralen Token und zuletzt auf anonymen Zugriff zurück.
+
 ### GitHub-Commits in QuickTask
 
 Im Dialog "Neue Aufgabe" laedt "Neue GitHub-Commits abrufen" alle Seiten der

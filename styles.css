@@ -6092,6 +6092,16 @@ body.light-mode .team-load-done-section button.team-load-done-open:hover {
 .kw-buildout-result h5 { display: flex; align-items: center; gap: 0.35rem; margin: 0; font-size: 0.88rem; }
 .kw-buildout-questions h5 .material-symbols-rounded { color: var(--accent-yellow); font-size: 1.1rem; }
 .kw-buildout-questions .kw-field small { font-weight: 400; color: var(--text-muted); }
+.kw-buildout-question { display: grid; gap: 0.35rem; }
+.kw-code-search { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+.kw-code-search .btn { padding: 0.3rem 0.65rem; font-size: 0.78rem; gap: 0.3rem; }
+.kw-code-search .btn .material-symbols-rounded { font-size: 1rem; }
+.kw-code-search-status { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.76rem; color: var(--text-secondary); overflow-wrap: anywhere; }
+.kw-code-search-status .material-symbols-rounded { font-size: 1rem; color: var(--accent-blue); }
+.kw-code-search-status.is-done { color: var(--accent-green); }
+.kw-code-search-status.is-error { color: var(--accent-red); }
+.kw-spin { animation: kw-spin 1.1s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .kw-spin { animation: none; } }
 .kw-buildout-result { display: grid; gap: 0.5rem; padding: 0.85rem; border: 1px solid var(--border-color); border-radius: 0.75rem; background: var(--bg-card); }
 .kw-buildout-result h5 .material-symbols-rounded { color: var(--accent-purple); font-size: 1.1rem; }
 .kw-buildout-result p { margin: 0; color: var(--text-secondary); font-size: 0.82rem; }
