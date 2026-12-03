@@ -60,7 +60,7 @@ function harness(provider, tree) {
   };
   function element(){
     const listeners={},children={};
-    return {innerHTML:'',textContent:'',open:false,disabled:false,hidden:false,listeners,
+    return {innerHTML:'',textContent:'',open:false,disabled:false,hidden:false,listeners,style:{},
       classList:{toggle(){},add(){},remove(){}},
       setAttribute(){},addEventListener:(name,fn)=>{listeners[name]=fn;},
       appendChild(text){this.innerHTML=String(text).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');},
@@ -180,11 +180,9 @@ test('Projektwissen KI erzeugen liefert dem Wissensaufbau belegte Fakten für di
   const panel=h.dialogs[0].querySelector('[data-run-areas]').innerHTML;
   assert.equal((panel.match(/class="kw-phase is-done"/g)||[]).length,6);
   assert.match(panel,/data-area-step="deploy"[^]*?Quelle\(n\)[^]*?docker-compose\.yml[^]*?Abschnitt 1 von 1 · 1 Fakt\(en\)[^]*?Fertig/);
-  const areaProgress=h.dialogs[0].querySelector('[data-run-area-progress]');
-  assert(areaProgress.max>=6);
-  assert.equal(areaProgress.value,areaProgress.max);
-  assert.match(h.dialogs[0].querySelector('[data-run-area-summary]').textContent,
-    new RegExp('^6 von 6 Bereichen mit Quellen · '+areaProgress.max+' von '+areaProgress.max+' Abschnitten verarbeitet · '+areaProgress.max+' Fakt\\(en\\) gefunden$'));
+  assert.equal(h.dialogs[0].querySelector('[data-run-area-fill]').style.width,'100%');
+  const summary=h.dialogs[0].querySelector('[data-run-area-summary]').textContent.match(/^6 von 6 Bereichen mit Quellen · (\d+) von (\d+) Abschnitten verarbeitet · (\d+) Fakt\(en\) gefunden$/);
+  assert(summary&&Number(summary[1])>=6&&summary[1]===summary[2]&&summary[2]===summary[3]);
   await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
   assert.match(h.dialogs[1].querySelector('[data-run-areas]').innerHTML,/data-area-step="stack"[^]*?aus dem Zwischenstand[^]*?Fertig/);
 });
@@ -408,7 +406,7 @@ test('Fortschritt und vorhandene Abschnitte bleiben waehrend langer KI-Anfragen 
   assert.match(h.elements['knowledge-preview-p1'].textContent,/Erster Abschnitt/);
   assert.match(preview.textContent,/Erster Abschnitt <code>/);
   assert.equal(preview.scrollTop,400);
-  assert.equal(body.scrollTop,600);
+  assert.equal(body.scrollTop,undefined);
   assert.equal(h.elements['knowledge-preview-p1'].scrollTop,200);
   preview.scrollTop=10;
   body.scrollTop=20;
@@ -428,7 +426,7 @@ test('Fortschritt und vorhandene Abschnitte bleiben waehrend langer KI-Anfragen 
   assert.equal(preview.textContent,h.saved[0].payload.markdown);
   assert.match(preview.textContent,/Erster Abschnitt <code>[\s\S]*Zweiter Abschnitt/);
   assert.equal(preview.scrollTop,800);
-  assert.equal(body.scrollTop,900);
+  assert.equal(body.scrollTop,20);
 });
 
 test('abgeschnittene Live-Ausgabe wird vor der Wiederholung entfernt und nicht gespeichert',async()=>{
@@ -515,6 +513,41 @@ test('ein neuer Commit und eine neue Datei erzeugen nur wenige Abschnitte neu',a
   assert(Object.keys(h.drafts.at(-1).items).every(key=>/^v2:[a-f0-9]{16}:\d+$/.test(key)));
 });
 
+test('Erzeugungsdialog zeigt Prozessschritte, Hinweis und passende Aktionen',async()=>{
+  const h=harness('ollama',{tree:[{path:'app.js',type:'blob'}]});
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  let calls=0;
+  h.window.LocalOllama.generate=async()=>{if(++calls===1)await gate;return {markdown:'- Abschnitt '+calls,model:'m'};};
+  const pending=h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  for(let i=0;i<20;i++)await new Promise(resolve=>setImmediate(resolve));
+  const dialog=h.dialogs[0];
+  const el=selector=>dialog.querySelector(selector);
+  assert.match(dialog.innerHTML,/KI-Projektwissen erzeugen[^]*Demo · acme\/demo · Ollama \(lokal\) · \S+<\/p>/);
+  assert.match(el('[data-run-steps]').innerHTML,/is-done[^]*Vorbereiten[^]*is-done[^]*Dateibaum[^]*is-done[^]*Commits[^]*is-done[^]*Dateien[^]*is-active" aria-current="step"[^]*KI-Abschnitte[^]*is-pending[^]*Speichern/);
+  assert.match(el('[data-run-progress-label]').textContent,/^Schritt 5\/6 · KI erstellt die Abschnitte \(0 von 4\)$/);
+  assert.equal(el('[data-run-percent]').textContent,'67 %');
+  assert.match(el('[data-run-callout]').innerHTML,/Bitte warten:[^]*Der Schritt „KI-Abschnitte“ läuft automatisch/);
+  assert.equal(el('[data-run-stop]').hidden,false);
+  assert.equal(el('[data-run-buildout]').hidden,true);
+  assert.equal(el('[data-run-x]').disabled,true);
+  release();
+  await pending;
+  assert.match(el('[data-run-steps]').innerHTML,/^(?:(?!is-active|is-pending)[^])*$/);
+  assert.equal(el('[data-run-percent]').textContent,'100 %');
+  assert.match(el('[data-run-callout]').className,/is-done/);
+  assert.match(el('[data-run-callout]').innerHTML,/Wissensaufbau öffnen/);
+  assert.equal(el('[data-run-stop]').hidden,true);
+  assert.equal(el('[data-run-restart]').hidden,true);
+  assert.equal(el('[data-run-tasks]').hidden,false);
+  assert.equal(el('[data-run-buildout]').hidden,false);
+  assert.equal(el('[data-run-x]').disabled,false);
+  el('[data-run-buildout]').listeners.click();
+  assert.equal(dialog.removed,true);
+  assert.equal(h.dialogs.length,2);
+  assert.match(h.dialogs[1].innerHTML,/data-knowledge-editor-action="mode" data-mode="buildout"/);
+});
+
 test('Abbrechen im Popup beendet die Anfrage und speichert keine Datei',async()=>{
   const h=harness('ollama',{tree:[]});
   let signal;
@@ -530,6 +563,10 @@ test('Abbrechen im Popup beendet die Anfrage und speichert keine Datei',async()=
   dialog.querySelector('[data-run-stop]').listeners.click();
   await assert.rejects(pending,/abgebrochen/);
   assert(signal.aborted);
+  assert.match(dialog.querySelector('[data-run-callout]').innerHTML,/Pausiert:[^]*„Fortsetzen“/);
+  assert.equal(dialog.querySelector('[data-run-restart]').hidden,false);
+  assert.equal(dialog.querySelector('[data-run-restart-label]').textContent,'Fortsetzen');
+  assert.match(dialog.querySelector('[data-run-steps]').innerHTML,/is-waiting[^]*KI-Abschnitte/);
   assert.equal(h.project.aiKnowledge.lastStatus,'stopped');
   assert.equal(h.saved.length,0);
 });
