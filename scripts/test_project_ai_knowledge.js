@@ -94,7 +94,7 @@ function harness(provider, tree) {
      window.testHandleInfoHubAction=handleInfoHubAction;
      window.testBuildout={parse:parseKnowledgeBuildoutResult,prompt:buildKnowledgeBuildoutPrompt,ensure:ensureKnowledgeBuildout,steps:KNOWLEDGE_BUILDOUT_STEPS,
        catalog:buildKnowledgeBuildoutCatalog,select:selectKnowledgeBuildoutSources,repoFiles:selectRepoKnowledgeFiles,loadRepo:loadRepoKnowledge,merge:mergeKnowledgeSections,join:joinKnowledgeContinuation,codeAnswer:parseKnowledgeCodeAnswer,
-       chunks:rawKnowledgeChunks,pending:pendingRawKnowledge};
+       chunks:rawKnowledgeChunks,pending:pendingRawKnowledge,dedupe:dedupeKnowledgeDocument};
      window[NAMESPACE]={`
   );
   const sandbox={window,document,URL,URLSearchParams,Date,console,TextEncoder,TextDecoder,atob,AbortController,
@@ -177,6 +177,34 @@ test('Projektwissen KI erzeugen liefert dem Wissensaufbau belegte Fakten für di
   chunks(markdown).filter(chunk=>steps.some(step=>step.title===chunk.heading)).forEach(chunk=>{
     assert.deepEqual(Array.from(chunk.steps),[steps.find(step=>step.title===chunk.heading).id]);
   });
+  const panel=h.dialogs[0].querySelector('[data-run-areas]').innerHTML;
+  assert.equal((panel.match(/class="kw-phase is-done"/g)||[]).length,6);
+  assert.match(panel,/data-area-step="deploy"[^]*?Quelle\(n\)[^]*?docker-compose\.yml[^]*?Abschnitt 1 von 1 · 1 Fakt\(en\)[^]*?Fertig/);
+  const areaProgress=h.dialogs[0].querySelector('[data-run-area-progress]');
+  assert(areaProgress.max>=6);
+  assert.equal(areaProgress.value,areaProgress.max);
+  assert.match(h.dialogs[0].querySelector('[data-run-area-summary]').textContent,
+    new RegExp('^6 von 6 Bereichen mit Quellen · '+areaProgress.max+' von '+areaProgress.max+' Abschnitten verarbeitet · '+areaProgress.max+' Fakt\\(en\\) gefunden$'));
+  await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  assert.match(h.dialogs[1].querySelector('[data-run-areas]').innerHTML,/data-area-step="stack"[^]*?aus dem Zwischenstand[^]*?Fertig/);
+});
+
+test('Fortschritt der Bereichsfakten zeigt Bereiche ohne Quellen und bricht sichtbar ab',async()=>{
+  const h=harness('ollama',{tree:[{path:'app.js',type:'blob'}]});
+  await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  const panel=h.dialogs[0].querySelector('[data-run-areas]').innerHTML;
+  for(const id of ['data','interfaces','setup','deploy'])assert.match(panel,new RegExp('is-skipped" data-area-step="'+id+'"[^]*?Keine passenden Dateien[^]*?Keine Quellen'));
+  assert.match(panel,/is-done" data-area-step="stack"/);
+  assert.match(h.dialogs[0].querySelector('[data-run-area-summary]').textContent,/^2 von 6 Bereichen mit Quellen/);
+  const failing=harness('ollama',{tree:[{path:'app.js',type:'blob'}]});
+  failing.window.LocalOllama.generate=async(path,payload)=>{
+    if(/Bereich "/.test(payload.knowledgePrompt))throw new Error('Modell weg');
+    return {markdown:'Kontext',model:'m'};
+  };
+  await assert.rejects(failing.window.ProjectsModule.generateAiKnowledgeForProject('p1'),/Modell weg/);
+  const failed=failing.dialogs[0].querySelector('[data-run-areas]').innerHTML;
+  assert.match(failed,/is-error" data-area-step="stack"[^]*?Abgebrochen/);
+  assert.match(failed,/is-error" data-area-step="structure"[^]*?Abgebrochen/);
 });
 
 test('ein unvollstaendiger GitHub-Dateibaum wird nicht als vollstaendig gespeichert',async()=>{
@@ -1059,9 +1087,74 @@ test('Wissensaufbau kürzt das bisherige Bereichsdokument nie mitten im Text und
   assert.match(merged.markdown,/## Zielgruppe\nEventagenturen und Messen/);
   assert.doesNotMatch(merged.markdown,/Budget\?/);
   assert.match(merged.markdown,/## Erfolgskriterien\n- 100 Nutzer$/);
-  assert.deepEqual({...merged.stats},{replaced:2,extended:1,added:1,unchanged:0});
+  assert.deepEqual({...merged.stats},{replaced:2,extended:1,added:1,unchanged:0,deduplicated:0,updated:0,conflicts:0});
   assert.equal(merge(previous,'keine Änderungen',built.documentPlan.visibleKeys).markdown,previous);
   assert.match(merge(previous,'## Zielgruppe\nB2B',['zielgruppe']).markdown,/## Zielgruppe\nAgenturen\nB2B/);
+});
+
+test('Bereichsdokumente führen doppelte Fakten zusammen statt sie zu wiederholen',()=>{
+  const {dedupe}=harness('ollama',{tree:[]}).window.testBuildout;
+  const doc=['# Architektur','',
+    '## Komponenten','- Express-Server liefert die REST-API aus (server.js)','- **Express-Server** liefert die REST-API aus','- Express-Server liefert die REST-API und statische Dateien aus (README.md)','- Port: 8080','- Port: 8080',
+    '','## Datenfluss','- Express-Server liefert die REST-API aus','- Port: 8080','',
+    '## Offene Punkte','- Express-Server liefert die REST-API aus?','',
+    '## Befehle','```bash','npm start','npm start','```'].join('\n');
+  const result=dedupe(doc);
+  assert.equal(result.markdown,['# Architektur','',
+    '## Komponenten','- Express-Server liefert die REST-API und statische Dateien aus (README.md)','- Port: 8080',
+    '','## Datenfluss','- Port: 8080','',
+    '## Offene Punkte','- Express-Server liefert die REST-API aus?','',
+    '## Befehle','```bash','npm start','npm start','```'].join('\n'));
+  assert.equal(result.removed,4);
+  assert.match(dedupe('# A\n\n## Eins\n- Express-Server liefert die REST-API aus\n\n## Zwei\n- Express-Server liefert die REST-API aus').markdown,
+    /## Zwei\n- Express-Server liefert die REST-API aus$/);
+  assert.deepEqual({...dedupe(result.markdown)},{markdown:result.markdown,removed:0,updated:0,conflicts:0});
+});
+
+test('Wissensaufbau vervollständigt Abschnitte mit ähnlicher Überschrift und wächst bei Wiederholung nicht',()=>{
+  const {merge}=harness('ollama',{tree:[]}).window.testBuildout;
+  const previous='# Architektur & Tech-Stack\n\n## Sprachen, Frameworks und Versionen\n- Node.js 18 mit Express (package.json)\n\n## Komponenten\n'
+    +Array.from({length:12},(_,i)=>'- Modul '+i+' verarbeitet Daten der Stufe '+i).join('\n');
+  const answer='## Sprachen und Frameworks\n- Node.js 20 mit Express (package.json)\n\n## Komponenten\n- Modul 3 verarbeitet Daten der Stufe 3\n- Modul 12 verarbeitet Daten der Stufe 12';
+  const merged=merge(previous,answer,['sprachen, frameworks und versionen']);
+  assert.equal((merged.markdown.match(/^## /gm)||[]).length,2);
+  assert.match(merged.markdown,/## Sprachen, Frameworks und Versionen\n- Node\.js 20 mit Express \(package\.json\)\n\n## Komponenten/);
+  assert.doesNotMatch(merged.markdown,/Node\.js 18/);
+  assert.equal((merged.markdown.match(/Modul 3 verarbeitet/g)||[]).length,1);
+  assert.match(merged.markdown,/- Modul 11 verarbeitet Daten der Stufe 11\n- Modul 12 verarbeitet Daten der Stufe 12$/);
+  assert.equal(merge(merged.markdown,answer,['sprachen, frameworks und versionen','komponenten']).markdown,merged.markdown);
+});
+
+test('Inhaltsvergleich erkennt gleiche Aussagen trotz Schreibweise und trennt Werte, Quellen und Aufzählungen',()=>{
+  const {dedupe}=harness('ollama',{tree:[]}).window.testBuildout;
+  const section=lines=>dedupe('# T\n\n## A\n'+lines.join('\n')).markdown.replace('# T\n\n## A\n','');
+  assert.equal(section(['- Abhängigkeiten werden mit npm installiert (package.json)','* Abhaengigkeit wird mit **npm** installiert (Quelle: README)']),
+    '- Abhängigkeiten werden mit npm installiert (package.json)');
+  assert.equal(section(['- Webserver ist Express (package.json)','- Webserver ist Express 4.19 (package.json)']),'- Webserver ist Express 4.19 (package.json)');
+  assert.equal(section(['- Port 8080 (Frontend)','- Port 3000 (Backend)']),'- Port 8080 (Frontend)\n- Port 3000 (Backend)');
+  const steps=['- Schritt 1 installiert die Abhängigkeiten','- Schritt 2 installiert die Abhängigkeiten','- Schritt 3 installiert die Abhängigkeiten'];
+  assert.equal(section(steps),steps.join('\n'));
+  assert.equal(section(['| Name | Wert |','|---|---|','| Port | 8080 |','| Port | 8080 |']),'| Name | Wert |\n|---|---|\n| Port | 8080 |');
+  const endpoints=['- GET /api/items liefert alle Einträge (routes.js)','- GET /api/users liefert alle Einträge (routes.js)'];
+  assert.deepEqual({...dedupe('# T\n\n## A\n'+endpoints.join('\n'))},{markdown:'# T\n\n## A\n'+endpoints.join('\n'),removed:0,updated:0,conflicts:0});
+});
+
+test('Wissensaufbau ersetzt überholte Werte, ergänzt Aufzählungen und vermerkt offene Widersprüche',()=>{
+  const {merge,dedupe}=harness('ollama',{tree:[]}).window.testBuildout;
+  const previous='# Setup\n\n## Laufzeit\n- Node.js 18 als Laufzeitumgebung (package.json)\n- Datenbank liegt unter data/app.db\n\n## Module\n- Modul 1 verarbeitet Importe\n- Modul 2 verarbeitet Importe\n- Modul 3 verarbeitet Importe';
+  const merged=merge(previous,'## Laufzeit\n- Node.js 20 als Laufzeitumgebung (.nvmrc)\n\n## Module\n- Modul 4 verarbeitet Importe',[]);
+  assert.match(merged.markdown,/## Laufzeit\n- Node\.js 20 als Laufzeitumgebung \(\.nvmrc\)\n- Datenbank liegt unter data\/app\.db\n/);
+  assert.doesNotMatch(merged.markdown,/Node\.js 18/);
+  assert.match(merged.markdown,/- Modul 3 verarbeitet Importe\n- Modul 4 verarbeitet Importe$/);
+  assert.equal(merged.stats.updated,1);
+  assert.equal(merged.stats.conflicts,0);
+  const conflicting=dedupe('# Setup\n\n## Laufzeit\n- Node.js 18 als Laufzeitumgebung\n\n## Betrieb\n- Node.js 20 als Laufzeitumgebung auf dem Server');
+  assert.equal(conflicting.conflicts,1);
+  assert.match(conflicting.markdown,/## Offene Punkte\n- Widersprüchliche Angaben prüfen: „Node\.js 18 als Laufzeitumgebung“ ↔ „Node\.js 20 als Laufzeitumgebung auf dem Server“$/);
+  assert.equal(dedupe(conflicting.markdown).markdown,conflicting.markdown);
+  const resolved=merge(conflicting.markdown,'## Laufzeit\n- Node.js 20 als Laufzeitumgebung',['laufzeit']);
+  assert.doesNotMatch(resolved.markdown,/Widersprüchliche Angaben|Offene Punkte|Node\.js 18/);
+  assert.equal(resolved.stats.conflicts,0);
 });
 
 test('Verbesserungsdurchlauf schließt Lücken, ergänzt Querverweise und behält vorhandene Inhalte',async()=>{

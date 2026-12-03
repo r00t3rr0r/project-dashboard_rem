@@ -6273,12 +6273,14 @@ function buildKnowledgeBuildoutPrompt(options){
       +'Widerspricht sie dem bisherigen Bereichsdokument, gilt die Rohdatei und du aktualisierst den betroffenen Abschnitt.\n':'');
   var hasDocument=!!String(options.stepDocument||'').trim();
   var documentRule=hasDocument
-    ?'Es gibt bereits ein Bereichsdokument (siehe unten). Gib hier NUR die Abschnitte aus, die du neu anlegst oder änderst – '
-      +'jeden vollständig, beginnend mit seiner exakt gleichen "## "-Überschrift. Unveränderte Abschnitte lässt du weg; sie bleiben automatisch erhalten. '
-      +'Abschnitte mit dem Vermerk '+KNOWLEDGE_SECTION_OMITTED+' kennst du nicht vollständig: dort gibst du nur neue Zeilen aus, die ergänzt werden. '
-      +'Neue Pflichtpunkte als eigener "## "-Abschnitt; Unbekanntes unter "## Offene Punkte". Ändert sich nichts, schreibe nur "keine Änderungen".\n'
+    ?'Es gibt bereits ein Bereichsdokument (siehe unten); es soll vollständiger werden, nicht länger. Gleiche Neues mit dem Vorhandenen ab: '
+      +'Bekanntes weglassen, Genaueres oder Aktuelleres ersetzt die alte Aussage, Fehlendes in den passenden Abschnitt. '
+      +'Gib NUR neue oder geänderte Abschnitte aus, jeden vollständig, ohne Wiederholungen, mit exakt gleicher "## "-Überschrift; '
+      +'unveränderte bleiben automatisch erhalten. Abschnitte mit '+KNOWLEDGE_SECTION_OMITTED+' kennst du nicht: dort nur neue Zeilen. '
+      +'Neuer "## "-Abschnitt nur für einen fehlenden Pflichtpunkt; Unbekanntes unter "## Offene Punkte", Beantwortetes dort entfernen. '
+      +'Ändert sich nichts: nur "keine Änderungen".\n'
     :'Vollständiges Markdown-Dokument für diesen Bereich (Überschrift "# '+step.title+'", je Pflichtpunkt ein "## "-Abschnitt; '
-      +'Unbekanntes unter "## Offene Punkte").\n';
+      +'jede Information nur einmal; Unbekanntes unter "## Offene Punkte").\n';
   var suffix='\n\nAntworte exakt in diesem Format:\n===DOKUMENT===\n'+documentRule
     +'===ZUSAMMENFASSUNG===\nZwei Sätze zum Stand dieses Bereichs.\n'
     +'===STATUS===\nvollständig oder unvollständig\n'
@@ -6376,30 +6378,257 @@ function knowledgeSectionBody(text){
   return String(text||'').split('\n').filter(function(line){return line.trim()&&!/^#{1,2}\s/.test(line);}).join('\n').trim();
 }
 
-// Merges an AI answer into the previous document. Sections the AI saw completely are replaced, all others only receive
-// new lines; sections the answer does not mention stay unchanged. Content is never lost: a seen section that shrinks
-// to less than half is extended instead of replaced (except "Offene Punkte", which shrinks when questions are answered).
+var KNOWLEDGE_FACT_STOPWORDS=('der die das den dem des ein eine einer eines einem einen und oder sowie mit ohne fuer von vom zu zum zur '
+  +'im in am an auf aus bei nach ueber unter wird werden wurde wurden ist sind sein hat haben als auch noch nur wie per via dabei hier '
+  +'dort sich es er sie wir man kann koennen soll sollen muss the a an and or of for to on with is are be by as at from').split(' ');
+var KNOWLEDGE_FACT_VALUE=/https?:\/\/[^\s)>\]]+|`[^`]+`|\b[A-Za-z0-9_.~-]*\/[A-Za-z0-9_.\/-]+|\b[A-Za-z0-9_-]+\.[a-z][a-z0-9]{0,4}\b|\bv?\d+(?:[.:,]\d+)*\b|\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b/g;
+var KNOWLEDGE_FACT_SOURCE=/\s*\((?:(?:quelle|source|vgl\.?|siehe|aus)\b[^()]*|[^()\s]*[\/.][^()\s]*(?:\s*(?:,|und|›)\s*[^()\s]*[\/.][^()\s]*)*)\)\s*[.;,]?\s*$/i;
+
+function normalizeKnowledgeWord(word){
+  var value=word.replace(/ä/g,'ae').replace(/ö/g,'oe').replace(/ü/g,'ue').replace(/ß/g,'ss');
+  return value.length>5?value.replace(/(?:ungen|en|er|es|e|n|s)$/,''):value;
+}
+
+// One fact line split into its statement words (stop words removed, umlauts and word endings normalized) and its
+// values (versions, numbers, ports, paths, file names, URLs, code, ENV names). List markers, Markdown and a trailing
+// source reference like "(server.js)" or "(Quelle: README)" are ignored; distinguishing notes like "(Frontend)" are not.
+function knowledgeFact(line){
+  var text=String(line||'').replace(/^\s*(?:[-*+•]|\d+[.)])\s+/,'').replace(KNOWLEDGE_FACT_SOURCE,'').replace(/[*_~]/g,'');
+  var values=[],subject=[];
+  text=text.replace(KNOWLEDGE_FACT_VALUE,function(match){
+    if(/^[A-Z][a-z0-9]*\.js$/.test(match))return match;
+    var value=match.replace(/^`|`$/g,'').replace(/[.,:;]+$/,'').toLowerCase();
+    if(value&&values.indexOf(value)===-1)values.push(value);
+    return ' ';
+  });
+  text.toLowerCase().split(/[^a-z0-9äöüß]+/).forEach(function(word){
+    if(!word||KNOWLEDGE_FACT_STOPWORDS.indexOf(word.replace(/ü/g,'ue'))!==-1)return;
+    var normalized=normalizeKnowledgeWord(word);
+    if(normalized&&subject.indexOf(normalized)===-1)subject.push(normalized);
+  });
+  return {subject:subject,values:values,table:/^\s*\|/.test(line),key:subject.join(' ')+'|'+values.slice().sort().join(' '),size:subject.length+values.length};
+}
+
+function knowledgeTokenOverlap(a,b){
+  var shared=a.filter(function(token){return b.indexOf(token)!==-1;}).length;
+  var small=Math.min(a.length,b.length);
+  return {shared:shared,small:small,containment:small?shared/small:0,jaccard:shared/((a.length+b.length-shared)||1)};
+}
+
+// Relation of two fact lines: "duplicate" (same statement and values; prefer names the more complete line), "conflict"
+// (same statement, different values – e.g. another version or port) or "different". Short statements must match exactly.
+function compareKnowledgeFacts(a,b){
+  if(!a.size||!b.size)return {relation:'different'};
+  if(a.table||b.table)return {relation:a.table&&b.table&&a.key===b.key?'duplicate':'different',prefer:'a'};
+  if(a.key===b.key)return {relation:'duplicate',prefer:'a'};
+  var subject=knowledgeTokenOverlap(a.subject,b.subject);
+  var sameSubject=a.subject.length&&b.subject.length&&(subject.small<3
+    ?subject.shared===a.subject.length&&subject.shared===b.subject.length
+    :subject.jaccard>=0.75||subject.containment>=0.9);
+  if(!sameSubject)return {relation:'different'};
+  // Identifiers (paths, files, URLs, code, ENV names) name different things; only numbers (versions, ports, sizes) can
+  // be an outdated value of the same statement.
+  var numeric=function(value){return /^v?\d/.test(value);};
+  var relate=function(left,right){
+    var overlap=knowledgeTokenOverlap(left,right);
+    return {leftIn:overlap.shared===left.length,rightIn:overlap.shared===right.length};
+  };
+  var ids=relate(a.values.filter(function(value){return !numeric(value);}),b.values.filter(function(value){return !numeric(value);}));
+  if(!ids.leftIn&&!ids.rightIn)return {relation:'different'};
+  var nums=relate(a.values.filter(numeric),b.values.filter(numeric));
+  if(!nums.leftIn&&!nums.rightIn)return {relation:'conflict'};
+  var aInB=ids.leftIn&&nums.leftIn,bInA=ids.rightIn&&nums.rightIn;
+  var prefer=aInB&&!bInA?'b':(bInA&&!aInB?'a':(b.subject.length>a.subject.length?'b':'a'));
+  return {relation:'duplicate',prefer:prefer};
+}
+
+var KNOWLEDGE_SECTION_KEY_STOPWORDS=['und','oder','der','die','das','den','dem','des','mit','für','fuer','ihre','ihrer','von','zur','zum','and','the','for'];
+
+function knowledgeSectionKeyTokens(key){
+  return String(key||'').split(/[^a-z0-9äöüß]+/).filter(function(token){
+    return token.length>=3&&KNOWLEDGE_SECTION_KEY_STOPWORDS.indexOf(token)===-1;
+  });
+}
+
+// An existing section whose heading means the same as a new one ("Sprachen und Frameworks" ~ "Sprachen, Frameworks und
+// Versionen"), so the answer completes that section instead of adding a second one.
+function findSimilarKnowledgeSection(key,entries){
+  var tokens=knowledgeSectionKeyTokens(key);
+  if(!tokens.length)return -1;
+  var best=-1,bestScore=0;
+  entries.forEach(function(entry,index){
+    if(!entry.key)return;
+    var other=knowledgeSectionKeyTokens(entry.key);
+    if(!other.length)return;
+    var shared=tokens.filter(function(token){return other.indexOf(token)!==-1;}).length;
+    var smaller=Math.min(tokens.length,other.length);
+    var score=shared/(tokens.length+other.length-shared);
+    if((score>=0.6||(shared===smaller&&smaller>=2))&&score>bestScore){best=index;bestScore=score;}
+  });
+  return best;
+}
+
+var KNOWLEDGE_CONFLICT_PREFIX='Widersprüchliche Angaben prüfen:';
+
+function knowledgeFactText(line){
+  return String(line||'').replace(/^\s*(?:[-*+•]|\d+[.)])\s+/,'').trim();
+}
+
+// Cleans an area document. Repeated facts are merged (within a section always, across sections from 3 statement words
+// on; "Offene Punkte" and "Querverweise" only within themselves) and the more complete wording stays at the position of
+// the first occurrence. Lines with the same statement but other values are resolved in favor of options.fresh (lines
+// of the latest AI answer); otherwise both stay and are listed under "Offene Punkte" until they are resolved. No section
+// loses its last content line; code blocks stay untouched.
+function dedupeKnowledgeDocument(markdown,options){
+  var fresh=options&&options.fresh||{};
+  var doc=splitBuildoutSections(markdown);
+  var seen=[],removed=0,updated=0,conflicts=[];
+  // Lines with the same statement and different values are a conflict only as a pair; three or more are an enumeration.
+  var all=[];
+  doc.sections.forEach(function(section,sectionIndex){
+    var fence=false;
+    section.text.split('\n').forEach(function(line,lineIndex){
+      if(/^\s*(```|~~~)/.test(line)){fence=!fence;return;}
+      if(!lineIndex||fence||!line.trim()||/^#{1,6}\s/.test(line))return;
+      var fact=knowledgeFact(line);
+      if(fact.size)all.push({fact:fact,section:sectionIndex,local:section.key==='offene punkte'||section.key==='querverweise'});
+    });
+  });
+  var peers={};
+  all.forEach(function(item,index){
+    peers[item.section+'|'+item.fact.key]=all.filter(function(other,otherIndex){
+      if(otherIndex===index)return false;
+      if(other.section!==item.section&&(item.local||other.local||item.fact.subject.length<3||other.fact.subject.length<3))return false;
+      return compareKnowledgeFacts(other.fact,item.fact).relation==='conflict';
+    }).length;
+  });
+  var pairOnly=function(sectionIndex,fact){return (peers[sectionIndex+'|'+fact.key]||0)<=1;};
+  var sections=doc.sections.map(function(section,sectionIndex){
+    var local=section.key==='offene punkte'||section.key==='querverweise';
+    var kept=[],dropped=[],fence=false;
+    section.text.split('\n').forEach(function(line,lineIndex){
+      if(/^\s*(```|~~~)/.test(line)){fence=!fence;kept.push(line);return;}
+      if(!lineIndex||fence||!line.trim()||/^#{1,6}\s/.test(line)){kept.push(line);return;}
+      if(section.key==='offene punkte'&&knowledgeFactText(line).indexOf(KNOWLEDGE_CONFLICT_PREFIX)===0)return;
+      var fact=knowledgeFact(line);
+      if(!fact.size){kept.push(line);return;}
+      var isFresh=!!fresh[knowledgeFactText(line)];
+      var match=null,relation=null;
+      seen.some(function(entry){
+        if(entry.section!==sectionIndex&&(local||entry.local||fact.subject.length<3||entry.fact.subject.length<3))return false;
+        var result=compareKnowledgeFacts(entry.fact,fact);
+        if(result.relation==='different')return false;
+        match=entry;relation=result;
+        return result.relation==='duplicate';
+      });
+      if(match&&relation.relation==='conflict'&&!(pairOnly(sectionIndex,fact)&&pairOnly(match.section,match.fact)))match=null;
+      if(match&&relation.relation==='conflict'){
+        if(isFresh!==match.fresh){
+          if(isFresh)replaceAt(match,line,fact,true);
+          dropped.push(line);
+          updated+=1;
+          return;
+        }
+        conflicts.push([match.lines[match.index],line]);
+        match=null;
+      }
+      if(!match){
+        seen.push({fact:fact,section:sectionIndex,local:local,lines:kept,index:kept.length,fresh:isFresh});
+        kept.push(line);
+        return;
+      }
+      if(relation.prefer==='b')replaceAt(match,line,fact,isFresh);
+      dropped.push(line);
+      removed+=1;
+    });
+    if(dropped.length&&!knowledgeSectionBody(kept.join('\n'))){kept.push(dropped[0]);removed-=1;}
+    return {key:section.key,heading:section.heading,lines:kept};
+  });
+  function replaceAt(entry,line,fact,isFresh){
+    var marker=entry.lines[entry.index].match(/^\s*(?:[-*+•]|\d+[.)])\s+/);
+    entry.lines[entry.index]=(marker?marker[0]:'')+knowledgeFactText(line);
+    entry.fact=fact;
+    entry.fresh=entry.fresh||isFresh;
+  }
+  if(conflicts.length){
+    var open=sections.find(function(section){return section.key==='offene punkte';});
+    if(!open){open={key:'offene punkte',heading:'Offene Punkte',lines:['## Offene Punkte']};sections.push(open);}
+    conflicts.slice(0,5).forEach(function(pair){
+      open.lines.push('- '+KNOWLEDGE_CONFLICT_PREFIX+' „'+knowledgeUtf8Slice(knowledgeFactText(pair[0]),160,false)+'“ ↔ „'
+        +knowledgeUtf8Slice(knowledgeFactText(pair[1]),160,false)+'“');
+    });
+  }
+  var texts=sections.map(function(section){
+    var text=section.lines.join('\n').replace(/\n{3,}/g,'\n\n').trim();
+    return section.key==='offene punkte'&&!knowledgeSectionBody(text)?'':text;
+  });
+  return {markdown:[doc.preamble].concat(texts).filter(Boolean).join('\n\n').trim(),removed:removed,updated:updated,conflicts:conflicts.length};
+}
+
+// Merges an AI answer into the previous document so it is completed rather than extended: sections the AI saw
+// completely are replaced, all others only receive lines with new facts; headings meaning the same as an existing
+// one complete that section; sections the answer does not mention stay unchanged. Repeated facts are removed across
+// the document afterwards. Content is never lost: a seen section that shrinks to less than half of its (deduplicated)
+// size is extended instead of replaced (except "Offene Punkte", which shrinks when questions are answered).
 function mergeKnowledgeSections(previous,update,visibleKeys){
-  var base=splitBuildoutSections(previous);
+  var cleaned=dedupeKnowledgeDocument(previous);
+  var base=splitBuildoutSections(cleaned.markdown);
   var next=splitBuildoutSections(update);
   var visible=visibleKeys||[];
-  var stats={replaced:0,extended:0,added:0,unchanged:0};
+  var stats={replaced:0,extended:0,added:0,unchanged:0,deduplicated:cleaned.removed,updated:0,conflicts:0};
   var entries=[{key:'',text:base.preamble}].concat(base.sections);
   var position={};
   entries.forEach(function(entry,index){position[entry.key]=index;});
   var touched={};
+  // New lines complete a section: known facts are skipped, a more complete wording or a newer value replaces the
+  // existing line in place, only really new facts are appended.
   var extend=function(index,text){
-    var known={};
-    entries[index].text.split('\n').forEach(function(line){known[line.trim()]=true;});
-    var extra=text.split('\n').filter(function(line){return line.trim()&&!/^#{1,2}\s/.test(line)&&!known[line.trim()];});
-    if(!extra.length)return false;
-    entries[index]={key:entries[index].key,heading:entries[index].heading,text:(entries[index].text+'\n'+extra.join('\n')).trim()};
+    var lines=entries[index].text.split('\n');
+    var facts=lines.map(function(line,lineIndex){return lineIndex&&line.trim()&&!/^#{1,6}\s/.test(line)?knowledgeFact(line):null;});
+    var changed=false;
+    text.split('\n').forEach(function(line){
+      if(!line.trim()||/^#{1,6}\s/.test(line))return;
+      var fact=knowledgeFact(line);
+      if(!fact.size)return;
+      var target=-1,relation=null,peers=0;
+      facts.forEach(function(other,lineIndex){
+        if(!other||(relation&&relation.relation==='duplicate'))return;
+        var result=compareKnowledgeFacts(other,fact);
+        if(result.relation==='different')return;
+        if(result.relation==='conflict')peers+=1;
+        target=lineIndex;relation=result;
+      });
+      // A new value for a single existing statement updates it; next to two or more it extends an enumeration.
+      if(relation&&relation.relation==='conflict'&&peers>1)target=-1;
+      if(target!==-1&&(relation.relation==='conflict'||relation.prefer==='b')){
+        var marker=lines[target].match(/^\s*(?:[-*+•]|\d+[.)])\s+/);
+        lines[target]=(marker?marker[0]:'')+knowledgeFactText(line);
+        facts[target]=fact;
+        if(relation.relation==='conflict')stats.updated+=1;
+        changed=true;
+        return;
+      }
+      if(target!==-1)return;
+      lines.push(line);
+      facts.push(fact);
+      changed=true;
+    });
+    if(!changed)return false;
+    entries[index]={key:entries[index].key,heading:entries[index].heading,text:lines.join('\n').trim()};
     return true;
   };
   [{key:'',text:next.preamble}].concat(next.sections).forEach(function(section){
     var body=knowledgeSectionBody(section.text);
     if(!body||(section.key===''&&/^keine [äa]nderungen\.?$/i.test(body)))return;
     var index=position[section.key];
+    if(index===undefined&&section.key){
+      var similar=findSimilarKnowledgeSection(section.key,entries);
+      if(similar!==-1){
+        index=similar;
+        section={key:entries[similar].key,heading:entries[similar].heading,
+          text:'## '+entries[similar].heading+'\n'+section.text.split('\n').slice(1).join('\n')};
+      }
+    }
     if(index===undefined){
       position[section.key]=entries.length;
       entries.push(section);
@@ -6423,7 +6652,13 @@ function mergeKnowledgeSections(previous,update,visibleKeys){
     if(extend(index,section.text)){touched[section.key]=true;if(section.key)stats.extended+=1;}
   });
   stats.unchanged=base.sections.filter(function(section){return !touched[section.key];}).length;
-  return {markdown:entries.map(function(entry){return entry.text;}).filter(Boolean).join('\n\n').trim(),stats:stats};
+  var fresh={};
+  String(update||'').split('\n').forEach(function(line){if(line.trim())fresh[knowledgeFactText(line)]=true;});
+  var result=dedupeKnowledgeDocument(entries.map(function(entry){return entry.text;}).filter(Boolean).join('\n\n').trim(),{fresh:fresh});
+  stats.deduplicated+=result.removed;
+  stats.updated+=result.updated;
+  stats.conflicts=result.conflicts;
+  return {markdown:result.markdown,stats:stats};
 }
 
 var KNOWLEDGE_GAP_STOPWORDS=['wichtige','ihre','ihrer','zwischen','schritt','nicht','sowie','welche'];
@@ -8160,7 +8395,15 @@ function openProjectKnowledgeEditor(projectId,options){
         var merged=mergeKnowledgeSections(stepDocument,result.document,visibleKeys||[]);
         finalDocument=merged.markdown;
         mergeNote=' · eingemischt: '+merged.stats.replaced+' aktualisiert, '+merged.stats.added+' neu, '+merged.stats.extended+' ergänzt, '
-          +merged.stats.unchanged+' unverändert übernommen';
+          +merged.stats.unchanged+' unverändert übernommen'+(merged.stats.deduplicated?', '+merged.stats.deduplicated+' doppelte Zeile(n) zusammengeführt':'')
+          +(merged.stats.updated?', '+merged.stats.updated+' Angabe(n) durch neuere Werte ersetzt':'')
+          +(merged.stats.conflicts?', '+merged.stats.conflicts+' Widerspruch/Widersprüche unter „Offene Punkte“ vermerkt':'')
+          +' · Größe '+formatBytes(knowledgeBytes(stepDocument))+' → '+formatBytes(knowledgeBytes(finalDocument));
+      }else{
+        var deduped=dedupeKnowledgeDocument(finalDocument);
+        finalDocument=deduped.markdown;
+        if(deduped.removed)mergeNote=' · '+deduped.removed+' doppelte Zeile(n) zusammengeführt';
+        if(deduped.conflicts)mergeNote+=' · '+deduped.conflicts+' Widerspruch/Widersprüche unter „Offene Punkte“ vermerkt';
       }
       if(result.salvaged){
         result.summary=item.summary;
@@ -9091,6 +9334,70 @@ function updateKnowledgePreview(element,preview){
   return true;
 }
 
+var KNOWLEDGE_AREA_STATUS={pending:'Wartet',collecting:'Quellen werden gesucht',ready:'Quellen gefunden',active:'KI extrahiert Fakten',
+  done:'Fertig',empty:'Keine Quellen',paused:'Pausiert',error:'Abgebrochen'};
+
+// Separate progress of the facts for buildout areas 2-7: sources found per area, processed chunks and extracted facts.
+function initKnowledgeAreaProgress(run){
+  run.areas={};
+  KNOWLEDGE_GENERATION_AREAS.forEach(function(id){
+    run.areas[id]={status:'pending',sources:[],found:0,bytes:0,chunks:0,completed:0,cached:0,facts:0};
+  });
+}
+
+function setKnowledgeAreaProgress(run,stepId,changes){
+  if(run.areas&&run.areas[stepId])Object.assign(run.areas[stepId],changes);
+}
+
+function knowledgeFactCount(text){
+  return (String(text||'').match(/^\s*(?:[-*+•]|\d+[.)])\s+\S/gm)||[]).length;
+}
+
+// Counts one finished area chunk (generated or taken from the server cache) and its fact lines.
+function completeKnowledgeAreaChunk(run,section,text,cached){
+  var area=run.areas&&run.areas[section.area];
+  if(!area)return;
+  area.completed+=1;
+  if(cached)area.cached+=1;
+  area.facts+=knowledgeFactCount(text);
+  area.status=area.completed>=area.chunks?'done':'active';
+}
+
+function renderKnowledgeAreaProgress(run){
+  var target=run.ui&&run.ui.areas;
+  if(!target||!run.areas)return;
+  var ids=KNOWLEDGE_GENERATION_AREAS;
+  var total=0,completed=0,facts=0,found=0;
+  ids.forEach(function(id){
+    var area=run.areas[id];
+    total+=area.chunks;completed+=area.completed;facts+=area.facts;
+    if(area.sources.length)found+=1;
+  });
+  var icons={pending:'radio_button_unchecked',collecting:'progress_activity',ready:'inventory_2',active:'progress_activity',
+    done:'check_circle',empty:'remove_circle_outline',paused:'pause_circle',error:'error'};
+  var phase={pending:'pending',collecting:'active',ready:'pending',active:'active',done:'done',empty:'skipped',paused:'skipped',error:'error'};
+  run.ui.areaProgress.max=Math.max(1,total);
+  run.ui.areaProgress.value=completed;
+  run.ui.areaSummary.textContent=found+' von '+ids.length+' Bereichen mit Quellen · '+completed+' von '+total+' Abschnitten verarbeitet · '
+    +facts+' Fakt(en) gefunden';
+  target.innerHTML=ids.map(function(id,index){
+    var area=run.areas[id];
+    var step=KNOWLEDGE_BUILDOUT_STEPS.find(function(item){return item.id===id;});
+    var shown=area.sources.slice(0,4).join(', ')+(area.sources.length>4?' (+'+(area.sources.length-4)+')':'');
+    var detail=area.sources.length?area.sources.length+' Quelle(n)'+(area.found>area.sources.length?' von '+area.found+' (Budget '+formatBytes(KNOWLEDGE_AREA_MAX_BYTES)+')':'')
+      +' · '+formatBytes(area.bytes)+': '+shown
+      :(area.status==='empty'?'Keine passenden Dateien oder Projektdaten – der Wissensaufbau stellt dazu Rückfragen.':'');
+    var counts=area.chunks?'Abschnitt '+area.completed+' von '+area.chunks+(area.cached?' · '+area.cached+' aus dem Zwischenstand':'')
+      +' · '+area.facts+' Fakt(en)':'';
+    return '<li class="kw-phase is-'+phase[area.status]+'" data-area-step="'+id+'"'+(area.status==='active'?' aria-current="step"':'')+'>'
+      +'<span class="material-symbols-rounded kw-phase-icon" aria-hidden="true">'+icons[area.status]+'</span>'
+      +'<span class="kw-phase-body"><strong><span class="material-symbols-rounded" aria-hidden="true">'+step.icon+'</span>'
+      +(index+2)+'. '+escapeHtml(step.title)+'</strong>'
+      +(detail?'<small>'+escapeHtml(detail)+'</small>':'')+(counts?'<small>'+escapeHtml(counts)+'</small>':'')+'</span>'
+      +'<span class="kw-phase-time">'+KNOWLEDGE_AREA_STATUS[area.status]+'</span></li>';
+  }).join('');
+}
+
 function updateKnowledgeProgress(projectId,message,preview){
   var run=KNOWLEDGE_RUNS[projectId];
   if(!run)return;
@@ -9108,6 +9415,7 @@ function updateKnowledgeProgress(projectId,message,preview){
     run.ui.status.textContent=run.message+' · '+Math.floor((Date.now()-run.startedAt)/1000)+' Sekunden';
     run.ui.progress.max=Math.max(1,run.total);
     run.ui.progress.value=run.completed;
+    renderKnowledgeAreaProgress(run);
     run.ui.log.textContent=run.logs.join('\n');
     run.ui.log.scrollTop=run.ui.log.scrollHeight;
     if(updateKnowledgePreview(run.ui.preview,run.preview))run.ui.body.scrollTop=run.ui.body.scrollHeight;
@@ -9129,6 +9437,10 @@ function openKnowledgeProgressDialog(project,run){
     +'<p>Arbeitsstatus, Debug-Log und fertige Abschnitte. Interne Gedankengaenge werden nicht angezeigt.</p></div></header>'
     +'<div class="knowledge-generation-body"><p data-run-status role="status" aria-live="polite"></p>'
     +'<progress data-run-progress aria-label="Abgeschlossene Wissensabschnitte" max="1" value="0"></progress>'
+    +'<section class="knowledge-area-progress" aria-label="Fakten für den Wissensaufbau"><h3>Fakten für den Wissensaufbau (Bereiche 2–7)</h3>'
+    +'<p class="kw-hint" data-run-area-summary role="status" aria-live="polite"></p>'
+    +'<progress data-run-area-progress aria-label="Verarbeitete Abschnitte für die Bereiche 2 bis 7" max="1" value="0"></progress>'
+    +'<ol class="kw-process" data-run-areas></ol></section>'
     +'<h3>Debug / Aktionslog</h3><pre data-run-log role="log" aria-live="polite"></pre>'
     +'<h3>Erzeugtes Wissen (Markdown)</h3><pre data-run-preview tabindex="0" aria-label="Erzeugtes Wissen als Markdown"></pre></div>'
     +'<footer class="project-knowledge-header"><button type="button" class="btn btn-danger" data-run-stop>Pausieren</button>'
@@ -9138,7 +9450,8 @@ function openKnowledgeProgressDialog(project,run){
   run.ui={
     status:dialog.querySelector('[data-run-status]'),progress:dialog.querySelector('[data-run-progress]'),
     body:dialog.querySelector('.knowledge-generation-body'),log:dialog.querySelector('[data-run-log]'),preview:dialog.querySelector('[data-run-preview]'),
-    stop:dialog.querySelector('[data-run-stop]'),close:dialog.querySelector('[data-run-close]'),tasks:dialog.querySelector('[data-run-tasks]')
+    stop:dialog.querySelector('[data-run-stop]'),close:dialog.querySelector('[data-run-close]'),tasks:dialog.querySelector('[data-run-tasks]'),
+    areas:dialog.querySelector('[data-run-areas]'),areaProgress:dialog.querySelector('[data-run-area-progress]'),areaSummary:dialog.querySelector('[data-run-area-summary]')
   };
   run.ui.stop.addEventListener('click',function(){
     if(run.saving||run.finished)return;
@@ -9285,6 +9598,7 @@ var KNOWLEDGE_AREA_MAX_BYTES=8000;
 
 // Material for the buildout areas 2-7 from repository files, the file tree and app data. Every area becomes its own
 // "## <area title>" block in the raw file, which the knowledge buildout assigns directly to that area.
+// Returns the AI sections plus, per area, the sources that were found and how much of them is sent.
 function buildKnowledgeAreaSections(project,entries,files){
   var materials={};
   KNOWLEDGE_GENERATION_AREAS.forEach(function(id){materials[id]=[];});
@@ -9329,27 +9643,31 @@ function buildKnowledgeAreaSections(project,entries,files){
         .forEach(function(entry){add(entry.id,file.path+(section.heading?' › '+section.heading:''),section.text);});
     });
   });
-  var sections=[];
+  var sections=[],areas={};
   KNOWLEDGE_GENERATION_AREAS.forEach(function(stepId){
     var step=KNOWLEDGE_BUILDOUT_STEPS.find(function(item){return item.id===stepId;});
     var records=[],used=0;
+    var area=areas[stepId]={sources:[],found:materials[stepId].length,bytes:0,chunks:0};
     materials[stepId].some(function(material){
       var text=trimKnowledgeToBytes(material.text,KNOWLEDGE_AREA_MAX_BYTES-used).text;
       used+=knowledgeBytes(text);
+      area.sources.push(material.source);
       var fragments=splitKnowledgeText(text,700);
       fragments.forEach(function(fragment,index){
         records.push({path:[stepId,material.source],part:index+1,total:fragments.length,text:fragment});
       });
       return used>=KNOWLEDGE_AREA_MAX_BYTES-200;
     });
+    area.bytes=used;
     if(!records.length)return;
     chunkKnowledgeRecords(step.title,records,'Bereich "'+step.title+'": Sammle nur belegte Fakten zu: '+step.checklist.join('; ')
       +'. Kurze Stichpunkte mit Quelle (Pfad) in Klammern; Unbelegtes weglassen; keine Secret-Werte.').forEach(function(section){
       section.area=stepId;
+      area.chunks+=1;
       sections.push(section);
     });
   });
-  return sections;
+  return {sections:sections,areas:areas};
 }
 
 // Headings inside an area block are demoted, so the block stays one section of the raw file for the buildout.
@@ -9461,6 +9779,7 @@ function generateAiKnowledgeForProject(projectId){
   var run={startedAt:Date.now(),message:'Repository wird untersucht',preview:'',logs:[],completed:0,total:0,
     finished:false,saved:false,controller:new AbortController()};
   KNOWLEDGE_RUNS[projectId]=run;
+  initKnowledgeAreaProgress(run);
   var timer=setInterval(function(){updateKnowledgeProgress(projectId);},1000);
 
   if(provider==='ollama')aiState.preferredModel=model;
@@ -9504,6 +9823,7 @@ function generateAiKnowledgeForProject(projectId){
       snapshot=buildProjectKnowledgeSnapshot(project);
       delete snapshot.generatedAt;
       snapshot.github.recentCommits=commits.sort(function(a,b){return Date.parse(b.date)-Date.parse(a.date);}).slice(0,25);
+      KNOWLEDGE_GENERATION_AREAS.forEach(function(id){setKnowledgeAreaProgress(run,id,{status:'collecting'});});
       updateKnowledgeProgress(projectId,commits.length+' GitHub-Commits geladen; die 25 neuesten werden beruecksichtigt.');
       return loadRepoKnowledgeFiles(project.github,tree,function(message){updateKnowledgeProgress(projectId,message);},run.controller.signal);
     }).then(function(repo){
@@ -9514,7 +9834,12 @@ function generateAiKnowledgeForProject(projectId){
       return tree;
     });
   }).then(function(tree){
-    var areaSections=buildKnowledgeAreaSections(project,tree.entries,repoFiles);
+    var areaBuild=buildKnowledgeAreaSections(project,tree.entries,repoFiles);
+    var areaSections=areaBuild.sections;
+    KNOWLEDGE_GENERATION_AREAS.forEach(function(id){
+      var found=areaBuild.areas[id];
+      setKnowledgeAreaProgress(run,id,{status:found.chunks?'ready':'empty',sources:found.sources,found:found.found,bytes:found.bytes,chunks:found.chunks});
+    });
     var sections=buildKnowledgeSections(snapshot,tree.entries).concat(areaSections);
     run.total=sections.length;
     updateKnowledgeProgress(projectId,sections.length+' kleine Chunks vorbereitet; '+tree.entries.length+' Repository-Eintraege; '
@@ -9543,11 +9868,13 @@ function generateAiKnowledgeForProject(projectId){
           reused++;
           actualModel=cached.model||actualModel;
           parts.push({label:section.label,text:cached.text,area:section.area});
+          if(section.area)completeKnowledgeAreaChunk(run,section,cached.text,true);
           run.completed++;
           updateKnowledgeProgress(projectId,'Abschnitt '+run.completed+' von '+run.total+' aus dem Server-Zwischenstand uebernommen.',formattedParts());
           return Promise.resolve();
         }
         var inputBound=knowledgeBytes(prompt);
+        if(section.area)setKnowledgeAreaProgress(run,section.area,{status:'active'});
         if(inputBound+4096+1024>8192)throw new Error('Chunk ueberschreitet das reservierte KI-Kontextfenster.');
         updateKnowledgeProgress(projectId,'KI erstellt Abschnitt '+(run.completed+1)+' von '+run.total+': '+section.label
           +' · Eingabe <= '+inputBound+' Tokens (konservative UTF-8-Grenze) · Teilungstiefe '+section.depth);
@@ -9564,6 +9891,7 @@ function generateAiKnowledgeForProject(projectId){
           actualModel=result.model||actualModel;
           usedCache[cacheKey]={text:text,model:actualModel};
           parts.push({label:section.label,text:text,area:section.area});
+          if(section.area)completeKnowledgeAreaChunk(run,section,text,false);
           run.completed++;
           generated++;
           updateKnowledgeProgress(projectId,'Abschnitt '+run.completed+' von '+run.total+' fertig · Modell: '+actualModel,formattedParts());
@@ -9586,6 +9914,7 @@ function generateAiKnowledgeForProject(projectId){
             right=[Object.assign({},record,{text:characters.slice(half).join(''),fragment:'zweite Haelfte'})];
           }
           run.total++;
+          if(section.area)run.areas[section.area].chunks++;
           updateKnowledgeProgress(projectId,'Antwort-/Kontextlimit: Chunk wird halbiert und erneut verarbeitet (Tiefe '+(section.depth+1)+').');
           return processSection(Object.assign({},section,{data:left,depth:section.depth+1})).then(function(){
             return processSection(Object.assign({},section,{data:right,depth:section.depth+1}));
@@ -9669,6 +9998,10 @@ function generateAiKnowledgeForProject(projectId){
     });
   }).catch(function(err){
     run.finished=true;
+    KNOWLEDGE_GENERATION_AREAS.forEach(function(id){
+      if(['pending','collecting','ready','active'].indexOf(run.areas[id].status)!==-1)
+        setKnowledgeAreaProgress(run,id,{status:err.name==='AbortError'?'paused':'error'});
+    });
     updateKnowledgeProgress(projectId,(err.name==='AbortError'?'Pausiert: ':'Fehler: ')+(err.message||String(err))+' · Bereits gespeicherte Abschnitte koennen bei einem erneuten Start wiederverwendet werden.');
     clearInterval(timer);
     delete KNOWLEDGE_RUNS[projectId];

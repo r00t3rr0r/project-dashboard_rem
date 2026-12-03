@@ -5790,6 +5790,22 @@ body.light-mode .team-load-done-section button.team-load-done-open:hover {
   flex-wrap: wrap;
 }
 
+.knowledge-area-progress {
+  margin: 0.5rem 0 1.25rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--border-color);
+  border-radius: 0.6rem;
+  background: var(--bg-card);
+}
+
+.knowledge-area-progress h3 {
+  margin: 0 0 0.25rem;
+}
+
+.knowledge-area-progress .kw-hint {
+  margin: 0;
+}
+
 .knowledge-editor-body {
   display: grid;
   min-height: 0;
