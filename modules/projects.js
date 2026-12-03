@@ -9815,8 +9815,18 @@ function handleInfoHubChange(target){
     return true;
   }
   if(target.getAttribute&&target.getAttribute('data-hub-field')==='ai-model'){
-    var primary=byId('ai-model-'+target.getAttribute('data-id'));
+    var modelProjectId=target.getAttribute('data-id');
+    var primary=byId('ai-model-'+modelProjectId);
     if(primary&&primary!==target)primary.value=target.value;
+    var chosenModel=(target.value||'').trim();
+    var modelProject=chosenModel&&window.DataLayer?window.DataLayer.getProjectById(modelProjectId):null;
+    if(modelProject){
+      var modelAiState=ensureProjectAiKnowledge(modelProject);
+      if(modelAiState.preferredModel!==chosenModel){
+        modelAiState.preferredModel=chosenModel;
+        window.DataLayer.updateProject(modelProject);
+      }
+    }
     return true;
   }
   return false;
