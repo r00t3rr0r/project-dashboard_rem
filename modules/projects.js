@@ -9553,6 +9553,7 @@ function publishKnowledgeRun(projectId,run,finished){
     var aiActive=KNOWLEDGE_RUN_STEPS[run.current].id==='ai'&&run.steps.ai==='active'&&run.total>0;
     payload.percentBasis=aiActive?'sections':'steps';
     payload.percent=aiActive?Math.round(Math.max(0,Math.min(1,run.completed/run.total))*100):knowledgeRunPercent(run);
+    if(aiActive&&run.completed<run.total)payload.percent=Math.min(99,payload.percent);
     payload.message=String(run.subLabel||run.message||'').slice(0,500);
     payload.progressLabel=knowledgeRunLabel(run);
     payload.elapsedSeconds=Math.max(0,Math.floor((Date.now()-run.startedAt)/1000));

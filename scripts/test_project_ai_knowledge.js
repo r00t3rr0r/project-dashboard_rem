@@ -151,6 +151,12 @@ test('Live-Status überträgt Schritt, Protokoll und UTF-8-begrenzte Vorschau',a
   assert.equal(status.previewTruncated,true);
   assert.equal(status.logsTruncated,true);
   assert.ok(!status.preview.includes('\ufffd') && !status.logs.includes('\ufffd'));
+  run.preview='';
+  run.logs=[];
+  run.completed=331;
+  h.window.testPublishKnowledgeRun('p1',run,false);
+  await run.statusPending;
+  assert.equal(h.runStatuses.at(-1).percent,99);
   run.completed=332;
   h.window.testPublishKnowledgeRun('p1',run,false);
   await run.statusPending;

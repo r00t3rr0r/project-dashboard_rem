@@ -18,7 +18,7 @@ function harness(mode, responses) {
   const window = {AuthManager:{getMode:()=>mode}, CalendarModule:{getProjectColor:()=> 'var(--accent-red)'}, DataLayer:{getProjects:()=>projects,getTasks:()=>[],isTaskLinkedToProject:()=>false}};
   const source = fs.readFileSync(path.join(__dirname,'../modules/dashboard.js'),'utf8').replace(
     '// --- Public API ---',
-    'window.knowledgeTest={knowledgeLineChanges,readTodayKnowledgeChanges,renderDashboardKnowledgeProgress,refreshDashboardKnowledgeChanges,dashboardKnowledge};\n  // --- Public API ---'
+    'window.knowledgeTest={knowledgeLineChanges,readTodayKnowledgeChanges,renderDashboardKnowledgeProgress,refreshDashboardKnowledgeRuns,refreshDashboardKnowledgeChanges,dashboardKnowledge};\n  // --- Public API ---'
   );
   const fetch = async url => {
     calls.push(url);
@@ -84,6 +84,48 @@ test('knowledge activity remains visible when there are no active tasks',()=>{
   h.dashboard.renderProjectProgress();
   assert.match(h.container.innerHTML,/Keine Aufgaben in Bearbeitung/);
   assert.match(h.container.innerHTML,/Wird bearbeitet/);
+});
+
+test('live details keep their open and scroll state per run when the widget updates',()=>{
+  const h=harness('employee',{});
+  const detail=(key,open,top,left)=>({open,getAttribute:()=>key,
+    pre:{scrollTop:top,scrollLeft:left},querySelector(){return this.pre;}});
+  const previous=[detail('run-one',true,50,12),detail('run-two',true,80,3)];
+  const next=[detail('run-one',false,0,0),detail('run-two',false,0,0)];
+  let html='',replaced=false;
+  Object.defineProperty(h.container,'innerHTML',{get:()=>html,set:value=>{html=value;replaced=true;}});
+  h.container.querySelectorAll=selector=>{
+    if(selector==='[data-knowledge-live][open]') return replaced?[]:previous;
+    if(selector==='[data-knowledge-live]') return replaced?next:[];
+    return [];
+  };
+  h.api.dashboardKnowledge.runs=[{projectId:'p1',displayId:'run-one',percent:2,steps:[]}];
+  h.dashboard.renderProjectProgress();
+  assert.equal(next[0].open,true);
+  assert.equal(next[0].pre.scrollTop,50);
+  assert.equal(next[0].pre.scrollLeft,12);
+  assert.equal(next[1].open,true);
+  assert.equal(next[1].pre.scrollTop,80);
+});
+
+test('live contents are fetched only while a detail is open',async()=>{
+  const h=harness('employee',{
+    '/api/project-knowledge/runs':{runs:[{projectId:'p1'}]},
+    '/api/project-knowledge/runs?details=1':{runs:[{projectId:'p1',preview:'Live'}]},
+    '/api/project-knowledge/document-history?dashboard=1&projectId=p1':{documents:[]}
+  });
+  h.project.aiKnowledge={};
+  let open=false;
+  h.container.querySelectorAll=selector=>selector==='[data-knowledge-live][open]'&&open
+    ?[{getAttribute:()=> 'preview',querySelector:()=>null}] : [];
+  h.api.refreshDashboardKnowledgeRuns();
+  await new Promise(resolve=>setImmediate(resolve));
+  open=true;
+  h.api.refreshDashboardKnowledgeRuns();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(h.calls.includes('/api/project-knowledge/runs'));
+  assert.ok(h.calls.includes('/api/project-knowledge/runs?details=1'));
+  assert.equal(h.api.dashboardKnowledge.runs[0].preview,'Live');
 });
 
 test('one new version is compared to the prior day and unchanged versions are omitted',async()=>{
