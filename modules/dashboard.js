@@ -1241,14 +1241,16 @@
     if (!canViewDashboardKnowledge()) return '';
     var byId = Object.create(null);
     projects.forEach(function(project) { if (project && project.id) byId[String(project.id)] = project; });
-    var runs = dashboardKnowledge.runs.filter(function(run) { return byId[String(run.projectId)]; });
-    if (!runs.length && !dashboardKnowledge.runsError) return '';
+    var runs = dashboardKnowledge.runs.filter(function(run) { return !!run.projectId; });
     var html = '<section class="dashboard-knowledge-progress" aria-label="Laufende Projektwissen-Erzeugungen"><div class="dashboard-knowledge-heading"><h4><span class="material-symbols-rounded" aria-hidden="true">auto_awesome</span> Projektwissen</h4>'
       + (runs.length ? '<span class="dashboard-knowledge-count">' + runs.length + ' aktiv</span>' : '') + '</div>';
     if (dashboardKnowledge.runsError) html += '<p role="alert">Prozessstatus nicht verfügbar: ' + escapeHtml(dashboardKnowledge.runsError) + '</p>';
+    else if (!runs.length) html += '<p class="dashboard-knowledge-hint">' +
+      (knowledgeRunsPending || !knowledgeRunsCheckedAt ? 'Prozessstatus wird geladen …' : 'Keine laufende Projektwissen-Erzeugung.') + '</p>';
     var activeIds = runs.map(function(run) { return String(run.projectId); }).filter(function(id, index, ids) { return ids.indexOf(id) === index; });
     activeIds.forEach(function(projectId) {
-      var project = byId[projectId];
+      var projectLoaded = !!byId[projectId];
+      var project = byId[projectId] || { id: projectId, name: 'Projekt ' + projectId };
       var color = window.CalendarModule && typeof window.CalendarModule.getProjectColor === 'function'
         ? window.CalendarModule.getProjectColor(projectId) : 'var(--accent-blue)';
       var knowledge = project.aiKnowledge || {}, buildout = knowledge.buildout || {}, steps = buildout.steps || {};
@@ -1285,6 +1287,10 @@
         });
         html += '</div>';
       });
+      if (!projectLoaded) {
+        html += '<p class="dashboard-knowledge-hint">Projektinformationen sind noch nicht geladen.</p></article>';
+        return;
+      }
       html += '<details class="dashboard-knowledge-details" data-knowledge-overview="' + escapeHtml(projectId) + '"><summary>Wissensstand &amp; Änderungen heute</summary><div class="dashboard-knowledge-detail-body">'
         + '<p>' + (knowledge.filePath ? 'Rohdatei: ' + (Number(knowledge.lastKnowledgeSize) || 0) + ' Bytes' : 'Keine Rohdatei')
         + (scan && typeof scan.facts === 'number' ? ' · ' + scan.facts + ' erfasste Fakten' : ' · Faktenzahl nicht erfasst')

@@ -86,6 +86,25 @@ test('knowledge activity remains visible when there are no active tasks',()=>{
   assert.match(h.container.innerHTML,/Wird bearbeitet/);
 });
 
+test('employees see the knowledge section when there are no active runs',async()=>{
+  const h=harness('employee',{'/api/project-knowledge/runs':{runs:[]}});
+  h.api.refreshDashboardKnowledgeRuns();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(h.container.innerHTML,/Projektwissen/);
+  assert.match(h.container.innerHTML,/Keine laufende Projektwissen-Erzeugung/);
+});
+
+test('an active run stays visible when its project has not loaded in this browser',()=>{
+  const h=harness('employee',{});
+  h.projects.length=0;
+  h.api.dashboardKnowledge.runs=[{projectId:'p2',percent:42,message:'Wird bearbeitet',steps:[]}];
+  h.dashboard.renderProjectProgress();
+  assert.match(h.container.innerHTML,/Projekt p2/);
+  assert.match(h.container.innerHTML,/Wird bearbeitet/);
+  assert.match(h.container.innerHTML,/Projektinformationen sind noch nicht geladen/);
+  assert.doesNotMatch(h.container.innerHTML,/Keine Rohdatei/);
+});
+
 test('live details keep their open and scroll state per run when the widget updates',()=>{
   const h=harness('employee',{});
   const detail=(key,open,top,left)=>({open,getAttribute:()=>key,
@@ -169,7 +188,7 @@ test('only projects with running knowledge generation are shown',()=>{
   assert.match(html,/Aktive Datei/);
   assert.doesNotMatch(html,/Inaktives Projekt|Inaktive Datei|Geheim/);
   h.api.dashboardKnowledge.runs=[];
-  assert.equal(h.api.renderDashboardKnowledgeProgress([h.project,inactive]),'');
+  assert.doesNotMatch(h.api.renderDashboardKnowledgeProgress([h.project,inactive]),/Aktive Datei|Inaktives Projekt|Inaktive Datei/);
 });
 
 test('history is requested only for active projects',async()=>{
