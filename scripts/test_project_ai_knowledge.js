@@ -81,6 +81,7 @@ function harness(provider, tree) {
      fetchGitHubJson=function(){return window.testOverrides.fetchGitHubJson.apply(null,arguments);};
      postBackendJson=function(){return window.testOverrides.postBackendJson.apply(null,arguments);};
      window.testRuns=KNOWLEDGE_RUNS;
+     window.testPublishKnowledgeRun=publishKnowledgeRun;
      window.testSections=buildKnowledgeSections; window.testPrompt=knowledgePrompt;
      window.testBuildKnowledgeContinuationPrompt=buildKnowledgeContinuationPrompt;
      window.testOpenProjectKnowledgeEditor=openProjectKnowledgeEditor;
@@ -129,7 +130,38 @@ test('Projektwissen meldet den Prozess und entfernt ihn nach Abschluss',async()=
   assert.equal(h.runStatuses[0].steps.length,7);
   assert.equal(h.runStatuses.at(-1).finished,true);
   assert.equal(h.runStatuses.at(-1).runId,h.runStatuses[0].runId);
-  assert.equal('preview' in h.runStatuses[0],false);
+  assert.equal(h.runStatuses[0].preview,'');
+  assert.match(h.runStatuses[0].progressLabel,/^Schritt 1\/7/);
+  assert.equal(typeof h.runStatuses[0].elapsedSeconds,'number');
+});
+
+test('Live-Status überträgt Schritt, Protokoll und UTF-8-begrenzte Vorschau',async()=>{
+  const h=harness('ollama',{tree:[],truncated:false});
+  const run={statusId:'test',startedAt:Date.now()-62000,current:4,steps:{ai:'active'},completed:8,total:332,
+    preview:'😀'.repeat(2621441),logs:['ä'.repeat(131073)]};
+  h.window.testPublishKnowledgeRun('p1',run,false);
+  await run.statusPending;
+  const status=h.runStatuses[0];
+  assert.match(status.progressLabel,/^Schritt 5\/7 · .* \(8 von 332\)$/);
+  assert.equal(status.percent,2);
+  assert.equal(status.percentBasis,'sections');
+  assert.ok(status.elapsedSeconds>=62);
+  assert.equal(Buffer.byteLength(status.preview),10*1024*1024);
+  assert.equal(Buffer.byteLength(status.logs),256*1024);
+  assert.equal(status.previewTruncated,true);
+  assert.equal(status.logsTruncated,true);
+  assert.ok(!status.preview.includes('\ufffd') && !status.logs.includes('\ufffd'));
+  run.completed=332;
+  h.window.testPublishKnowledgeRun('p1',run,false);
+  await run.statusPending;
+  assert.equal(h.runStatuses.at(-1).percent,100);
+  run.current=5;
+  run.steps.ai='done';
+  run.steps.save='active';
+  h.window.testPublishKnowledgeRun('p1',run,false);
+  await run.statusPending;
+  assert.equal(h.runStatuses.at(-1).percentBasis,'steps');
+  assert.equal(h.runStatuses.at(-1).percent,14);
 });
 
 for (const provider of ['ollama','claude','openai']) {

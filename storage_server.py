@@ -677,14 +677,18 @@ class StorageHandler(BaseHTTPRequestHandler):
             self._send_json(self._check_ai_health())
             return
         if parsed.path == '/api/project-knowledge/runs':
-            if self._require_admin():
-                with KNOWLEDGE_RUN_LOCK:
-                    now = time.monotonic()
-                    expired = [key for key, value in KNOWLEDGE_RUNS.items() if now - value['seen'] > KNOWLEDGE_RUN_TTL]
-                    for key in expired:
-                        del KNOWLEDGE_RUNS[key]
-                    runs = [value['run'] for value in KNOWLEDGE_RUNS.values()]
-                self._send_json({'runs': runs})
+            include_details = parse_qs(parsed.query).get('details') == ['1']
+            with KNOWLEDGE_RUN_LOCK:
+                now = time.monotonic()
+                expired = [key for key, value in KNOWLEDGE_RUNS.items() if now - value['seen'] > KNOWLEDGE_RUN_TTL]
+                for key in expired:
+                    del KNOWLEDGE_RUNS[key]
+                runs = [dict(value['run']) for value in KNOWLEDGE_RUNS.values()]
+            if not include_details:
+                for run in runs:
+                    run.pop('preview', None)
+                    run.pop('logs', None)
+            self._send_json({'runs': runs})
             return
         if parsed.path == '/api/ai/instances':
             self._send_json(self._ollama_instances_status())
@@ -1331,6 +1335,13 @@ class StorageHandler(BaseHTTPRequestHandler):
     def _handle_knowledge_run_status(self):
         if not self._require_admin():
             return
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            length = -1
+        if length < 0 or length > 64 * 1024 * 1024:
+            self._send_json({'error': 'Ungueltige Groesse des Prozessstatus.'}, status=400)
+            return
         payload, error = self._read_json_payload()
         if error:
             self._send_json({'error': error}, status=400)
@@ -1357,7 +1368,28 @@ class StorageHandler(BaseHTTPRequestHandler):
                 or not isinstance(message, str) or len(message) > 500):
             self._send_json({'error': 'Ungueltiger Fortschritt.'}, status=400)
             return
-        run = {'projectId': project_id, 'percent': percent, 'message': message,
+        preview = payload.get('preview', '')
+        logs = payload.get('logs', '')
+        progress_label = payload.get('progressLabel', '')
+        percent_basis = payload.get('percentBasis', 'steps')
+        elapsed = payload.get('elapsedSeconds', 0)
+        preview_truncated = payload.get('previewTruncated', False)
+        logs_truncated = payload.get('logsTruncated', False)
+        try:
+            valid_text = (isinstance(preview, str) and len(preview.encode('utf-8')) <= 10 * 1024 * 1024
+                          and isinstance(logs, str) and len(logs.encode('utf-8')) <= 256 * 1024)
+        except UnicodeEncodeError:
+            valid_text = False
+        if (not valid_text or not isinstance(progress_label, str) or len(progress_label) > 200
+                or percent_basis not in ('steps', 'sections')
+                or not isinstance(elapsed, int) or isinstance(elapsed, bool) or not 0 <= elapsed <= 2**53 - 1
+                or not isinstance(preview_truncated, bool) or not isinstance(logs_truncated, bool)):
+            self._send_json({'error': 'Ungueltige Prozessdetails.'}, status=400)
+            return
+        display_id = hashlib.sha256((str(self._verified_session[0]) + '\0' + run_id).encode('utf-8')).hexdigest()
+        run = {'runId': run_id, 'displayId': display_id, 'projectId': project_id, 'percent': percent, 'message': message,
+               'progressLabel': progress_label, 'percentBasis': percent_basis, 'elapsedSeconds': elapsed,
+               'preview': preview, 'logs': logs, 'previewTruncated': preview_truncated, 'logsTruncated': logs_truncated,
                'steps': [{'title': step['title'], 'status': step['status']} for step in steps]}
         with KNOWLEDGE_RUN_LOCK:
             KNOWLEDGE_RUNS[key] = {'run': run, 'seen': time.monotonic()}
@@ -1473,8 +1505,22 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         self._send_json({'ok': True})
 
+    def _require_knowledge_history_access(self, parsed):
+        query = parse_qs(parsed.query)
+        if query.get('dashboard') == ['1']:
+            project_id = (query.get('projectId') or [''])[0].strip()
+            with KNOWLEDGE_RUN_LOCK:
+                active = any(value['run']['projectId'] == project_id
+                             and time.monotonic() - value['seen'] <= KNOWLEDGE_RUN_TTL
+                             for value in KNOWLEDGE_RUNS.values())
+            if active:
+                return True
+            self._send_json({'error': 'Keine laufende Projektwissen-Erzeugung fuer dieses Projekt.'}, status=403)
+            return False
+        return self._require_admin()
+
     def _handle_knowledge_document_history_get(self, parsed):
-        if not self._require_admin():
+        if not self._require_knowledge_history_access(parsed):
             return
         project_id = (parse_qs(parsed.query).get('projectId') or [''])[0].strip()
         if not project_id:
@@ -1504,7 +1550,7 @@ class StorageHandler(BaseHTTPRequestHandler):
         self._send_json({'documents': documents})
 
     def _handle_project_knowledge_history(self, parsed):
-        if not self._require_admin():
+        if not self._require_knowledge_history_access(parsed):
             return
         query = parse_qs(parsed.query)
         project_id = (query.get('projectId') or [''])[0].strip()

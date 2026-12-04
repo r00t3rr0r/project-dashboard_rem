@@ -9526,12 +9526,36 @@ function knowledgeRunPercent(run){
   return Math.round(Math.min(1,(done+partial)/KNOWLEDGE_RUN_STEPS.length)*100);
 }
 
+function knowledgeRunLabel(run){
+  var active=KNOWLEDGE_RUN_STEPS[run.current];
+  return active?'Schritt '+(run.current+1)+'/'+KNOWLEDGE_RUN_STEPS.length+' · '+active.title
+    +(active.id==='ai'&&run.total?' ('+run.completed+' von '+run.total+')':''):'Wird gestartet';
+}
+
+function knowledgeLiveTail(text,maxBytes){
+  var bytes=new TextEncoder().encode(text);
+  if(bytes.length<=maxBytes)return {text:text,truncated:false};
+  var start=bytes.length-maxBytes;
+  while(start<bytes.length&&(bytes[start]&0xc0)===0x80)start++;
+  return {text:new TextDecoder().decode(bytes.subarray(start)),truncated:true};
+}
+
 function publishKnowledgeRun(projectId,run,finished){
   if(run.statusPending&&!finished)return;
   var payload={runId:run.statusId,projectId:projectId,finished:!!finished};
   if(!finished){
-    payload.percent=knowledgeRunPercent(run);
+    var preview=knowledgeLiveTail(run.preview||'',10*1024*1024);
+    var logs=knowledgeLiveTail(run.logs.join('\n'),256*1024);
+    payload.previewTruncated=preview.truncated;
+    payload.logsTruncated=!!run.logsDropped||logs.truncated;
+    payload.preview=preview.text;
+    payload.logs=logs.text;
+    var aiActive=KNOWLEDGE_RUN_STEPS[run.current].id==='ai'&&run.steps.ai==='active'&&run.total>0;
+    payload.percentBasis=aiActive?'sections':'steps';
+    payload.percent=aiActive?Math.round(Math.max(0,Math.min(1,run.completed/run.total))*100):knowledgeRunPercent(run);
     payload.message=String(run.subLabel||run.message||'').slice(0,500);
+    payload.progressLabel=knowledgeRunLabel(run);
+    payload.elapsedSeconds=Math.max(0,Math.floor((Date.now()-run.startedAt)/1000));
     payload.steps=KNOWLEDGE_RUN_STEPS.map(function(step){
       return {title:step.short,status:run.steps[step.id]||'pending'};
     });
@@ -9604,13 +9628,12 @@ function renderKnowledgeRunStatus(run){
       +'<span class="sr-only">'+escapeHtml(step.title)+' – '+escapeHtml(detail)+'</span></li>';
   }).join('');
   var percent=run.finished&&run.saved?100:knowledgeRunPercent(run);
-  var active=KNOWLEDGE_RUN_STEPS[run.current];
   ui.progressBox.setAttribute('data-state',run.finished?(run.saved?'done':'error'):'running');
   ui.fill.style.width=percent+'%';
   ui.percent.textContent=percent+' %';
   ui.progress.setAttribute('aria-valuenow',String(percent));
   ui.progressLabel.textContent=run.finished?(run.saved?'Abgeschlossen':(run.aborted?'Pausiert':'Fehlgeschlagen'))
-    :(active?'Schritt '+(run.current+1)+'/'+KNOWLEDGE_RUN_STEPS.length+' · '+active.title+(active.id==='ai'&&run.total?' ('+run.completed+' von '+run.total+')':''):'Wird gestartet');
+    :knowledgeRunLabel(run);
   ui.status.textContent=(!run.finished&&run.subLabel?run.subLabel:run.message)+' · Laufzeit '+formatKnowledgeElapsed(((run.finishedAt||Date.now())-run.startedAt));
   var info=knowledgeRunCallout(run);
   ui.callout.className='commit-ai-callout is-'+info.kind;
@@ -9639,7 +9662,7 @@ function updateKnowledgeProgress(projectId,message,preview){
   updateKnowledgePreview(output,run.preview);
   if(message){
     run.logs.push(new Date().toLocaleTimeString('de-DE')+' '+message);
-    if(run.logs.length>500)run.logs.shift();
+    if(run.logs.length>500){run.logs.shift();run.logsDropped=true;}
   }
   if(run.ui){
     renderKnowledgeAreaProgress(run);

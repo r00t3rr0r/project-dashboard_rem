@@ -226,7 +226,8 @@ class StorageConcurrencyTest(unittest.TestCase):
     def test_authentication_required_and_pin_removed(self):
         for path in ('/api/kv', '/api/kv/stream?pin=1337', '/api/auth/session',
                      '/api/hosting/checks', '/api/hosting/screenshot?projectId=p1',
-                     '/api/ai/project-knowledge?projectId=p1'):
+                     '/api/ai/project-knowledge?projectId=p1', '/api/project-knowledge/runs?details=1',
+                     '/api/project-knowledge/history?dashboard=1&projectId=p1'):
             request = urllib.request.Request(self.base_url + path, headers={'X-Admin-Pin': '1337'})
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 urllib.request.urlopen(request, timeout=10)
@@ -235,11 +236,28 @@ class StorageConcurrencyTest(unittest.TestCase):
     def test_knowledge_run_status_lifecycle_and_expiry(self):
         steps = [{'title': str(index), 'status': 'pending'} for index in range(7)]
         payload = {'runId': 'run-1', 'projectId': 'p1', 'percent': 23,
-                   'message': 'Dateibaum laden', 'steps': steps}
+                   'message': 'Dateibaum laden', 'steps': steps, 'progressLabel': 'Schritt 5/7',
+                   'elapsedSeconds': 73, 'percentBasis': 'sections', 'logs': 'Meldung ä', 'preview': 'Wissen 😀',
+                   'previewTruncated': False, 'logsTruncated': True}
         self.request_json('POST', '/api/project-knowledge/runs', payload)
         runs = self.request_json('GET', '/api/project-knowledge/runs')[1]['runs']
         self.assertEqual(runs[0]['projectId'], 'p1')
         self.assertEqual(runs[0]['percent'], 23)
+        self.assertEqual(runs[0]['runId'], 'run-1')
+        self.assertNotIn('preview', runs[0])
+        self.assertNotIn('logs', runs[0])
+        details = self.request_json('GET', '/api/project-knowledge/runs?details=1')[1]['runs'][0]
+        self.assertEqual(details['preview'], 'Wissen 😀')
+        self.assertEqual(details['logs'], 'Meldung ä')
+        self.assertTrue(details['logsTruncated'])
+        self.assertEqual(details['elapsedSeconds'], 73)
+        self.assertEqual(details['percentBasis'], 'sections')
+        for field, value in [('preview', 'ä' * (5 * 1024 * 1024 + 1)),
+                             ('logs', 'ä' * (128 * 1024 + 1)),
+                             ('elapsedSeconds', True), ('percentBasis', 'invalid'), ('previewTruncated', 'true')]:
+            with self.subTest(field=field), self.assertRaises(urllib.error.HTTPError) as caught:
+                self.request_json('POST', '/api/project-knowledge/runs', {**payload, field: value})
+            self.assertEqual(caught.exception.code, 400)
         with storage.KNOWLEDGE_RUN_LOCK:
             storage.KNOWLEDGE_RUNS[('test-admin', 'run-1')]['seen'] -= storage.KNOWLEDGE_RUN_TTL + 1
         self.assertEqual(self.request_json('GET', '/api/project-knowledge/runs')[1]['runs'], [])
@@ -501,7 +519,6 @@ class StorageConcurrencyTest(unittest.TestCase):
                 ('GET', '/api/ai/project-knowledge?projectId=p1', None),
                 ('GET', '/api/project-knowledge/history?projectId=p1', None),
                 ('GET', '/api/project-knowledge/document-history?projectId=p1', None),
-                ('GET', '/api/project-knowledge/runs', None),
                 ('POST', '/api/project-knowledge/runs', {'runId': 'r1', 'projectId': 'p1', 'finished': True}),
                 ('POST', '/api/project-knowledge/document-history', {
                     'projectId': 'p1', 'documentId': 'd1', 'name': 'Wissen.md', 'markdown': 'Wissen'
@@ -521,6 +538,21 @@ class StorageConcurrencyTest(unittest.TestCase):
                         self.request_json(method, path, payload, cookie=employee_cookie)
                     self.assertEqual(caught.exception.code, 403)
                 call.assert_not_called()
+            payload = {'runId': 'employee-visible', 'projectId': 'p1', 'percent': 42, 'message': 'Läuft',
+                       'steps': [{'title': str(i), 'status': 'pending'} for i in range(7)],
+                       'preview': 'Vorschau', 'logs': 'Protokoll'}
+            self.request_json('POST', '/api/project-knowledge/runs', payload)
+            runs = self.request_json('GET', '/api/project-knowledge/runs?details=1', cookie=employee_cookie)[1]['runs']
+            self.assertEqual(next(run for run in runs if run['runId'] == 'employee-visible')['preview'], 'Vorschau')
+            self.assertEqual(self.request_json('GET', '/api/project-knowledge/history?dashboard=1&projectId=p1', cookie=employee_cookie)[0], 200)
+            self.assertEqual(self.request_json('GET', '/api/project-knowledge/document-history?dashboard=1&projectId=p1', cookie=employee_cookie)[0], 200)
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.request_json('GET', '/api/project-knowledge/history?dashboard=1&projectId=inactive', cookie=employee_cookie)
+            self.assertEqual(caught.exception.code, 403)
+            self.request_json('POST', '/api/project-knowledge/runs', {'runId': 'employee-visible', 'projectId': 'p1', 'finished': True})
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.request_json('GET', '/api/project-knowledge/history?dashboard=1&projectId=p1', cookie=employee_cookie)
+            self.assertEqual(caught.exception.code, 403)
         finally:
             conn = storage.open_db_connection()
             conn.execute('UPDATE kv_store SET value = ?, updatedAt = ? WHERE key = ?',

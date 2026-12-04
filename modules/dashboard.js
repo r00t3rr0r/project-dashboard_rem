@@ -1100,6 +1100,7 @@
 
   var dashboardKnowledge = { runs: [], changes: [], runsError: '', changesError: '', loading: true };
   var knowledgeRunsPending = false;
+  var knowledgeDetailsRefreshNeeded = false;
   var knowledgeChangesPending = false;
   var knowledgeRunsCheckedAt = 0;
   var knowledgeChangesCheckedAt = 0;
@@ -1113,7 +1114,7 @@
 
   function canViewDashboardKnowledge() {
     var auth = getAuthManager();
-    return !!(auth && typeof auth.getMode === 'function' && auth.getMode() === 'admin');
+    return !!(auth && typeof auth.getMode === 'function' && ['admin', 'management', 'employee'].indexOf(auth.getMode()) !== -1);
   }
 
   function knowledgeGetJson(url) {
@@ -1142,7 +1143,7 @@
   }
 
   function readTodayKnowledgeChanges(project, documentId, name, today) {
-    var base = '/api/project-knowledge/history?projectId=' + encodeURIComponent(project.id) +
+    var base = '/api/project-knowledge/history?dashboard=1&projectId=' + encodeURIComponent(project.id) +
       (documentId ? '&documentId=' + encodeURIComponent(documentId) : '');
     return knowledgeGetJson(base).then(function(body) {
       if (!Array.isArray(body.versions)) throw new Error('Ungültige Wissenshistorie.');
@@ -1168,10 +1169,13 @@
   }
 
   function refreshDashboardKnowledgeRuns() {
-    if (!canViewDashboardKnowledge() || knowledgeRunsPending) return;
+    if (!canViewDashboardKnowledge()) return;
+    if (knowledgeRunsPending) { knowledgeDetailsRefreshNeeded = true; return; }
+    var container = document.getElementById('chart-progress-bar');
+    var includeDetails = container && container.querySelectorAll('[data-knowledge-live][open]').length > 0;
     knowledgeRunsPending = true;
     knowledgeRunsCheckedAt = Date.now();
-    knowledgeGetJson('/api/project-knowledge/runs').then(function(body) {
+    knowledgeGetJson('/api/project-knowledge/runs' + (includeDetails ? '?details=1' : '')).then(function(body) {
       if (!Array.isArray(body.runs)) throw new Error('Ungültiger Prozessstatus.');
       dashboardKnowledge.runs = body.runs;
       dashboardKnowledge.runsError = '';
@@ -1182,6 +1186,10 @@
     }).finally(function() {
       knowledgeRunsPending = false;
       if (canViewDashboardKnowledge()) renderProjectProgress();
+      if (knowledgeDetailsRefreshNeeded) {
+        knowledgeDetailsRefreshNeeded = false;
+        refreshDashboardKnowledgeRuns();
+      }
     });
   }
 
@@ -1204,7 +1212,7 @@
       var knowledge = project && project.aiKnowledge;
       if (!knowledge || activeIds.indexOf(String(project.id)) === -1) return;
       if (knowledge.filePath) requests.push(readTodayKnowledgeChanges(project, '', 'Rohdatei', today));
-      requests.push(knowledgeGetJson('/api/project-knowledge/document-history?projectId=' + encodeURIComponent(project.id)).then(function(body) {
+      requests.push(knowledgeGetJson('/api/project-knowledge/document-history?dashboard=1&projectId=' + encodeURIComponent(project.id)).then(function(body) {
         if (!Array.isArray(body.documents)) throw new Error('Ungültige Dokumenthistorie.');
         return Promise.all(body.documents.map(function(document) {
           return readTodayKnowledgeChanges(project, document.id, document.name, today);
@@ -1248,9 +1256,12 @@
       var scan = buildout.rawScan;
       var name = project.title || project.name || 'Projekt';
       html += '<article class="dashboard-knowledge-project" style="--knowledge-color:' + escapeHtml(color) + '"><div class="dashboard-knowledge-project-head"><strong class="dashboard-knowledge-name"><span aria-hidden="true"></span>' + escapeHtml(name) + '</strong>'
-        + '<span class="dashboard-knowledge-live">In Arbeit</span></div>';
-      runs.filter(function(run) { return String(run.projectId) === projectId; }).forEach(function(run) {
+        + '<span class="dashboard-knowledge-live"><span class="material-symbols-rounded dashboard-knowledge-spinner" aria-hidden="true">progress_activity</span> In Arbeit</span></div>';
+      runs.filter(function(run) { return String(run.projectId) === projectId; }).forEach(function(run, runIndex) {
         var percent = Math.round(Math.max(0, Math.min(100, Number(run.percent) || 0)));
+        var runKey = run.displayId || run.runId || JSON.stringify([projectId, runIndex]);
+        var elapsed = Math.max(0, Math.floor(Number(run.elapsedSeconds) || 0));
+        var elapsedLabel = elapsed < 60 ? elapsed + ' s' : Math.floor(elapsed / 60) + ' min ' + String(elapsed % 60).padStart(2, '0') + ' s';
         html += '<div class="dashboard-knowledge-run"><div class="dashboard-knowledge-steps-scroll"><ol class="commit-ai-steps dashboard-knowledge-steps" aria-label="Prozessschritte">';
         (Array.isArray(run.steps) ? run.steps : []).forEach(function(step, index) {
           var labels = { pending: 'Ausstehend', active: 'Läuft', done: 'Erledigt', skipped: 'Übersprungen' };
@@ -1261,8 +1272,18 @@
             + '<span class="commit-ai-step-label">' + escapeHtml(step.title || '') + '</span><span class="sr-only"> · ' + labels[status] + '</span></li>';
         });
         var message = run.message || 'Projektwissen wird erzeugt';
-        html += '</ol></div><div class="dashboard-knowledge-run-meta"><span title="' + escapeHtml(message) + '">' + escapeHtml(message) + '</span><strong>' + percent + ' %</strong></div>'
-          + '<div class="dashboard-knowledge-track" role="progressbar" aria-label="Projektwissen-Erzeugung ' + escapeHtml(name) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><span style="width:' + percent + '%"></span></div></div>';
+        html += '</ol></div><div class="dashboard-knowledge-run-meta"><span>' + escapeHtml(run.progressLabel || message) + '</span><strong>' + percent + ' %</strong></div>'
+          + '<div class="dashboard-knowledge-track" role="progressbar" aria-label="' + (run.percentBasis === 'sections' ? 'Abschnittsfortschritt' : 'Prozessfortschritt') + ' ' + escapeHtml(name) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><span style="width:' + percent + '%"></span></div>'
+          + (run.percentBasis === 'sections' ? '<p class="dashboard-knowledge-status">Fortschritt der KI-Abschnitte</p>' : '')
+          + '<p class="dashboard-knowledge-status">' + escapeHtml(message) + ' · Laufzeit ' + escapeHtml(elapsedLabel) + '</p>';
+        [['logs', 'Ablaufprotokoll', 'Noch keine Meldungen.'], ['preview', 'Erzeugte Wissensdatei (Live-Vorschau)', 'Noch keine Vorschau.']].forEach(function(part) {
+          var key = JSON.stringify([runKey, part[0]]);
+          var content = typeof run[part[0]] === 'string' ? (run[part[0]] || part[2]) : 'Wird geladen …';
+          html += '<details class="dashboard-knowledge-stream" data-knowledge-live="' + escapeHtml(key) + '"><summary>' + part[1] + '</summary>'
+            + (run[part[0] + 'Truncated'] ? '<p class="dashboard-knowledge-hint">Nur der neueste Teil wird angezeigt.</p>' : '')
+            + '<pre>' + escapeHtml(content) + '</pre></details>';
+        });
+        html += '</div>';
       });
       html += '<details class="dashboard-knowledge-details" data-knowledge-overview="' + escapeHtml(projectId) + '"><summary>Wissensstand &amp; Änderungen heute</summary><div class="dashboard-knowledge-detail-body">'
         + '<p>' + (knowledge.filePath ? 'Rohdatei: ' + (Number(knowledge.lastKnowledgeSize) || 0) + ' Bytes' : 'Keine Rohdatei')
@@ -1317,6 +1338,11 @@
     Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-overview][open]'), function(details) {
       expandedKnowledgeOverviews[details.getAttribute('data-knowledge-overview')] = true;
     });
+    var liveState = Object.create(null);
+    Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-live][open]'), function(details) {
+      var pre = details.querySelector('pre');
+      liveState[details.getAttribute('data-knowledge-live')] = { top: pre ? pre.scrollTop : 0, left: pre ? pre.scrollLeft : 0 };
+    });
     function updateProgressHtml(html) {
       if (setHtmlIfChanged(container, html)) {
         Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-change]'), function(details) {
@@ -1324,6 +1350,12 @@
         });
         Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-overview]'), function(details) {
           details.open = !!expandedKnowledgeOverviews[details.getAttribute('data-knowledge-overview')];
+        });
+        Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-live]'), function(details) {
+          var state = liveState[details.getAttribute('data-knowledge-live')];
+          details.open = !!state;
+          var pre = details.querySelector('pre');
+          if (state && pre) { pre.scrollTop = state.top; pre.scrollLeft = state.left; }
         });
       }
     }
@@ -1334,6 +1366,12 @@
 
     if (!container.dataset.progressBound) {
       container.addEventListener('click', function(event) {
+        var liveSummary = event.target.closest('[data-knowledge-live] > summary');
+        if (liveSummary) {
+          window.setTimeout(function() {
+            if (liveSummary.parentNode.open) refreshDashboardKnowledgeRuns();
+          }, 0);
+        }
         var toggle = event.target.closest('[data-progress-toggle]');
         if (!toggle || !toggle.closest('#chart-progress-bar')) return;
         container.dataset.progressCollapsed = container.dataset.progressCollapsed === 'true' ? 'false' : 'true';

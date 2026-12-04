@@ -8451,7 +8451,9 @@ body.light-mode .resolution-dialog::backdrop {
   .dashboard-knowledge-heading .material-symbols-rounded { color: var(--accent-cyan); font-size: 1rem; }
   .dashboard-knowledge-count, .dashboard-knowledge-live { flex: none; padding: .12rem .45rem; border-radius: 999px; font-size: .66rem; font-weight: 600; }
   .dashboard-knowledge-count { color: var(--accent-cyan); background: color-mix(in srgb, var(--accent-cyan) 14%, transparent); }
-  .dashboard-knowledge-live { color: var(--accent-cyan); background: color-mix(in srgb, var(--accent-cyan) 12%, transparent); }
+  .dashboard-knowledge-live { display: inline-flex; align-items: center; gap: .2rem; color: var(--accent-cyan); background: color-mix(in srgb, var(--accent-cyan) 12%, transparent); }
+  .dashboard-knowledge-spinner { font-size: .85rem; animation: commitAiSpin 1s linear infinite; }
+  @media (prefers-reduced-motion: reduce) { .dashboard-knowledge-spinner { animation: none; } }
   .dashboard-knowledge-project { min-width: 0; border: 1px solid color-mix(in srgb, var(--knowledge-color) 45%, var(--border-color)); border-radius: .6rem; overflow: hidden; background: var(--bg-card); }
   .dashboard-knowledge-project-head { padding: .5rem .65rem; }
   .dashboard-knowledge-name { display: flex; align-items: center; gap: .4rem; min-width: 0; font-size: .8rem; overflow-wrap: anywhere; }
@@ -8465,6 +8467,11 @@ body.light-mode .resolution-dialog::backdrop {
   .dashboard-knowledge-run-meta > strong { flex: none; color: var(--text-primary); }
   .dashboard-knowledge-track { height: .3rem; overflow: hidden; border-radius: 999px; background: var(--border-color); }
   .dashboard-knowledge-track > span { display: block; height: 100%; background: var(--knowledge-color); border-radius: inherit; }
+  .dashboard-knowledge-status { font-size: .7rem; color: var(--text-muted); overflow-wrap: anywhere; }
+  .dashboard-knowledge-stream { min-width: 0; font-size: .7rem; }
+  .dashboard-knowledge-stream > summary { cursor: pointer; color: var(--text-secondary); padding: .2rem 0; }
+  .dashboard-knowledge-stream > summary:focus-visible { outline: 2px solid var(--accent-blue); }
+  .dashboard-knowledge-stream pre { max-height: 12rem; overflow: auto; margin: .3rem 0 0; padding: .5rem; border: 1px solid var(--border-color); border-radius: .35rem; background: var(--bg-card); color: var(--text-secondary); font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
   .dashboard-knowledge-details { border-top: 1px solid var(--border-color); font-size: .72rem; overflow-wrap: anywhere; }
   .dashboard-knowledge-details > summary { padding: .45rem .65rem; cursor: pointer; color: var(--text-secondary); }
   .dashboard-knowledge-details summary:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: -2px; }

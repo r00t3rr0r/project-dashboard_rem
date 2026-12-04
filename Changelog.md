@@ -10,7 +10,7 @@ die Versionierung folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Added
-- Dashboard „Projekt-Fortschritt“: Admins sehen laufende Projektwissen-Erzeugungen samt Prozessschritten, Projekt und Fortschritt sowie den Wissensstand und heutige Änderungen je Projekt. Die Änderungen vergleichen gespeicherte Historienstände zeilenweise; Laufmeldungen sind sitzungsübergreifend und verfallen ohne Aktualisierung (`modules/dashboard.js`, `modules/projects.js`, `storage_server.py`).
+- Dashboard „Projekt-Fortschritt“: Alle angemeldeten Nutzer sehen laufende Projektwissen-Erzeugungen samt Prozessschritten, Laufzeit, Abschnittszähler, Ablaufprotokoll und Live-Vorschau sowie den Wissensstand und heutige Änderungen je aktivem Projekt. Die Änderungen vergleichen gespeicherte Historienstände zeilenweise; Laufmeldungen sind sitzungsübergreifend und verfallen ohne Aktualisierung (`modules/dashboard.js`, `modules/projects.js`, `storage_server.py`).
 - KI-Schnittstellen „Ollama (Tailscale 100.68.192.31)" und „Ollama (Tailscale 100.95.253.36)": KI-Aufgaben können über Ollama-Instanzen im Tailscale-VPN laufen. Der Browser sendet die Anfragen mit `X-Ollama-Instance: tailscale` bzw. `tailscale-2` an den Storage-Server, der sie an `OLLAMA_TAILSCALE_URLS` bzw. `OLLAMA_TAILSCALE_2_URLS` weiterleitet; Modellauswahl und Health-Check gelten getrennt je Instanz. Neuer Endpunkt `GET /api/ai/instances`; die Auswahllisten und AI Conf zeigen je Instanz „frei", „belegt (n aktiv)" oder „offline" sowie in AI Conf die geladenen Modelle (`modules/local-ollama.js`, `modules/ai-conf.js`, `modules/projects.js`, `modules/commit-ai.js`, `storage_server.py`, `theme-override.css`, `scripts/projekt-dashboard-ollama.env`)
 
 ### Changed

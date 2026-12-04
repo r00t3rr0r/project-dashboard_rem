@@ -30,7 +30,7 @@ function harness(mode, responses) {
 }
 
 test('today compares the earliest and latest saved versions and preserves repeated lines', async()=>{
-  const base='/api/project-knowledge/history?projectId=p1&documentId=d1';
+  const base='/api/project-knowledge/history?dashboard=1&projectId=p1&documentId=d1';
   const h=harness('admin',{
     [base]:{versions:[{id:'new',createdAt:'2026-12-04T14:00:00Z'},{id:'old',createdAt:'2026-12-04T08:00:00Z'}]},
     [base+'&revision=old']:{markdown:'alt\nunverändert\nunverändert'},
@@ -41,23 +41,41 @@ test('today compares the earliest and latest saved versions and preserves repeat
   assert.deepEqual(Array.from(result.removed),['alt','unverändert']);
 });
 
-test('the progress widget shows running steps, project totals and escaped changes only to admins',()=>{
+test('the progress widget shows running steps and escaped live data to all signed-in roles',()=>{
   const h=harness('admin',{});
   h.api.dashboardKnowledge.loading=false;
-  h.api.dashboardKnowledge.runs=[{projectId:'p1',percent:42,message:'<läuft>',steps:[{title:'Dateibaum',status:'active'}]}];
+  h.api.dashboardKnowledge.runs=[{projectId:'p1',displayId:'run-1',percent:2,percentBasis:'sections',message:'<läuft>',
+    progressLabel:'Schritt 5/7 · KI erstellt die Abschnitte (28 von 332)',elapsedSeconds:73,
+    logs:'<Log>',preview:'<Wissen>',previewTruncated:true,steps:[{title:'Dateibaum',status:'active'}]}];
   h.api.dashboardKnowledge.changes=[{projectId:'p1',name:'Rohdatei',added:['<Fakt>'],removed:['alt']}];
   const html=h.api.renderDashboardKnowledgeProgress([h.project]);
   assert.match(html,/&lt;Projekt&gt;/);
-  assert.match(html,/42 %/);
+  assert.match(html,/2 %/);
+  assert.match(html,/aria-label="Abschnittsfortschritt &lt;Projekt&gt;".*aria-valuenow="2"/);
+  assert.match(html,/Fortschritt der KI-Abschnitte/);
   assert.match(html,/Dateibaum.*Läuft/);
   assert.match(html,/commit-ai-step is-active" aria-current="step"/);
   assert.match(html,/--knowledge-color:var\(--accent-red\)/);
   assert.match(html,/3 erfasste Fakten/);
   assert.match(html,/Wissen &lt;gesamt&gt;/);
   assert.match(html,/&lt;Fakt&gt;/);
+  assert.match(html,/Schritt 5\/7 · KI erstellt die Abschnitte \(28 von 332\)/);
+  assert.match(html,/Laufzeit 1 min 13 s/);
+  assert.match(html,/Ablaufprotokoll/);
+  assert.match(html,/Erzeugte Wissensdatei \(Live-Vorschau\)/);
+  assert.match(html,/&lt;Log&gt;/);
+  assert.match(html,/&lt;Wissen&gt;/);
+  assert.match(html,/Nur der neueste Teil wird angezeigt/);
+  assert.match(html,/dashboard-knowledge-spinner/);
   const employee=harness('employee',{});
   employee.api.dashboardKnowledge.runs=h.api.dashboardKnowledge.runs;
-  assert.equal(employee.api.renderDashboardKnowledgeProgress([employee.project]),'');
+  assert.match(employee.api.renderDashboardKnowledgeProgress([employee.project]),/&lt;Wissen&gt;/);
+  const management=harness('management',{});
+  management.api.dashboardKnowledge.runs=h.api.dashboardKnowledge.runs;
+  assert.match(management.api.renderDashboardKnowledgeProgress([management.project]),/&lt;Log&gt;/);
+  const guest=harness('guest',{});
+  guest.api.dashboardKnowledge.runs=h.api.dashboardKnowledge.runs;
+  assert.equal(guest.api.renderDashboardKnowledgeProgress([guest.project]),'');
 });
 
 test('knowledge activity remains visible when there are no active tasks',()=>{
@@ -69,7 +87,7 @@ test('knowledge activity remains visible when there are no active tasks',()=>{
 });
 
 test('one new version is compared to the prior day and unchanged versions are omitted',async()=>{
-  const base='/api/project-knowledge/history?projectId=p1';
+  const base='/api/project-knowledge/history?dashboard=1&projectId=p1';
   const h=harness('admin',{
     [base]:{versions:[{id:'new',createdAt:'2026-12-04T14:00:00Z'},{id:'old',createdAt:'2026-12-03T08:00:00Z'}]},
     [base+'&revision=old']:{markdown:'Gleich'},
@@ -80,11 +98,11 @@ test('one new version is compared to the prior day and unchanged versions are om
 
 test('today includes other archived KI documents, not only buildout documents',async()=>{
   const timestamp=new Date().toISOString();
-  const raw='/api/project-knowledge/history?projectId=p1';
+  const raw='/api/project-knowledge/history?dashboard=1&projectId=p1';
   const extra=raw+'&documentId=other';
   const h=harness('admin',{
     [raw]:{versions:[]},
-    ['/api/project-knowledge/document-history?projectId=p1']:{documents:[{id:'other',name:'Notizen.md'}]},
+    ['/api/project-knowledge/document-history?dashboard=1&projectId=p1']:{documents:[{id:'other',name:'Notizen.md'}]},
     [extra]:{versions:[{id:'new',createdAt:timestamp}]},
     [extra+'&revision=new']:{markdown:'Neuer Inhalt'}
   });
@@ -113,10 +131,10 @@ test('only projects with running knowledge generation are shown',()=>{
 });
 
 test('history is requested only for active projects',async()=>{
-  const raw='/api/project-knowledge/history?projectId=p1';
+  const raw='/api/project-knowledge/history?dashboard=1&projectId=p1';
   const h=harness('admin',{
     [raw]:{versions:[]},
-    ['/api/project-knowledge/document-history?projectId=p1']:{documents:[]}
+    ['/api/project-knowledge/document-history?dashboard=1&projectId=p1']:{documents:[]}
   });
   h.projects.push({id:'p2',name:'Inaktiv',aiKnowledge:{filePath:'p2.md'}});
   h.api.dashboardKnowledge.runs=[{projectId:'p1'}];
@@ -131,10 +149,10 @@ test('switching active projects discards an older pending history response',asyn
   let release;
   const pending=new Promise(resolve=>{release=resolve;});
   const h=harness('admin',{
-    ['/api/project-knowledge/history?projectId=p1']:pending,
-    ['/api/project-knowledge/document-history?projectId=p1']:{documents:[]},
-    ['/api/project-knowledge/history?projectId=p2']:{versions:[]},
-    ['/api/project-knowledge/document-history?projectId=p2']:{documents:[]}
+    ['/api/project-knowledge/history?dashboard=1&projectId=p1']:pending,
+    ['/api/project-knowledge/document-history?dashboard=1&projectId=p1']:{documents:[]},
+    ['/api/project-knowledge/history?dashboard=1&projectId=p2']:{versions:[]},
+    ['/api/project-knowledge/document-history?dashboard=1&projectId=p2']:{documents:[]}
   });
   h.projects.push({id:'p2',name:'Aktiv',aiKnowledge:{filePath:'p2.md'}});
   h.api.dashboardKnowledge.runs=[{projectId:'p1'}];
@@ -143,7 +161,7 @@ test('switching active projects discards an older pending history response',asyn
   release({versions:[]});
   await new Promise(resolve=>setImmediate(resolve));
   await new Promise(resolve=>setImmediate(resolve));
-  assert.ok(h.calls.includes('/api/project-knowledge/history?projectId=p2'));
+  assert.ok(h.calls.includes('/api/project-knowledge/history?dashboard=1&projectId=p2'));
   assert.equal(h.api.dashboardKnowledge.changesError,'');
   assert.equal(h.api.dashboardKnowledge.loading,false);
 });
