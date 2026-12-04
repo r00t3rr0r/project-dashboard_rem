@@ -1104,6 +1104,12 @@
   var knowledgeRunsCheckedAt = 0;
   var knowledgeChangesCheckedAt = 0;
   var knowledgeChangesDate = '';
+  var knowledgeChangesScope = '';
+
+  function activeKnowledgeProjectIds() {
+    return dashboardKnowledge.runs.map(function(run) { return String(run.projectId || ''); })
+      .filter(function(id, index, ids) { return id && ids.indexOf(id) === index; }).sort();
+  }
 
   function canViewDashboardKnowledge() {
     var auth = getAuthManager();
@@ -1156,7 +1162,7 @@
       return Promise.all([read(previous), read(latest)]).then(function(contents) {
         var changes = knowledgeLineChanges(contents[0], contents[1]);
         if (!changes.added.length && !changes.removed.length) return null;
-        return { projectId: String(project.id), name: name, added: changes.added, removed: changes.removed };
+        return { projectId: String(project.id), documentId: documentId || '', name: name, added: changes.added, removed: changes.removed };
       });
     });
   }
@@ -1169,6 +1175,7 @@
       if (!Array.isArray(body.runs)) throw new Error('Ungültiger Prozessstatus.');
       dashboardKnowledge.runs = body.runs;
       dashboardKnowledge.runsError = '';
+      if (JSON.stringify(activeKnowledgeProjectIds()) !== knowledgeChangesScope) refreshDashboardKnowledgeChanges();
     }).catch(function(error) {
       dashboardKnowledge.runs = [];
       dashboardKnowledge.runsError = error.message || String(error);
@@ -1182,12 +1189,20 @@
     if (!canViewDashboardKnowledge() || knowledgeChangesPending) return;
     knowledgeChangesPending = true;
     var today = getProjectProgressDateKey(new Date());
+    var activeIds = activeKnowledgeProjectIds();
+    var scope = JSON.stringify(activeIds);
     knowledgeChangesCheckedAt = Date.now();
     knowledgeChangesDate = today;
+    if (knowledgeChangesScope !== scope || dashboardKnowledge.loading) {
+      dashboardKnowledge.changes = [];
+      dashboardKnowledge.changesError = '';
+      dashboardKnowledge.loading = activeIds.length > 0;
+    }
+    knowledgeChangesScope = scope;
     var requests = [];
     getDashboardProjects().forEach(function(project) {
       var knowledge = project && project.aiKnowledge;
-      if (!knowledge) return;
+      if (!knowledge || activeIds.indexOf(String(project.id)) === -1) return;
       if (knowledge.filePath) requests.push(readTodayKnowledgeChanges(project, '', 'Rohdatei', today));
       requests.push(knowledgeGetJson('/api/project-knowledge/document-history?projectId=' + encodeURIComponent(project.id)).then(function(body) {
         if (!Array.isArray(body.documents)) throw new Error('Ungültige Dokumenthistorie.');
@@ -1197,16 +1212,19 @@
       }));
     });
     Promise.all(requests).then(function(changes) {
+      if (scope !== JSON.stringify(activeKnowledgeProjectIds())) return;
       dashboardKnowledge.changes = changes.reduce(function(all, item) {
         return all.concat(Array.isArray(item) ? item : [item]);
       }, []).filter(Boolean);
       dashboardKnowledge.changesError = '';
     }).catch(function(error) {
+      if (scope !== JSON.stringify(activeKnowledgeProjectIds())) return;
       dashboardKnowledge.changes = [];
       dashboardKnowledge.changesError = error.message || String(error);
     }).finally(function() {
       knowledgeChangesPending = false;
       dashboardKnowledge.loading = false;
+      if (canViewDashboardKnowledge() && scope !== JSON.stringify(activeKnowledgeProjectIds())) refreshDashboardKnowledgeChanges();
       if (canViewDashboardKnowledge()) renderProjectProgress();
     });
   }
@@ -1215,65 +1233,67 @@
     if (!canViewDashboardKnowledge()) return '';
     var byId = Object.create(null);
     projects.forEach(function(project) { if (project && project.id) byId[String(project.id)] = project; });
-    var html = '<section class="dashboard-knowledge-progress" aria-label="KI-Projektwissen"><h4>KI-Projektwissen</h4>';
-    if (dashboardKnowledge.runsError) html += '<p role="alert">Prozessstatus nicht verfügbar: ' + escapeHtml(dashboardKnowledge.runsError) + '</p>';
     var runs = dashboardKnowledge.runs.filter(function(run) { return byId[String(run.projectId)]; });
-    if (!runs.length && !dashboardKnowledge.runsError) html += '<p>Keine Projektwissen-Erzeugung läuft.</p>';
-    runs.forEach(function(run) {
-      var project = byId[String(run.projectId)];
-      var percent = Math.max(0, Math.min(100, Number(run.percent) || 0));
-      html += '<article class="dashboard-knowledge-run"><strong>' + escapeHtml(project.title || project.name || 'Projekt') + '</strong> · ' + percent + ' %'
-        + '<div class="project-head-progress-track" role="progressbar" aria-label="Projektwissen-Erzeugung" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><span class="project-head-progress-fill" style="--project-progress:' + percent + '%"></span></div>'
-        + '<p>' + escapeHtml(run.message || '') + '</p><ol class="dashboard-knowledge-steps">';
-      (Array.isArray(run.steps) ? run.steps : []).forEach(function(step) {
-        var labels = { pending: 'Ausstehend', active: 'Läuft', done: 'Erledigt', skipped: 'Übersprungen' };
-        html += '<li><strong>' + escapeHtml(step.title || '') + '</strong> · ' + escapeHtml(labels[step.status] || 'Unbekannt') + '</li>';
-      });
-      html += '</ol></article>';
-    });
-    html += '<h4>Wissensstand je Projekt</h4>';
-    var knowledgeProjects = projects.filter(function(project) {
-      return project && project.aiKnowledge && (project.aiKnowledge.filePath || project.aiKnowledge.buildout);
-    });
-    if (!knowledgeProjects.length) html += '<p>Kein Projektwissen vorhanden.</p>';
-    knowledgeProjects.forEach(function(project) {
-      var knowledge = project.aiKnowledge, buildout = knowledge.buildout || {}, steps = buildout.steps || {};
+    if (!runs.length && !dashboardKnowledge.runsError) return '';
+    var html = '<section class="dashboard-knowledge-progress" aria-label="Laufende Projektwissen-Erzeugungen"><div class="dashboard-knowledge-heading"><h4><span class="material-symbols-rounded" aria-hidden="true">auto_awesome</span> Projektwissen</h4>'
+      + (runs.length ? '<span class="dashboard-knowledge-count">' + runs.length + ' aktiv</span>' : '') + '</div>';
+    if (dashboardKnowledge.runsError) html += '<p role="alert">Prozessstatus nicht verfügbar: ' + escapeHtml(dashboardKnowledge.runsError) + '</p>';
+    var activeIds = runs.map(function(run) { return String(run.projectId); }).filter(function(id, index, ids) { return ids.indexOf(id) === index; });
+    activeIds.forEach(function(projectId) {
+      var project = byId[projectId];
+      var color = window.CalendarModule && typeof window.CalendarModule.getProjectColor === 'function'
+        ? window.CalendarModule.getProjectColor(projectId) : 'var(--accent-blue)';
+      var knowledge = project.aiKnowledge || {}, buildout = knowledge.buildout || {}, steps = buildout.steps || {};
       var done = Object.keys(steps).filter(function(key) { return steps[key] && steps[key].status === 'done'; }).length;
       var scan = buildout.rawScan;
-      html += '<div class="dashboard-knowledge-project"><strong>' + escapeHtml(project.title || project.name || 'Projekt') + '</strong>'
-        + '<span>' + (knowledge.filePath ? 'Rohdatei: ' + (Number(knowledge.lastKnowledgeSize) || 0) + ' Bytes' : 'Keine Rohdatei')
+      var name = project.title || project.name || 'Projekt';
+      html += '<article class="dashboard-knowledge-project" style="--knowledge-color:' + escapeHtml(color) + '"><div class="dashboard-knowledge-project-head"><strong class="dashboard-knowledge-name"><span aria-hidden="true"></span>' + escapeHtml(name) + '</strong>'
+        + '<span class="dashboard-knowledge-live">In Arbeit</span></div>';
+      runs.filter(function(run) { return String(run.projectId) === projectId; }).forEach(function(run) {
+        var percent = Math.round(Math.max(0, Math.min(100, Number(run.percent) || 0)));
+        html += '<div class="dashboard-knowledge-run"><div class="dashboard-knowledge-steps-scroll"><ol class="commit-ai-steps dashboard-knowledge-steps" aria-label="Prozessschritte">';
+        (Array.isArray(run.steps) ? run.steps : []).forEach(function(step, index) {
+          var labels = { pending: 'Ausstehend', active: 'Läuft', done: 'Erledigt', skipped: 'Übersprungen' };
+          var status = Object.prototype.hasOwnProperty.call(labels, step.status) ? step.status : 'pending';
+          var mark = status === 'done' ? 'check' : (status === 'skipped' ? 'remove' : '');
+          html += '<li class="commit-ai-step is-' + status + '"' + (status === 'active' ? ' aria-current="step"' : '') + ' title="' + escapeHtml((step.title || '') + ' · ' + labels[status]) + '">'
+            + '<span class="commit-ai-step-dot">' + (mark ? '<span class="material-symbols-rounded" aria-hidden="true">' + mark + '</span>' : '<span aria-hidden="true">' + (index + 1) + '</span>') + '</span>'
+            + '<span class="commit-ai-step-label">' + escapeHtml(step.title || '') + '</span><span class="sr-only"> · ' + labels[status] + '</span></li>';
+        });
+        var message = run.message || 'Projektwissen wird erzeugt';
+        html += '</ol></div><div class="dashboard-knowledge-run-meta"><span title="' + escapeHtml(message) + '">' + escapeHtml(message) + '</span><strong>' + percent + ' %</strong></div>'
+          + '<div class="dashboard-knowledge-track" role="progressbar" aria-label="Projektwissen-Erzeugung ' + escapeHtml(name) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><span style="width:' + percent + '%"></span></div></div>';
+      });
+      html += '<details class="dashboard-knowledge-details" data-knowledge-overview="' + escapeHtml(projectId) + '"><summary>Wissensstand &amp; Änderungen heute</summary><div class="dashboard-knowledge-detail-body">'
+        + '<p>' + (knowledge.filePath ? 'Rohdatei: ' + (Number(knowledge.lastKnowledgeSize) || 0) + ' Bytes' : 'Keine Rohdatei')
         + (scan && typeof scan.facts === 'number' ? ' · ' + scan.facts + ' erfasste Fakten' : ' · Faktenzahl nicht erfasst')
-        + ' · ' + done + ' Wissensaufbau-Phasen abgeschlossen</span>';
+        + ' · ' + done + ' Wissensaufbau-Phasen abgeschlossen</p>';
       var summaries = Object.keys(steps).filter(function(key) { return steps[key] && steps[key].summary; });
-      if (summaries.length) {
-        html += '<details data-knowledge-overview="' + escapeHtml(String(project.id)) + '"><summary>Zusammenfassungen des Wissensstands anzeigen</summary>';
-        summaries.forEach(function(key) {
-          var step = steps[key];
-          html += '<p><strong>' + escapeHtml(step.fileName || key) + '</strong></p><p class="dashboard-knowledge-summary">' + escapeHtml(step.summary) + '</p>';
+      summaries.forEach(function(key) {
+        var step = steps[key];
+        html += '<p><strong>' + escapeHtml(step.fileName || key) + '</strong></p><p class="dashboard-knowledge-summary">' + escapeHtml(step.summary) + '</p>';
+      });
+      var changes = dashboardKnowledge.changes.filter(function(change) { return change.projectId === projectId; });
+      html += '<strong>Heute</strong>';
+      if (dashboardKnowledge.loading) html += '<p>Wissenshistorie wird geladen …</p>';
+      else if (dashboardKnowledge.changesError) html += '<p role="alert">Wissenshistorie nicht verfügbar: ' + escapeHtml(dashboardKnowledge.changesError) + '</p>';
+      else if (!changes.length) html += '<p>Keine gespeicherten Änderungen heute.</p>';
+      changes.forEach(function(change) {
+        var changeKey = JSON.stringify([change.projectId, change.documentId || '']);
+        html += '<details class="dashboard-knowledge-change" data-knowledge-change="' + escapeHtml(changeKey) + '"><summary>' + escapeHtml(change.name)
+          + ' · +' + change.added.length + ' / −' + change.removed.length + ' Zeilen</summary>';
+        [['Hinzugefügt / neuer Stand', change.added], ['Entfernt / vorheriger Stand', change.removed]].forEach(function(group) {
+          if (!group[1].length) return;
+          html += '<strong>' + group[0] + '</strong><ul>' + group[1].slice(0, 30).map(function(line) {
+            return '<li>' + escapeHtml(line) + '</li>';
+          }).join('') + '</ul>';
+          if (group[1].length > 30) html += '<p>Weitere ' + (group[1].length - 30) + ' Zeilen nicht angezeigt.</p>';
         });
         html += '</details>';
-      }
-      html += '</div>';
-    });
-    html += '<h4>Wissensänderungen heute</h4>';
-    if (dashboardKnowledge.loading) html += '<p>Wissenshistorie wird geladen …</p>';
-    else if (dashboardKnowledge.changesError) html += '<p role="alert">Wissenshistorie nicht verfügbar: ' + escapeHtml(dashboardKnowledge.changesError) + '</p>';
-    else if (!dashboardKnowledge.changes.length) html += '<p>Keine gespeicherten Änderungen heute.</p>';
-    dashboardKnowledge.changes.forEach(function(change, index) {
-      var project = byId[change.projectId];
-      if (!project) return;
-      html += '<details data-knowledge-change="' + index + '"><summary>' + escapeHtml(project.title || project.name || 'Projekt') + ' · ' + escapeHtml(change.name)
-        + ' · +' + change.added.length + ' / −' + change.removed.length + ' Zeilen</summary>';
-      [['Hinzugefügt / neuer Stand', change.added], ['Entfernt / vorheriger Stand', change.removed]].forEach(function(group) {
-        if (!group[1].length) return;
-        html += '<strong>' + group[0] + '</strong><ul>' + group[1].slice(0, 30).map(function(line) {
-          return '<li>' + escapeHtml(line) + '</li>';
-        }).join('') + '</ul>';
-        if (group[1].length > 30) html += '<p>Weitere ' + (group[1].length - 30) + ' Zeilen nicht angezeigt.</p>';
       });
-      html += '</details>';
+      html += '<p class="dashboard-knowledge-hint">Zeilenvergleich der ersten und letzten heute gespeicherten Version; bei nur einer Version mit dem vorherigen Stand.</p></div></details></article>';
     });
-    return html + '<p class="dashboard-knowledge-hint">Zeilenvergleich der ersten und letzten heute gespeicherten Version; bei nur einer Version mit dem vorherigen Stand.</p></section>';
+    return html + '</section>';
   }
 
   // --- Projekt-Fortschrittsbalken rendern ---

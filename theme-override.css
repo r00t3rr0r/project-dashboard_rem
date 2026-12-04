@@ -8444,14 +8444,35 @@ body.light-mode .resolution-dialog::backdrop {
   .ai-conf-state.is-warning { color: #9a6411; background: rgba(245,158,11,.15); }
   .ai-conf-state.is-error { color: #b42318; background: rgba(239,68,68,.13); }
   .ai-conf-state.is-checking { color: var(--accent-primary); background: rgba(59,130,246,.12); }
-  .dashboard-knowledge-progress { margin-top: 1rem; padding: 1rem; border: 1px solid var(--border-color); display: grid; gap: .6rem; }
+  .dashboard-knowledge-progress { display: grid; gap: .5rem; margin-top: .9rem; }
   .dashboard-knowledge-progress h4, .dashboard-knowledge-progress p { margin: 0; }
-  .dashboard-knowledge-run, .dashboard-knowledge-project { display: grid; gap: .35rem; padding: .6rem; background: var(--bg-card); border: 1px solid var(--border-color); }
-  .dashboard-knowledge-steps { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin: .25rem 0 0; padding-left: 1.4rem; font-size: .8rem; }
-  .dashboard-knowledge-project span, .dashboard-knowledge-hint { color: var(--text-muted); font-size: .8rem; }
+  .dashboard-knowledge-heading, .dashboard-knowledge-project-head, .dashboard-knowledge-run-meta { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+  .dashboard-knowledge-heading h4 { display: flex; align-items: center; gap: .35rem; font-size: .85rem; }
+  .dashboard-knowledge-heading .material-symbols-rounded { color: var(--accent-cyan); font-size: 1rem; }
+  .dashboard-knowledge-count, .dashboard-knowledge-live { flex: none; padding: .12rem .45rem; border-radius: 999px; font-size: .66rem; font-weight: 600; }
+  .dashboard-knowledge-count { color: var(--accent-cyan); background: color-mix(in srgb, var(--accent-cyan) 14%, transparent); }
+  .dashboard-knowledge-live { color: var(--accent-cyan); background: color-mix(in srgb, var(--accent-cyan) 12%, transparent); }
+  .dashboard-knowledge-project { min-width: 0; border: 1px solid color-mix(in srgb, var(--knowledge-color) 45%, var(--border-color)); border-radius: .6rem; overflow: hidden; background: var(--bg-card); }
+  .dashboard-knowledge-project-head { padding: .5rem .65rem; }
+  .dashboard-knowledge-name { display: flex; align-items: center; gap: .4rem; min-width: 0; font-size: .8rem; overflow-wrap: anywhere; }
+  .dashboard-knowledge-name > span { flex: none; width: .65rem; height: .65rem; border-radius: .2rem; background: var(--knowledge-color); }
+  .dashboard-knowledge-run { display: grid; gap: .4rem; padding: .6rem .65rem; border-top: 1px solid var(--border-color); background: var(--bg-secondary); }
+  .dashboard-knowledge-steps-scroll { overflow-x: auto; padding: .25rem 0; }
+  .dashboard-knowledge-steps { min-width: 26rem; }
+  .dashboard-knowledge-steps .commit-ai-step { font-size: .65rem; }
+  .dashboard-knowledge-run-meta { font-size: .72rem; color: var(--text-secondary); }
+  .dashboard-knowledge-run-meta > span { min-width: 0; overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  .dashboard-knowledge-run-meta > strong { flex: none; color: var(--text-primary); }
+  .dashboard-knowledge-track { height: .3rem; overflow: hidden; border-radius: 999px; background: var(--border-color); }
+  .dashboard-knowledge-track > span { display: block; height: 100%; background: var(--knowledge-color); border-radius: inherit; }
+  .dashboard-knowledge-details { border-top: 1px solid var(--border-color); font-size: .72rem; overflow-wrap: anywhere; }
+  .dashboard-knowledge-details > summary { padding: .45rem .65rem; cursor: pointer; color: var(--text-secondary); }
+  .dashboard-knowledge-details summary:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: -2px; }
+  .dashboard-knowledge-detail-body { display: grid; gap: .35rem; padding: 0 .65rem .65rem; }
+  .dashboard-knowledge-detail-body p, .dashboard-knowledge-hint { color: var(--text-muted); }
   .dashboard-knowledge-summary { white-space: pre-wrap; overflow-wrap: anywhere; }
-  .dashboard-knowledge-progress details { overflow-wrap: anywhere; }
-  .dashboard-knowledge-progress details summary { cursor: pointer; }
+  .dashboard-knowledge-change > summary { cursor: pointer; color: var(--text-primary); }
+  .dashboard-knowledge-change ul { margin: .3rem 0; padding-left: 1.2rem; }
   .ai-conf-instances { display: grid; gap: 0.4rem; grid-column: 1 / -1; }
   .ai-conf-instance { display: flex; align-items: center; gap: 0.6rem; border: 1px solid var(--border-color); padding: 0.45rem 0.6rem; font-size: 0.8rem; }
   .ai-conf-instance.is-selected { border-color: var(--accent-primary); }

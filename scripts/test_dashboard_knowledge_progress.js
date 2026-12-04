@@ -13,17 +13,20 @@ function harness(mode, responses) {
   const document = {addEventListener(){}, getElementById(id){return id==='chart-progress-bar'?container:null;},
     createTextNode(value){return value;},
     createElement(){return {appendChild(value){this.innerHTML=String(value).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}};}};
-  const window = {AuthManager:{getMode:()=>mode}, DataLayer:{getProjects:()=>[project],getTasks:()=>[],isTaskLinkedToProject:()=>false}};
+  const projects = [project];
+  const calls = [];
+  const window = {AuthManager:{getMode:()=>mode}, CalendarModule:{getProjectColor:()=> 'var(--accent-red)'}, DataLayer:{getProjects:()=>projects,getTasks:()=>[],isTaskLinkedToProject:()=>false}};
   const source = fs.readFileSync(path.join(__dirname,'../modules/dashboard.js'),'utf8').replace(
     '// --- Public API ---',
     'window.knowledgeTest={knowledgeLineChanges,readTodayKnowledgeChanges,renderDashboardKnowledgeProgress,refreshDashboardKnowledgeChanges,dashboardKnowledge};\n  // --- Public API ---'
   );
   const fetch = async url => {
+    calls.push(url);
     if (!(url in responses)) throw new Error('Unerwartete Anfrage: '+url);
     return {ok:true,json:async()=>responses[url]};
   };
   vm.runInNewContext(source,{window,document,fetch,console,Date});
-  return {api:window.knowledgeTest,project,container,dashboard:window.DashboardManager};
+  return {api:window.knowledgeTest,project,projects,calls,container,dashboard:window.DashboardManager};
 }
 
 test('today compares the earliest and latest saved versions and preserves repeated lines', async()=>{
@@ -47,6 +50,8 @@ test('the progress widget shows running steps, project totals and escaped change
   assert.match(html,/&lt;Projekt&gt;/);
   assert.match(html,/42 %/);
   assert.match(html,/Dateibaum.*Läuft/);
+  assert.match(html,/commit-ai-step is-active" aria-current="step"/);
+  assert.match(html,/--knowledge-color:var\(--accent-red\)/);
   assert.match(html,/3 erfasste Fakten/);
   assert.match(html,/Wissen &lt;gesamt&gt;/);
   assert.match(html,/&lt;Fakt&gt;/);
@@ -83,9 +88,62 @@ test('today includes other archived KI documents, not only buildout documents',a
     [extra]:{versions:[{id:'new',createdAt:timestamp}]},
     [extra+'&revision=new']:{markdown:'Neuer Inhalt'}
   });
+  h.api.dashboardKnowledge.runs=[{projectId:'p1'}];
   h.api.refreshDashboardKnowledgeChanges();
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(h.api.dashboardKnowledge.changes.length,1);
   assert.equal(h.api.dashboardKnowledge.changes[0].name,'Notizen.md');
   assert.equal(h.api.dashboardKnowledge.changes[0].added[0],'Neuer Inhalt');
+});
+
+test('only projects with running knowledge generation are shown',()=>{
+  const h=harness('admin',{});
+  const inactive={id:'p2',name:'Inaktives Projekt',aiKnowledge:{filePath:'x',buildout:{steps:{}}}};
+  h.api.dashboardKnowledge.runs=[{projectId:'p1',percent:42,steps:[]}];
+  h.api.dashboardKnowledge.changes=[
+    {projectId:'p1',name:'Aktive Datei',added:['Aktiv'],removed:[]},
+    {projectId:'p2',name:'Inaktive Datei',added:['Geheim'],removed:[]}
+  ];
+  h.api.dashboardKnowledge.loading=false;
+  const html=h.api.renderDashboardKnowledgeProgress([h.project,inactive]);
+  assert.match(html,/Aktive Datei/);
+  assert.doesNotMatch(html,/Inaktives Projekt|Inaktive Datei|Geheim/);
+  h.api.dashboardKnowledge.runs=[];
+  assert.equal(h.api.renderDashboardKnowledgeProgress([h.project,inactive]),'');
+});
+
+test('history is requested only for active projects',async()=>{
+  const raw='/api/project-knowledge/history?projectId=p1';
+  const h=harness('admin',{
+    [raw]:{versions:[]},
+    ['/api/project-knowledge/document-history?projectId=p1']:{documents:[]}
+  });
+  h.projects.push({id:'p2',name:'Inaktiv',aiKnowledge:{filePath:'p2.md'}});
+  h.api.dashboardKnowledge.runs=[{projectId:'p1'}];
+  h.api.refreshDashboardKnowledgeChanges();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.api.dashboardKnowledge.changesError,'');
+  assert.equal(h.calls.length,2);
+  assert.ok(h.calls.every(url=>url.includes('projectId=p1')));
+});
+
+test('switching active projects discards an older pending history response',async()=>{
+  let release;
+  const pending=new Promise(resolve=>{release=resolve;});
+  const h=harness('admin',{
+    ['/api/project-knowledge/history?projectId=p1']:pending,
+    ['/api/project-knowledge/document-history?projectId=p1']:{documents:[]},
+    ['/api/project-knowledge/history?projectId=p2']:{versions:[]},
+    ['/api/project-knowledge/document-history?projectId=p2']:{documents:[]}
+  });
+  h.projects.push({id:'p2',name:'Aktiv',aiKnowledge:{filePath:'p2.md'}});
+  h.api.dashboardKnowledge.runs=[{projectId:'p1'}];
+  h.api.refreshDashboardKnowledgeChanges();
+  h.api.dashboardKnowledge.runs=[{projectId:'p2'}];
+  release({versions:[]});
+  await new Promise(resolve=>setImmediate(resolve));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(h.calls.includes('/api/project-knowledge/history?projectId=p2'));
+  assert.equal(h.api.dashboardKnowledge.changesError,'');
+  assert.equal(h.api.dashboardKnowledge.loading,false);
 });

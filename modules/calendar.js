@@ -2954,6 +2954,7 @@
 
   window.CalendarModule = {
     render: renderCalendar,
+    getProjectColor: getGraphProjectColor,
     exportICS: exportICS,
     openModal: openEventModal,
     openDetails: openEventDetailsModal,

@@ -51,6 +51,12 @@ function fixtures() {
   return {events,tasks:[{id:'t1',githubCommitImport:{commits}}]};
 }
 
+test('project colors are exposed from the calendar legend mapping',()=>{
+  const {window}=harness([],[]);
+  assert.equal(window.CalendarModule.getProjectColor('p1'),'var(--accent-blue)');
+  assert.equal(window.CalendarModule.getProjectColor('p2'),'var(--accent-red)');
+});
+
 test('branch task is visible on each commit day and spans the same task across days',()=>{
   const commits=[
     {sha:'a'.repeat(40),date:'2020-01-02T10:00:00Z',calendarDate:'2020-01-02',calendarTime:'10:00',employeeId:'alice'},
