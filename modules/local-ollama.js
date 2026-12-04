@@ -6,15 +6,21 @@
 
 var OLLAMA_BASES=['http://127.0.0.1:11434','http://localhost:11434'];
 var PROVIDER_KEY='pd_ai_provider';
-// 'ollama-tailscale' is a selection of the ollama provider that the dashboard server proxies to the Tailscale instance.
+// 'ollama-tailscale*' are selections of the ollama provider that the dashboard server proxies to Tailscale instances.
 var PROVIDERS={
   ollama:{label:'Ollama (lokal)'},
   'ollama-tailscale':{label:'Ollama (Tailscale 100.68.192.31)',provider:'ollama',instance:'tailscale'},
+  'ollama-tailscale-2':{label:'Ollama (Tailscale 100.95.253.36)',provider:'ollama',instance:'tailscale-2'},
   claude:{label:'Claude',keyField:'claude'},
   openai:{label:'ChatGPT',keyField:'openai'}
 };
-var discoveredModels={ollama:[],'ollama-tailscale':[],claude:[],openai:[]};
-var modelDiscoverySequence={ollama:0,'ollama-tailscale':0,claude:0,openai:0};
+var discoveredModels={};
+var modelDiscoverySequence={};
+Object.keys(PROVIDERS).forEach(function(key){discoveredModels[key]=[];modelDiscoverySequence[key]=0;});
+var INSTANCE_STATUS_INTERVAL_MS=15000;
+var instanceStatus={};
+var instanceStatusTimer=null;
+var instanceStatusPending=null;
 var activeOperations=[];
 var operationSequence=0;
 var progressTimer=null;
@@ -37,6 +43,11 @@ function operationLabel(path){
 function publishActivity(next){
   activityState=Object.assign({},activityState,next||{},{updatedAt:new Date().toISOString()});
   window.dispatchEvent(new CustomEvent('localOllamaStatusChanged',{detail:Object.assign({},activityState)}));
+}
+
+function refreshInstanceStatusSoon(){
+  if(!instanceStatusTimer||typeof setTimeout!=='function')return;
+  setTimeout(function(){refreshInstanceStatus().catch(function(){});},800);
 }
 
 function stopProgressTimer(){
@@ -64,6 +75,7 @@ function beginOperation(path,externalSignal){
   }
   activeOperations.push(operation);
   syncWorkingActivity();
+  refreshInstanceStatusSoon();
   if(!progressTimer){
     progressTimer=setInterval(function(){
       activeOperations.forEach(function(item){
@@ -77,6 +89,7 @@ function beginOperation(path,externalSignal){
 
 function finishOperation(operation,error){
   activeOperations=activeOperations.filter(function(item){return item.id!==operation.id;});
+  refreshInstanceStatusSoon();
   if(activeOperations.length){syncWorkingActivity();return;}
   stopProgressTimer();
   var aborted=!!error&&(error.name==='AbortError'||/abort/i.test(String(error.message||'')));
@@ -517,10 +530,76 @@ function providerKey(provider){
   return String(keys[PROVIDERS[provider].keyField]||'').trim();
 }
 
+function statusInstanceFor(key){
+  var entry=PROVIDERS[key];
+  if(!entry||entry.keyField)return '';
+  if(entry.instance)return entry.instance;
+  return isRemoteProxyMode()?'local':'';
+}
+
+function instanceStatusText(key){
+  var status=instanceStatus[statusInstanceFor(key)];
+  if(!status)return '';
+  if(!status.reachable)return 'offline';
+  if(status.busy)return 'belegt ('+status.activeRequests+' aktiv)';
+  return 'frei';
+}
+
+function providerOptionLabel(key){
+  var text=instanceStatusText(key);
+  return PROVIDERS[key].label+(text?' – '+text:'');
+}
+
+function updateProviderOptionLabels(){
+  if(typeof document==='undefined')return;
+  Array.prototype.forEach.call(document.querySelectorAll('[data-ai-provider-select] option'),function(option){
+    if(PROVIDERS[option.value])option.textContent=providerOptionLabel(option.value);
+  });
+}
+
+function hasProviderSelects(){
+  return typeof document!=='undefined'&&!!document.querySelector&&!!document.querySelector('[data-ai-provider-select]');
+}
+
+function refreshInstanceStatus(){
+  if(instanceStatusPending)return instanceStatusPending;
+  var origin=window.location&&window.location.origin?window.location.origin:'';
+  instanceStatusPending=fetch(origin+'/api/ai/instances',{method:'GET',credentials:'same-origin'}).then(function(response){
+    return response.json().then(function(body){
+      if(!response.ok)throw new Error(body&&body.error||'HTTP '+response.status);
+      var next={};
+      (Array.isArray(body.instances)?body.instances:[]).forEach(function(item){if(item&&item.id)next[item.id]=item;});
+      instanceStatus=next;
+      updateProviderOptionLabels();
+      window.dispatchEvent(new CustomEvent('ollamaInstanceStatusChanged',{detail:{instances:instanceList()}}));
+      return instanceList();
+    });
+  }).finally(function(){instanceStatusPending=null;});
+  return instanceStatusPending;
+}
+
+function instanceList(){
+  return Object.keys(PROVIDERS).filter(function(key){return !!statusInstanceFor(key);}).map(function(key){
+    return Object.assign({selection:key,label:PROVIDERS[key].label,statusText:instanceStatusText(key)},instanceStatus[statusInstanceFor(key)]||{});
+  });
+}
+
+function ensureInstanceStatusPolling(){
+  if(typeof document==='undefined'||instanceStatusTimer)return;
+  var tick=function(){
+    if(!hasProviderSelects()&&!document.getElementById('ai-conf-instances')){clearInterval(instanceStatusTimer);instanceStatusTimer=null;return;}
+    if(document.hidden)return;
+    refreshInstanceStatus().catch(function(){});
+  };
+  instanceStatusTimer=setInterval(tick,INSTANCE_STATUS_INTERVAL_MS);
+  if(typeof setTimeout==='function')setTimeout(tick,0);
+}
+
 function providerSelectHtml(id){
   var current=getSelection();
+  ensureInstanceStatusPolling();
   return '<label class="form-group ai-provider-select"><span>KI-Schnittstelle</span><select id="'+id+'" data-ai-provider-select>'
-    +Object.keys(PROVIDERS).map(function(key){return '<option value="'+key+'"'+(key===current?' selected':'')+'>'+PROVIDERS[key].label+'</option>';}).join('')
+    +Object.keys(PROVIDERS).map(function(key){return '<option value="'+key+'"'+(key===current?' selected':'')+'>'+providerOptionLabel(key)+'</option>';}).join('')
     +'</select></label>';
 }
 
@@ -528,6 +607,7 @@ function bindProviderSelect(root){
   Array.prototype.forEach.call((root||document).querySelectorAll('[data-ai-provider-select]'),function(select){
     select.value=getSelection();
   });
+  ensureInstanceStatusPolling();
 }
 
 if(typeof document!=='undefined')document.addEventListener('change',function(event){
@@ -781,6 +861,9 @@ window.LocalOllama={
   providers:function(){return Object.keys(PROVIDERS).map(function(key){return {id:key,label:PROVIDERS[key].label};});},
   providerSelectHtml:providerSelectHtml,
   bindProviderSelect:bindProviderSelect,
+  instanceStatus:instanceList,
+  refreshInstanceStatus:refreshInstanceStatus,
+  ensureInstanceStatusPolling:ensureInstanceStatusPolling,
   privateLocalModels:privateLocalModels,
   privateLocalGenerate:privateLocalGenerate,
   getStatus:function(){return Object.assign({},activityState);},

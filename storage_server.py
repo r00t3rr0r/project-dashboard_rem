@@ -24,6 +24,7 @@ import hosting_monitor
 import repo_search
 import screenshot_capture
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse, quote
 
@@ -50,12 +51,25 @@ OLLAMA_BASE_URLS = tuple(
     for url in str(os.environ.get('OLLAMA_BASE_URLS', OLLAMA_BASE_URL) or '').split(',')
     if url.strip()
 ) or (OLLAMA_BASE_URL,)
-OLLAMA_TAILSCALE_URLS = tuple(
-    url.strip().rstrip('/')
-    for url in str(os.environ.get('OLLAMA_TAILSCALE_URLS', 'http://100.68.192.31:11434') or '').split(',')
-    if url.strip()
-)
+def _parse_ollama_urls(value):
+    return tuple(url.strip().rstrip('/') for url in str(value or '').split(',') if url.strip())
+
+
+OLLAMA_TAILSCALE_URLS = _parse_ollama_urls(os.environ.get('OLLAMA_TAILSCALE_URLS', 'http://100.68.192.31:11434'))
+OLLAMA_TAILSCALE_2_URLS = _parse_ollama_urls(os.environ.get('OLLAMA_TAILSCALE_2_URLS', 'http://100.95.253.36:11434'))
 OLLAMA_INSTANCE_HEADER = 'X-Ollama-Instance'
+OLLAMA_INSTANCE_IDS = ('local', 'tailscale', 'tailscale-2')
+# Counts AI requests this server is currently proxying per instance; Ollama itself exposes no in-flight request count.
+OLLAMA_ACTIVE_REQUESTS = {instance: 0 for instance in OLLAMA_INSTANCE_IDS}
+OLLAMA_ACTIVE_LOCK = threading.Lock()
+
+
+def ollama_instance_urls(instance):
+    if instance == 'tailscale':
+        return OLLAMA_TAILSCALE_URLS
+    if instance == 'tailscale-2':
+        return OLLAMA_TAILSCALE_2_URLS
+    return OLLAMA_BASE_URLS
 OLLAMA_DEFAULT_MODEL = os.environ.get('OLLAMA_MODEL', 'hf.co/HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4_K_M')
 OLLAMA_AUTOSTART = str(os.environ.get('PROJECT_DASHBOARD_OLLAMA_AUTOSTART', '1')).strip().lower() not in ('0', 'false', 'no')
 ROUTINE_EXECUTION_ENABLED = str(os.environ.get('PROJECT_DASHBOARD_ROUTINE_EXECUTION', '0')).strip().lower() in ('1', 'true', 'yes')
@@ -658,6 +672,9 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == '/api/ai/health':
             self._send_json(self._check_ai_health())
+            return
+        if parsed.path == '/api/ai/instances':
+            self._send_json(self._ollama_instances_status())
             return
         if parsed.path == '/api/ai/project-knowledge':
             self._handle_project_knowledge_get(parsed)
@@ -2998,7 +3015,17 @@ class StorageHandler(BaseHTTPRequestHandler):
             text = str(text or '')
         return '\\n'.join(header) + '\\n' + text.strip() + '\\n'
 
-    def _call_ollama(self, model, prompt, temperature=0.2, max_tokens=1400, response_format=None, require_complete=False, on_chunk=None):
+    def _call_ollama(self, model, prompt, **kwargs):
+        instance = self._ollama_instance()
+        with OLLAMA_ACTIVE_LOCK:
+            OLLAMA_ACTIVE_REQUESTS[instance] = OLLAMA_ACTIVE_REQUESTS.get(instance, 0) + 1
+        try:
+            return self._generate_ollama(model, prompt, **kwargs)
+        finally:
+            with OLLAMA_ACTIVE_LOCK:
+                OLLAMA_ACTIVE_REQUESTS[instance] = max(0, OLLAMA_ACTIVE_REQUESTS.get(instance, 0) - 1)
+
+    def _generate_ollama(self, model, prompt, temperature=0.2, max_tokens=1400, response_format=None, require_complete=False, on_chunk=None):
         payload = {
             'model': model,
             'prompt': prompt,
@@ -3068,14 +3095,42 @@ class StorageHandler(BaseHTTPRequestHandler):
                 errors.append(base_url + ': ' + str(exc))
         raise RuntimeError('Ollama nicht erreichbar. Gepruefte Instanzen: ' + '; '.join(errors))
 
-    def _ollama_base_urls(self):
+    def _ollama_instance(self):
         headers = getattr(self, 'headers', None)
         instance = str(headers.get(OLLAMA_INSTANCE_HEADER, '') if headers else '').strip().lower()
-        if instance == 'tailscale':
-            if not OLLAMA_TAILSCALE_URLS:
-                raise RuntimeError('Keine Tailscale-Ollama-Instanz konfiguriert (OLLAMA_TAILSCALE_URLS).')
-            return OLLAMA_TAILSCALE_URLS
-        return OLLAMA_BASE_URLS
+        return instance if instance in OLLAMA_INSTANCE_IDS else 'local'
+
+    def _ollama_base_urls(self):
+        instance = self._ollama_instance()
+        urls = ollama_instance_urls(instance)
+        if not urls:
+            raise RuntimeError('Keine Ollama-Instanz fuer "' + instance + '" konfiguriert.')
+        return urls
+
+    def _ollama_instances_status(self):
+        def probe(instance):
+            urls = ollama_instance_urls(instance)
+            with OLLAMA_ACTIVE_LOCK:
+                active = OLLAMA_ACTIVE_REQUESTS.get(instance, 0)
+            status = {'id': instance, 'urls': list(urls), 'activeRequests': active, 'busy': active > 0,
+                      'reachable': False, 'loadedModels': [], 'error': ''}
+            errors = []
+            for base_url in urls:
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(base_url + '/api/ps', method='GET'), timeout=4) as response:
+                        body = json.loads(response.read().decode('utf-8'))
+                    status['reachable'] = True
+                    status['baseUrl'] = base_url
+                    status['loadedModels'] = [str(item.get('name') or item.get('model') or '')
+                                              for item in body.get('models', []) if isinstance(item, dict)]
+                    return status
+                except Exception as exc:
+                    errors.append(base_url + ': ' + str(exc))
+            status['error'] = '; '.join(errors) or 'nicht konfiguriert'
+            return status
+
+        with ThreadPoolExecutor(max_workers=len(OLLAMA_INSTANCE_IDS)) as executor:
+            return {'instances': list(executor.map(probe, OLLAMA_INSTANCE_IDS))}
 
     def _check_ai_health(self):
         errors = []

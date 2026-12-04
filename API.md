@@ -186,7 +186,15 @@ Schnelle Ereignisfolgen werden clientseitig je Key zusammengefuehrt und geordnet
 
 ## Lokale KI API (Besucher-Rechner)
 
-Bei lokal geöffnetem Dashboard laufen Ollama-Anfragen direkt an `http://127.0.0.1:11434` beziehungsweise `http://localhost:11434`; bei Remote-Zugriff werden sie über die KI-Endpunkte des Storage-Servers weitergeleitet. Ist „Ollama (Tailscale 100.68.192.31)" gewählt, gehen alle Ollama-Anfragen (auch `GET /api/ai/health`) mit dem Header `X-Ollama-Instance: tailscale` an den Storage-Server, der sie an `OLLAMA_TAILSCALE_URLS` (Standard `http://100.68.192.31:11434`) statt an `OLLAMA_BASE_URLS` weiterleitet. Claude und ChatGPT werden vom Browser direkt aufgerufen.
+Bei lokal geöffnetem Dashboard laufen Ollama-Anfragen direkt an `http://127.0.0.1:11434` beziehungsweise `http://localhost:11434`; bei Remote-Zugriff werden sie über die KI-Endpunkte des Storage-Servers weitergeleitet. Ist eine Tailscale-Instanz gewählt („Ollama (Tailscale 100.68.192.31)" bzw. „Ollama (Tailscale 100.95.253.36)"), gehen alle Ollama-Anfragen (auch `GET /api/ai/health`) mit dem Header `X-Ollama-Instance: tailscale` bzw. `tailscale-2` an den Storage-Server, der sie an `OLLAMA_TAILSCALE_URLS` bzw. `OLLAMA_TAILSCALE_2_URLS` statt an `OLLAMA_BASE_URLS` weiterleitet. Claude und ChatGPT werden vom Browser direkt aufgerufen.
+
+### `GET /api/ai/instances`
+
+Liefert den Belegungsstatus aller Ollama-Instanzen des Storage-Servers (`local`, `tailscale`, `tailscale-2`). `activeRequests` zählt die KI-Anfragen, die dieser Server gerade an die Instanz weiterleitet; `loadedModels` stammt aus Ollamas `GET /api/ps`.
+
+```json
+{"instances":[{"id":"tailscale","urls":["http://100.68.192.31:11434"],"baseUrl":"http://100.68.192.31:11434","reachable":true,"activeRequests":1,"busy":true,"loadedModels":["qwen3:8b"],"error":""}]}
+```
 
 ### `GET http://127.0.0.1:11434/api/tags`
 

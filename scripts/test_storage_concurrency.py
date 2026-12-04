@@ -115,6 +115,35 @@ class GitHubCommitQueryTest(unittest.TestCase):
         self.assertEqual([call.args[0].full_url for call in urlopen.call_args_list], [
             'http://100.68.192.31:11434/api/generate', 'http://100.68.192.31:11434/api/tags', 'http://default/api/tags'])
 
+    def test_instance_status_reports_active_requests_and_loaded_models(self):
+        handler = object.__new__(storage.StorageHandler)
+        handler.headers = {'X-Ollama-Instance': 'tailscale-2'}
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = b'{"models":[{"name":"qwen3:8b"}]}'
+        seen = {}
+
+        def generate(model, prompt, **kwargs):
+            seen.update({item['id']: item for item in handler._ollama_instances_status()['instances']})
+            return 'ok', ['ok']
+
+        def urlopen(request, timeout=None):
+            if request.full_url.startswith('http://offline'):
+                raise OSError('connection refused')
+            return response
+
+        with mock.patch.object(storage, 'OLLAMA_BASE_URLS', ('http://offline',)), \
+                mock.patch.object(storage, 'OLLAMA_TAILSCALE_2_URLS', ('http://100.95.253.36:11434',)), \
+                mock.patch.object(storage.urllib.request, 'urlopen', side_effect=urlopen), \
+                mock.patch.object(handler, '_generate_ollama', side_effect=generate):
+            handler._call_ollama('model', 'prompt')
+            after = {item['id']: item for item in handler._ollama_instances_status()['instances']}
+        self.assertEqual((seen['tailscale-2']['busy'], seen['tailscale-2']['activeRequests']), (True, 1))
+        self.assertEqual(seen['tailscale-2']['loadedModels'], ['qwen3:8b'])
+        self.assertFalse(seen['local']['busy'])
+        self.assertFalse(seen['local']['reachable'])
+        self.assertEqual(after['tailscale-2']['activeRequests'], 0)
+
 
 class StorageConcurrencyTest(unittest.TestCase):
     @classmethod

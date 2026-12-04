@@ -452,3 +452,24 @@ test('the Tailscale Ollama selection is proxied through the server even from loc
   requests.forEach(item=>assert.equal(item.headers['X-Ollama-Instance'],'tailscale'));
   assert.equal(requests[1].body.model,'ts-model');
 });
+test('the second Tailscale instance is routed separately and the select shows instance occupancy',async()=>{
+  const client=makeClient('127.0.0.1',{providerModels:{'ollama-tailscale-2':{primaryModel:'ts2-model'}}});
+  client.window.localStorage={getItem:()=>'ollama-tailscale-2'};
+  const requests=[];
+  client.sandbox.fetch=async(url,init)=>{
+    requests.push({url,headers:init.headers||{},body:init.body&&JSON.parse(init.body)});
+    if(url.endsWith('/api/ai/instances'))return {ok:true,json:async()=>({instances:[
+      {id:'tailscale',reachable:true,busy:true,activeRequests:2},
+      {id:'tailscale-2',reachable:true,busy:false,activeRequests:0},
+      {id:'local',reachable:false,busy:false,activeRequests:0}]})};
+    return {ok:true,json:async()=>({markdown:'# Plan',model:'ts2-model'})};
+  };
+  await client.api.generate('/api/ai/concept-to-plan',{notes:'x'});
+  assert.equal(requests[0].headers['X-Ollama-Instance'],'tailscale-2');
+  assert.equal(requests[0].body.model,'ts2-model');
+  await client.api.refreshInstanceStatus();
+  const html=client.api.providerSelectHtml('x');
+  assert.match(html,/Ollama \(Tailscale 100\.68\.192\.31\) – belegt \(2 aktiv\)/);
+  assert.match(html,/value="ollama-tailscale-2" selected>Ollama \(Tailscale 100\.95\.253\.36\) – frei/);
+  assert.match(html,/>Ollama \(lokal\)</);
+});

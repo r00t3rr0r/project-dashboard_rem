@@ -8337,7 +8337,7 @@ function openProjectKnowledgeEditor(projectId,options){
     var built,promptOptions,visibleKeys=null;
     var promptBudget=knowledgeWorkbenchBudget(currentProvider())-knowledgeBytes(retryNote);
     var provider=currentProvider();
-    var providerLabel=provider==='ollama'?(window.LocalOllama.getOllamaInstance&&window.LocalOllama.getOllamaInstance()==='tailscale'?'Ollama (Tailscale)':'Ollama (lokal)'):(provider==='claude'?'Claude':'ChatGPT');
+    var providerLabel=provider==='ollama'?(window.LocalOllama.getOllamaInstance&&window.LocalOllama.getOllamaInstance()!=='local'?'Ollama (Tailscale)':'Ollama (lokal)'):(provider==='claude'?'Claude':'ChatGPT');
     var abortCheck=function(){if(state.controller.signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});};
     function askAi(prompt,temperature,attempt,part,previousLength){
       var received=0,lastText='';

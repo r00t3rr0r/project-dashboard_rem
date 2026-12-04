@@ -8444,6 +8444,10 @@ body.light-mode .resolution-dialog::backdrop {
   .ai-conf-state.is-warning { color: #9a6411; background: rgba(245,158,11,.15); }
   .ai-conf-state.is-error { color: #b42318; background: rgba(239,68,68,.13); }
   .ai-conf-state.is-checking { color: var(--accent-primary); background: rgba(59,130,246,.12); }
+  .ai-conf-instances { display: grid; gap: 0.4rem; grid-column: 1 / -1; }
+  .ai-conf-instance { display: flex; align-items: center; gap: 0.6rem; border: 1px solid var(--border-color); padding: 0.45rem 0.6rem; font-size: 0.8rem; }
+  .ai-conf-instance.is-selected { border-color: var(--accent-primary); }
+  .ai-conf-instance small { color: var(--text-muted); }
   #ai-conf-refresh.is-loading .material-symbols-rounded { animation: ai-conf-spin .8s linear infinite; }
   .ai-conf-layout { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(20rem, 1fr); gap: 1rem; }
   .ai-conf-panel { border: 1px solid var(--border-color); background: var(--bg-card); padding: 1rem; }

@@ -1246,6 +1246,20 @@ function syncActivityUI(status){
   if(fill)fill.style.width=progress+'%';
   if(stop)stop.disabled=!busy||current.status==='stopping';
 }
+function instancesHtml(){
+  var list=window.LocalOllama&&window.LocalOllama.instanceStatus?window.LocalOllama.instanceStatus():[];
+  if(!list.length)return '';
+  return list.map(function(item){
+    var state=!item.id?'is-checking':!item.reachable?'is-error':item.busy?'is-warning':'is-ready';
+    var text=item.statusText||'wird geprueft';
+    var models=Array.isArray(item.loadedModels)&&item.loadedModels.length?'Geladen: '+item.loadedModels.join(', '):(item.reachable?'Kein Modell geladen':(item.error||''));
+    return '<div class="ai-conf-instance'+(item.selection===activeModelProvider?' is-selected':'')+'"><strong>'+escapeHtml(item.label)+'</strong><small>'+escapeHtml(models)+'</small><span class="ai-conf-state '+state+'">'+escapeHtml(text)+'</span></div>';
+  }).join('');
+}
+function updateInstancesUI(){
+  var target=document.getElementById('ai-conf-instances');
+  if(target)target.innerHTML=instancesHtml();
+}
 function renderWorkspace(root,config,models,error,checking){
   var provider=window.LocalOllama&&window.LocalOllama.getSelection?window.LocalOllama.getSelection():(window.LocalOllama&&window.LocalOllama.getProvider?window.LocalOllama.getProvider():'ollama');
   activeModelProvider=provider;activeModelConfig=config;
@@ -1258,6 +1272,7 @@ function renderWorkspace(root,config,models,error,checking){
       +'<section class="ai-conf-panel ai-conf-runtime"><div class="ai-conf-panel-head"><div><p class="section-kicker">Modellrouting</p><h2>Auswahl &amp; Fallback</h2></div><span class="material-symbols-rounded" aria-hidden="true">account_tree</span></div>'
         +'<div class="ai-conf-fields">'
           +(window.LocalOllama&&window.LocalOllama.providerSelectHtml?window.LocalOllama.providerSelectHtml('ai-provider'):'')
+          +'<div class="ai-conf-instances" id="ai-conf-instances" aria-live="polite">'+instancesHtml()+'</div>'
           +'<label class="form-group"><span>Routing-Modus</span><select id="ai-routing"><option value="auto"'+(config.routing==='auto'?' selected':'')+'>Automatisch nach Aufgabe</option><option value="fixed"'+(config.routing==='fixed'?' selected':'')+'>Primärmodell erzwingen</option><option value="fallback"'+(config.routing==='fallback'?' selected':'')+'>Primärmodell mit Fallback</option></select></label>'
           +'<label class="form-group"><span>Primärmodell</span><select id="ai-primary-model">'+modelOptions(models,selectedPrimary)+'</select></label>'
           +'<label class="form-group"><span>Fallback-Modell</span><select id="ai-fallback-model">'+modelOptions(models,selectedFallback)+'</select></label>'
@@ -1332,10 +1347,12 @@ window.AIConfModule.fetchGitHubDefaultBranch=fetchGitHubDefaultBranch;
 window.AIConfModule.importedCommitShas=importedCommitShas;
 window.AIConfModule.openCommitTopicTasks=openCommitTopicTasks;
 window.addEventListener('localOllamaStatusChanged',function(event){syncActivityUI(event.detail);});
+window.addEventListener('ollamaInstanceStatusChanged',updateInstancesUI);
 window.addEventListener('aiProviderChanged',function(event){
   var root=document.getElementById('ai-conf-root'),detail=event&&event.detail||{},provider=detail.selection||detail.provider;
   if(!root||!root.querySelector('.ai-conf-layout')||!provider||provider===activeModelProvider)return;
   activeModelProvider=provider;
+  updateInstancesUI();
   updateModelSelect(root.querySelector('#ai-primary-model'),[],'');
   updateModelSelect(root.querySelector('#ai-fallback-model'),[],'');
   refreshModels(root,activeModelConfig||readConfig(),true);
