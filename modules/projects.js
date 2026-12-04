@@ -9526,6 +9526,27 @@ function knowledgeRunPercent(run){
   return Math.round(Math.min(1,(done+partial)/KNOWLEDGE_RUN_STEPS.length)*100);
 }
 
+function publishKnowledgeRun(projectId,run,finished){
+  if(run.statusPending&&!finished)return;
+  var payload={runId:run.statusId,projectId:projectId,finished:!!finished};
+  if(!finished){
+    payload.percent=knowledgeRunPercent(run);
+    payload.message=String(run.subLabel||run.message||'').slice(0,500);
+    payload.steps=KNOWLEDGE_RUN_STEPS.map(function(step){
+      return {title:step.short,status:run.steps[step.id]||'pending'};
+    });
+  }
+  var previous=run.statusPending||Promise.resolve();
+  var pending=previous.then(function(){return postBackendJson('/api/project-knowledge/runs',payload);}).catch(function(error){
+    if(!run.statusWarning){
+      run.statusWarning=true;
+      notify('Dashboard-Fortschritt konnte nicht synchronisiert werden: '+(error.message||String(error)),'error');
+    }
+  });
+  run.statusPending=pending;
+  pending.then(function(){if(run.statusPending===pending)run.statusPending=null;});
+}
+
 function formatKnowledgeElapsed(ms){
   var seconds=Math.max(0,Math.floor(ms/1000));
   return seconds<60?seconds+' s':Math.floor(seconds/60)+' min '+String(seconds%60).padStart(2,'0')+' s';
@@ -10031,9 +10052,15 @@ function generateAiKnowledgeForProject(projectId){
   run.provider=provider;
   run.model=provider==='ollama'?model:'';
   run.steps={};run.stepDetails={};run.current=0;
+  run.statusId='knowledge-'+Date.now()+'-'+Math.random().toString(36).slice(2);
   KNOWLEDGE_RUNS[projectId]=run;
   initKnowledgeAreaProgress(run);
-  var timer=setInterval(function(){updateKnowledgeProgress(projectId);},1000);
+  publishKnowledgeRun(projectId,run,false);
+  var lastStatusUpdate=Date.now();
+  var timer=setInterval(function(){
+    updateKnowledgeProgress(projectId);
+    if(Date.now()-lastStatusUpdate>=5000){lastStatusUpdate=Date.now();publishKnowledgeRun(projectId,run,false);}
+  },1000);
 
   if(provider==='ollama')aiState.preferredModel=model;
   aiState.lastStatus='running';
@@ -10253,6 +10280,7 @@ function generateAiKnowledgeForProject(projectId){
     updateKnowledgeProgress(projectId,'Rohdatei vollständig durchsucht: '+run.scan.sections+' Abschnitte, '+run.scan.facts+' Fakten, '
       +run.scan.areas+' von '+KNOWLEDGE_BUILDOUT_STEPS.length+' Phasen zugeordnet, '+run.scan.pending+' Abschnitt(e) neu oder geändert.');
     clearInterval(timer);
+    publishKnowledgeRun(projectId,run,true);
     delete KNOWLEDGE_RUNS[projectId];
     if(!freshProject)return body;
     window.DataLayer.updateProject(freshProject);
@@ -10285,6 +10313,7 @@ function generateAiKnowledgeForProject(projectId){
     });
     updateKnowledgeProgress(projectId,(err.name==='AbortError'?'Pausiert: ':'Fehler: ')+(err.message||String(err))+' · Bereits gespeicherte Abschnitte koennen bei einem erneuten Start wiederverwendet werden.');
     clearInterval(timer);
+    publishKnowledgeRun(projectId,run,true);
     delete KNOWLEDGE_RUNS[projectId];
     var failedProject=window.DataLayer.getProjectById(projectId);
     if(failedProject){

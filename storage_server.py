@@ -45,6 +45,9 @@ PORT = int(os.environ.get('PROJECT_DASHBOARD_STORAGE_PORT', '8766'))
 AUTH_COOKIE = 'pd_session'
 AUTH_ATTEMPTS = {}
 AUTH_LOCK = threading.RLock()
+KNOWLEDGE_RUN_LOCK = threading.Lock()
+KNOWLEDGE_RUNS = {}
+KNOWLEDGE_RUN_TTL = 120
 OLLAMA_BASE_URL = os.environ.get('OLLAMA_BASE_URL', 'http://127.0.0.1:11434').rstrip('/')
 OLLAMA_BASE_URLS = tuple(
     url.strip().rstrip('/')
@@ -673,6 +676,16 @@ class StorageHandler(BaseHTTPRequestHandler):
         if parsed.path == '/api/ai/health':
             self._send_json(self._check_ai_health())
             return
+        if parsed.path == '/api/project-knowledge/runs':
+            if self._require_admin():
+                with KNOWLEDGE_RUN_LOCK:
+                    now = time.monotonic()
+                    expired = [key for key, value in KNOWLEDGE_RUNS.items() if now - value['seen'] > KNOWLEDGE_RUN_TTL]
+                    for key in expired:
+                        del KNOWLEDGE_RUNS[key]
+                    runs = [value['run'] for value in KNOWLEDGE_RUNS.values()]
+                self._send_json({'runs': runs})
+            return
         if parsed.path == '/api/ai/instances':
             self._send_json(self._ollama_instances_status())
             return
@@ -753,6 +766,9 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == '/api/ai/project-knowledge':
             self._handle_project_knowledge_post()
+            return
+        if parsed.path == '/api/project-knowledge/runs':
+            self._handle_knowledge_run_status()
             return
         if parsed.path == '/api/project-knowledge':
             self._handle_project_knowledge_save()
@@ -1311,6 +1327,41 @@ class StorageHandler(BaseHTTPRequestHandler):
             self._send_json({'error': 'Zwischenstand konnte nicht gespeichert werden: ' + str(exc)}, status=500)
             return
         self._send_json({'ok': True, 'count': len(merged)})
+
+    def _handle_knowledge_run_status(self):
+        if not self._require_admin():
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        run_id = payload.get('runId')
+        project_id = payload.get('projectId')
+        if (not isinstance(run_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', run_id)
+                or not isinstance(project_id, str) or not project_id.strip() or len(project_id) > 200):
+            self._send_json({'error': 'Ungueltige Lauf- oder Projektkennung.'}, status=400)
+            return
+        key = (self._verified_session[0], run_id)
+        if payload.get('finished') is True:
+            with KNOWLEDGE_RUN_LOCK:
+                KNOWLEDGE_RUNS.pop(key, None)
+            self._send_json({'ok': True})
+            return
+        steps = payload.get('steps')
+        percent = payload.get('percent')
+        message = payload.get('message')
+        if (not isinstance(steps, list) or len(steps) != 7
+                or any(not isinstance(step, dict) or step.get('status') not in ('pending', 'active', 'done', 'skipped')
+                       or not isinstance(step.get('title'), str) or len(step['title']) > 100 for step in steps)
+                or not isinstance(percent, (int, float)) or isinstance(percent, bool) or not 0 <= percent <= 100
+                or not isinstance(message, str) or len(message) > 500):
+            self._send_json({'error': 'Ungueltiger Fortschritt.'}, status=400)
+            return
+        run = {'projectId': project_id, 'percent': percent, 'message': message,
+               'steps': [{'title': step['title'], 'status': step['status']} for step in steps]}
+        with KNOWLEDGE_RUN_LOCK:
+            KNOWLEDGE_RUNS[key] = {'run': run, 'seen': time.monotonic()}
+        self._send_json({'ok': True})
 
     def _handle_project_knowledge_save(self):
         if not self._require_admin():

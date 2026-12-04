@@ -232,6 +232,21 @@ class StorageConcurrencyTest(unittest.TestCase):
                 urllib.request.urlopen(request, timeout=10)
             self.assertEqual(caught.exception.code, 401)
 
+    def test_knowledge_run_status_lifecycle_and_expiry(self):
+        steps = [{'title': str(index), 'status': 'pending'} for index in range(7)]
+        payload = {'runId': 'run-1', 'projectId': 'p1', 'percent': 23,
+                   'message': 'Dateibaum laden', 'steps': steps}
+        self.request_json('POST', '/api/project-knowledge/runs', payload)
+        runs = self.request_json('GET', '/api/project-knowledge/runs')[1]['runs']
+        self.assertEqual(runs[0]['projectId'], 'p1')
+        self.assertEqual(runs[0]['percent'], 23)
+        with storage.KNOWLEDGE_RUN_LOCK:
+            storage.KNOWLEDGE_RUNS[('test-admin', 'run-1')]['seen'] -= storage.KNOWLEDGE_RUN_TTL + 1
+        self.assertEqual(self.request_json('GET', '/api/project-knowledge/runs')[1]['runs'], [])
+        self.request_json('POST', '/api/project-knowledge/runs', payload)
+        self.request_json('POST', '/api/project-knowledge/runs', {'runId': 'run-1', 'projectId': 'p1', 'finished': True})
+        self.assertEqual(self.request_json('GET', '/api/project-knowledge/runs')[1]['runs'], [])
+
     def test_project_knowledge_link_reads_only_the_project_file(self):
         project = {'id': 'knowledge-test', 'aiKnowledge': {'filePath': 'data/project-knowledge/test.md'}}
         conn = storage.open_db_connection()
@@ -486,6 +501,8 @@ class StorageConcurrencyTest(unittest.TestCase):
                 ('GET', '/api/ai/project-knowledge?projectId=p1', None),
                 ('GET', '/api/project-knowledge/history?projectId=p1', None),
                 ('GET', '/api/project-knowledge/document-history?projectId=p1', None),
+                ('GET', '/api/project-knowledge/runs', None),
+                ('POST', '/api/project-knowledge/runs', {'runId': 'r1', 'projectId': 'p1', 'finished': True}),
                 ('POST', '/api/project-knowledge/document-history', {
                     'projectId': 'p1', 'documentId': 'd1', 'name': 'Wissen.md', 'markdown': 'Wissen'
                 }),

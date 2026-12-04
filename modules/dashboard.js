@@ -1098,6 +1098,184 @@
       String(parsed.getDate()).padStart(2, '0');
   }
 
+  var dashboardKnowledge = { runs: [], changes: [], runsError: '', changesError: '', loading: true };
+  var knowledgeRunsPending = false;
+  var knowledgeChangesPending = false;
+  var knowledgeRunsCheckedAt = 0;
+  var knowledgeChangesCheckedAt = 0;
+  var knowledgeChangesDate = '';
+
+  function canViewDashboardKnowledge() {
+    var auth = getAuthManager();
+    return !!(auth && typeof auth.getMode === 'function' && auth.getMode() === 'admin');
+  }
+
+  function knowledgeGetJson(url) {
+    return fetch(url, { credentials: 'same-origin', cache: 'no-store' }).then(function(response) {
+      return response.json().then(function(body) {
+        if (!response.ok) throw new Error(body.error || 'HTTP ' + response.status);
+        return body;
+      });
+    });
+  }
+
+  function knowledgeLineChanges(before, after) {
+    function lines(text) {
+      return String(text || '').split(/\r?\n/).map(function(line) { return line.trim(); }).filter(Boolean);
+    }
+    function difference(left, right) {
+      var counts = Object.create(null);
+      right.forEach(function(line) { counts[line] = (counts[line] || 0) + 1; });
+      return left.filter(function(line) {
+        if (counts[line]) { counts[line]--; return false; }
+        return true;
+      });
+    }
+    var oldLines = lines(before), newLines = lines(after);
+    return { added: difference(newLines, oldLines), removed: difference(oldLines, newLines) };
+  }
+
+  function readTodayKnowledgeChanges(project, documentId, name, today) {
+    var base = '/api/project-knowledge/history?projectId=' + encodeURIComponent(project.id) +
+      (documentId ? '&documentId=' + encodeURIComponent(documentId) : '');
+    return knowledgeGetJson(base).then(function(body) {
+      if (!Array.isArray(body.versions)) throw new Error('Ungültige Wissenshistorie.');
+      var todayVersions = body.versions.filter(function(version) {
+        return getProjectProgressDateKey(version.createdAt) === today;
+      });
+      if (!todayVersions.length) return null;
+      var latest = todayVersions[0];
+      var previous = todayVersions.length > 1 ? todayVersions[todayVersions.length - 1] :
+        body.versions.find(function(version) { return getProjectProgressDateKey(version.createdAt) < today; });
+      function read(version) {
+        return version ? knowledgeGetJson(base + '&revision=' + encodeURIComponent(version.id)).then(function(result) {
+          if (typeof result.markdown !== 'string') throw new Error('Ungültige Wissensversion.');
+          return result.markdown;
+        }) : Promise.resolve('');
+      }
+      return Promise.all([read(previous), read(latest)]).then(function(contents) {
+        var changes = knowledgeLineChanges(contents[0], contents[1]);
+        if (!changes.added.length && !changes.removed.length) return null;
+        return { projectId: String(project.id), name: name, added: changes.added, removed: changes.removed };
+      });
+    });
+  }
+
+  function refreshDashboardKnowledgeRuns() {
+    if (!canViewDashboardKnowledge() || knowledgeRunsPending) return;
+    knowledgeRunsPending = true;
+    knowledgeRunsCheckedAt = Date.now();
+    knowledgeGetJson('/api/project-knowledge/runs').then(function(body) {
+      if (!Array.isArray(body.runs)) throw new Error('Ungültiger Prozessstatus.');
+      dashboardKnowledge.runs = body.runs;
+      dashboardKnowledge.runsError = '';
+    }).catch(function(error) {
+      dashboardKnowledge.runs = [];
+      dashboardKnowledge.runsError = error.message || String(error);
+    }).finally(function() {
+      knowledgeRunsPending = false;
+      if (canViewDashboardKnowledge()) renderProjectProgress();
+    });
+  }
+
+  function refreshDashboardKnowledgeChanges() {
+    if (!canViewDashboardKnowledge() || knowledgeChangesPending) return;
+    knowledgeChangesPending = true;
+    var today = getProjectProgressDateKey(new Date());
+    knowledgeChangesCheckedAt = Date.now();
+    knowledgeChangesDate = today;
+    var requests = [];
+    getDashboardProjects().forEach(function(project) {
+      var knowledge = project && project.aiKnowledge;
+      if (!knowledge) return;
+      if (knowledge.filePath) requests.push(readTodayKnowledgeChanges(project, '', 'Rohdatei', today));
+      requests.push(knowledgeGetJson('/api/project-knowledge/document-history?projectId=' + encodeURIComponent(project.id)).then(function(body) {
+        if (!Array.isArray(body.documents)) throw new Error('Ungültige Dokumenthistorie.');
+        return Promise.all(body.documents.map(function(document) {
+          return readTodayKnowledgeChanges(project, document.id, document.name, today);
+        }));
+      }));
+    });
+    Promise.all(requests).then(function(changes) {
+      dashboardKnowledge.changes = changes.reduce(function(all, item) {
+        return all.concat(Array.isArray(item) ? item : [item]);
+      }, []).filter(Boolean);
+      dashboardKnowledge.changesError = '';
+    }).catch(function(error) {
+      dashboardKnowledge.changes = [];
+      dashboardKnowledge.changesError = error.message || String(error);
+    }).finally(function() {
+      knowledgeChangesPending = false;
+      dashboardKnowledge.loading = false;
+      if (canViewDashboardKnowledge()) renderProjectProgress();
+    });
+  }
+
+  function renderDashboardKnowledgeProgress(projects) {
+    if (!canViewDashboardKnowledge()) return '';
+    var byId = Object.create(null);
+    projects.forEach(function(project) { if (project && project.id) byId[String(project.id)] = project; });
+    var html = '<section class="dashboard-knowledge-progress" aria-label="KI-Projektwissen"><h4>KI-Projektwissen</h4>';
+    if (dashboardKnowledge.runsError) html += '<p role="alert">Prozessstatus nicht verfügbar: ' + escapeHtml(dashboardKnowledge.runsError) + '</p>';
+    var runs = dashboardKnowledge.runs.filter(function(run) { return byId[String(run.projectId)]; });
+    if (!runs.length && !dashboardKnowledge.runsError) html += '<p>Keine Projektwissen-Erzeugung läuft.</p>';
+    runs.forEach(function(run) {
+      var project = byId[String(run.projectId)];
+      var percent = Math.max(0, Math.min(100, Number(run.percent) || 0));
+      html += '<article class="dashboard-knowledge-run"><strong>' + escapeHtml(project.title || project.name || 'Projekt') + '</strong> · ' + percent + ' %'
+        + '<div class="project-head-progress-track" role="progressbar" aria-label="Projektwissen-Erzeugung" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><span class="project-head-progress-fill" style="--project-progress:' + percent + '%"></span></div>'
+        + '<p>' + escapeHtml(run.message || '') + '</p><ol class="dashboard-knowledge-steps">';
+      (Array.isArray(run.steps) ? run.steps : []).forEach(function(step) {
+        var labels = { pending: 'Ausstehend', active: 'Läuft', done: 'Erledigt', skipped: 'Übersprungen' };
+        html += '<li><strong>' + escapeHtml(step.title || '') + '</strong> · ' + escapeHtml(labels[step.status] || 'Unbekannt') + '</li>';
+      });
+      html += '</ol></article>';
+    });
+    html += '<h4>Wissensstand je Projekt</h4>';
+    var knowledgeProjects = projects.filter(function(project) {
+      return project && project.aiKnowledge && (project.aiKnowledge.filePath || project.aiKnowledge.buildout);
+    });
+    if (!knowledgeProjects.length) html += '<p>Kein Projektwissen vorhanden.</p>';
+    knowledgeProjects.forEach(function(project) {
+      var knowledge = project.aiKnowledge, buildout = knowledge.buildout || {}, steps = buildout.steps || {};
+      var done = Object.keys(steps).filter(function(key) { return steps[key] && steps[key].status === 'done'; }).length;
+      var scan = buildout.rawScan;
+      html += '<div class="dashboard-knowledge-project"><strong>' + escapeHtml(project.title || project.name || 'Projekt') + '</strong>'
+        + '<span>' + (knowledge.filePath ? 'Rohdatei: ' + (Number(knowledge.lastKnowledgeSize) || 0) + ' Bytes' : 'Keine Rohdatei')
+        + (scan && typeof scan.facts === 'number' ? ' · ' + scan.facts + ' erfasste Fakten' : ' · Faktenzahl nicht erfasst')
+        + ' · ' + done + ' Wissensaufbau-Phasen abgeschlossen</span>';
+      var summaries = Object.keys(steps).filter(function(key) { return steps[key] && steps[key].summary; });
+      if (summaries.length) {
+        html += '<details data-knowledge-overview="' + escapeHtml(String(project.id)) + '"><summary>Zusammenfassungen des Wissensstands anzeigen</summary>';
+        summaries.forEach(function(key) {
+          var step = steps[key];
+          html += '<p><strong>' + escapeHtml(step.fileName || key) + '</strong></p><p class="dashboard-knowledge-summary">' + escapeHtml(step.summary) + '</p>';
+        });
+        html += '</details>';
+      }
+      html += '</div>';
+    });
+    html += '<h4>Wissensänderungen heute</h4>';
+    if (dashboardKnowledge.loading) html += '<p>Wissenshistorie wird geladen …</p>';
+    else if (dashboardKnowledge.changesError) html += '<p role="alert">Wissenshistorie nicht verfügbar: ' + escapeHtml(dashboardKnowledge.changesError) + '</p>';
+    else if (!dashboardKnowledge.changes.length) html += '<p>Keine gespeicherten Änderungen heute.</p>';
+    dashboardKnowledge.changes.forEach(function(change, index) {
+      var project = byId[change.projectId];
+      if (!project) return;
+      html += '<details data-knowledge-change="' + index + '"><summary>' + escapeHtml(project.title || project.name || 'Projekt') + ' · ' + escapeHtml(change.name)
+        + ' · +' + change.added.length + ' / −' + change.removed.length + ' Zeilen</summary>';
+      [['Hinzugefügt / neuer Stand', change.added], ['Entfernt / vorheriger Stand', change.removed]].forEach(function(group) {
+        if (!group[1].length) return;
+        html += '<strong>' + group[0] + '</strong><ul>' + group[1].slice(0, 30).map(function(line) {
+          return '<li>' + escapeHtml(line) + '</li>';
+        }).join('') + '</ul>';
+        if (group[1].length > 30) html += '<p>Weitere ' + (group[1].length - 30) + ' Zeilen nicht angezeigt.</p>';
+      });
+      html += '</details>';
+    });
+    return html + '<p class="dashboard-knowledge-hint">Zeilenvergleich der ersten und letzten heute gespeicherten Version; bei nur einer Version mit dem vorherigen Stand.</p></section>';
+  }
+
   // --- Projekt-Fortschrittsbalken rendern ---
   function renderProjectProgress() {
     var projects = getDashboardProjects();
@@ -1111,6 +1289,24 @@
       var taskId = details.getAttribute('data-task-id');
       if (taskId) expandedCommitTaskIds[taskId] = true;
     });
+    var expandedKnowledge = Object.create(null);
+    Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-change][open]'), function(details) {
+      expandedKnowledge[details.getAttribute('data-knowledge-change')] = true;
+    });
+    var expandedKnowledgeOverviews = Object.create(null);
+    Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-overview][open]'), function(details) {
+      expandedKnowledgeOverviews[details.getAttribute('data-knowledge-overview')] = true;
+    });
+    function updateProgressHtml(html) {
+      if (setHtmlIfChanged(container, html)) {
+        Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-change]'), function(details) {
+          details.open = !!expandedKnowledge[details.getAttribute('data-knowledge-change')];
+        });
+        Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-overview]'), function(details) {
+          details.open = !!expandedKnowledgeOverviews[details.getAttribute('data-knowledge-overview')];
+        });
+      }
+    }
 
     if (!container.dataset.progressCollapsed) {
       container.dataset.progressCollapsed = 'true';
@@ -1165,7 +1361,7 @@
     if (crossProjectTasks.length) projectEntries.push({ project: null, tasks: crossProjectTasks, crossProject: true });
 
     if (projectEntries.length === 0) {
-      setHtmlIfChanged(container, '<h3>Projekt-Fortschritt</h3><p class="chart-empty">Keine Aufgaben in Bearbeitung.</p>');
+      updateProgressHtml('<h3>Projekt-Fortschritt</h3><p class="chart-empty">Keine Aufgaben in Bearbeitung.</p>' + renderDashboardKnowledgeProgress(projects));
       return;
     }
 
@@ -1238,7 +1434,7 @@
     });
     html += '</div>';
 
-    setHtmlIfChanged(container, html);
+    updateProgressHtml(html + renderDashboardKnowledgeProgress(projects));
   }
 
   function getDateKeyFromValue(value) {
@@ -2936,6 +3132,11 @@
 
   // --- Main Render Function ---
   function renderDashboard(context) {
+    var dashboardPage = document.getElementById('dashboard');
+    if (dashboardPage && dashboardPage.classList.contains('active') && canViewDashboardKnowledge()) {
+      if (Date.now() - knowledgeRunsCheckedAt >= 5000) refreshDashboardKnowledgeRuns();
+      if (Date.now() - knowledgeChangesCheckedAt >= 60000 || knowledgeChangesDate !== getProjectProgressDateKey(new Date())) refreshDashboardKnowledgeChanges();
+    }
     var eventEntity = context && context.entity ? String(context.entity) : '';
     var skipTeamChatRender = isTeamChatInteractionActive() && eventEntity && eventEntity !== 'teamChatMessages';
     var uiState = captureDashboardUiState();
@@ -3058,6 +3259,10 @@
     }
 
     renderDashboard();
+    if (dashboardPage && dashboardPage.classList.contains('active')) {
+      refreshDashboardKnowledgeRuns();
+      refreshDashboardKnowledgeChanges();
+    }
     // Aktionen im gespiegelten Projektwissen (z. B. Secret anzeigen, Reiter, KI-Status) sofort uebernehmen.
     window.addEventListener('projects:rendered', function() {
       if (dashboardPage && dashboardPage.classList.contains('active')) scheduleDashboardRender({ entity: 'projects' });
@@ -3069,6 +3274,12 @@
     }, 1000);
     window.setInterval(function() {
       if (dashboardPage && dashboardPage.classList.contains('active')) renderTeamLoad();
+    }, 60000);
+    window.setInterval(function() {
+      if (dashboardPage && dashboardPage.classList.contains('active')) refreshDashboardKnowledgeRuns();
+    }, 5000);
+    window.setInterval(function() {
+      if (dashboardPage && dashboardPage.classList.contains('active')) refreshDashboardKnowledgeChanges();
     }, 60000);
   });
 

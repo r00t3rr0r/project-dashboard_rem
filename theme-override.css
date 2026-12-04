@@ -8444,6 +8444,14 @@ body.light-mode .resolution-dialog::backdrop {
   .ai-conf-state.is-warning { color: #9a6411; background: rgba(245,158,11,.15); }
   .ai-conf-state.is-error { color: #b42318; background: rgba(239,68,68,.13); }
   .ai-conf-state.is-checking { color: var(--accent-primary); background: rgba(59,130,246,.12); }
+  .dashboard-knowledge-progress { margin-top: 1rem; padding: 1rem; border: 1px solid var(--border-color); display: grid; gap: .6rem; }
+  .dashboard-knowledge-progress h4, .dashboard-knowledge-progress p { margin: 0; }
+  .dashboard-knowledge-run, .dashboard-knowledge-project { display: grid; gap: .35rem; padding: .6rem; background: var(--bg-card); border: 1px solid var(--border-color); }
+  .dashboard-knowledge-steps { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin: .25rem 0 0; padding-left: 1.4rem; font-size: .8rem; }
+  .dashboard-knowledge-project span, .dashboard-knowledge-hint { color: var(--text-muted); font-size: .8rem; }
+  .dashboard-knowledge-summary { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .dashboard-knowledge-progress details { overflow-wrap: anywhere; }
+  .dashboard-knowledge-progress details summary { cursor: pointer; }
   .ai-conf-instances { display: grid; gap: 0.4rem; grid-column: 1 / -1; }
   .ai-conf-instance { display: flex; align-items: center; gap: 0.6rem; border: 1px solid var(--border-color); padding: 0.45rem 0.6rem; font-size: 0.8rem; }
   .ai-conf-instance.is-selected { border-color: var(--accent-primary); }

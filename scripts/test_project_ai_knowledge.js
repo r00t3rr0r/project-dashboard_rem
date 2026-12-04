@@ -12,6 +12,7 @@ function harness(provider, tree) {
   const requests = [];
   const dialogs = [];
   const notifications = [];
+  const runStatuses = [];
   const githubRequests = [];
   let storedKnowledge = '';
   let storedDraft = {scope:'',items:{}};
@@ -43,6 +44,7 @@ function harness(provider, tree) {
       readKnowledge:async()=>!storedKnowledge&&!project.aiKnowledge?.filePath
         ?{ok:false,status:404}:{ok:true,text:async()=>storedKnowledge},
       postBackendJson:async(url,payload)=>{
+        if(url==='/api/project-knowledge/runs'){runStatuses.push(payload);return {ok:true};}
         if(url==='/api/project-knowledge/document-history'){
           documentHistory.push(payload);
           return {ok:true};
@@ -115,9 +117,20 @@ function harness(provider, tree) {
   window.testOverrides.backupFetch=async()=>({ok:true,json:async()=>({documents:[]})});
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../modules/ai-conf.js'),'utf8'),sandbox);
   vm.runInNewContext(source,sandbox);
-  return {window,project,saved,drafts,documentHistory,requests,githubRequests,elements,dialogs,notifications,
+  return {window,project,saved,drafts,documentHistory,requests,githubRequests,elements,dialogs,notifications,runStatuses,
     setKnowledge:value=>{storedKnowledge=value;},tick:()=>interval()};
 }
+
+test('Projektwissen meldet den Prozess und entfernt ihn nach Abschluss',async()=>{
+  const h=harness('ollama',{tree:[],truncated:false});
+  await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.runStatuses[0].projectId,'p1');
+  assert.equal(h.runStatuses[0].steps.length,7);
+  assert.equal(h.runStatuses.at(-1).finished,true);
+  assert.equal(h.runStatuses.at(-1).runId,h.runStatuses[0].runId);
+  assert.equal('preview' in h.runStatuses[0],false);
+});
 
 for (const provider of ['ollama','claude','openai']) {
   test(provider+': erstellt und speichert alle Strukturabschnitte', async()=>{
