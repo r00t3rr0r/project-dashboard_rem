@@ -1266,17 +1266,24 @@
         var elapsed = Math.max(0, Math.floor(Number(run.elapsedSeconds) || 0));
         var elapsedLabel = elapsed < 60 ? elapsed + ' s' : Math.floor(elapsed / 60) + ' min ' + String(elapsed % 60).padStart(2, '0') + ' s';
         html += '<div class="dashboard-knowledge-run"><p class="dashboard-knowledge-run-kind">' + (isBuildout ? 'Wissensaufbau' : 'Projektwissen erzeugen') + '</p>'
-          + '<div class="dashboard-knowledge-steps-scroll"><ol class="commit-ai-steps dashboard-knowledge-steps' + (isBuildout ? ' is-buildout' : '') + '" aria-label="Prozessschritte">';
-        (Array.isArray(run.steps) ? run.steps : []).forEach(function(step, index) {
+          + '<div class="kw-process-head dashboard-knowledge-process-head"><h4><span class="material-symbols-rounded" aria-hidden="true">account_tree</span>Ablauf</h4></div>'
+          + '<ol class="kw-process dashboard-knowledge-steps" aria-label="Prozessschritte">';
+        (Array.isArray(run.steps) ? run.steps : []).forEach(function(step) {
           var labels = { pending: 'Ausstehend', active: 'Läuft', done: 'Erledigt', skipped: 'Übersprungen', error: 'Fehler' };
+          var icons = { pending: 'radio_button_unchecked', active: 'progress_activity', done: 'check_circle', skipped: 'remove_circle_outline', error: 'error' };
           var status = Object.prototype.hasOwnProperty.call(labels, step.status) ? step.status : 'pending';
-          var mark = status === 'done' ? 'check' : (status === 'skipped' ? 'remove' : (status === 'error' ? 'priority_high' : ''));
-          html += '<li class="commit-ai-step is-' + status + '"' + (status === 'active' ? ' aria-current="step"' : '') + ' title="' + escapeHtml((step.title || '') + ' · ' + labels[status]) + '">'
-            + '<span class="commit-ai-step-dot">' + (mark ? '<span class="material-symbols-rounded" aria-hidden="true">' + mark + '</span>' : '<span aria-hidden="true">' + (index + 1) + '</span>') + '</span>'
-            + '<span class="commit-ai-step-label">' + escapeHtml(step.title || '') + '</span><span class="sr-only"> · ' + labels[status] + '</span></li>';
+          var duration = Number.isSafeInteger(step.elapsedSeconds) && step.elapsedSeconds >= 0 ? step.elapsedSeconds : null;
+          var durationLabel = duration === null ? '' : (duration < 60 ? duration + ' s' : Math.floor(duration / 60) + ' min ' + (duration % 60) + ' s');
+          html += '<li class="kw-phase is-' + status + '"' + (status === 'active' ? ' aria-current="step"' : '') + '>'
+            + '<span class="material-symbols-rounded kw-phase-icon" aria-hidden="true">' + icons[status] + '</span>'
+            + '<span class="kw-phase-body"><strong>'
+            + (typeof step.icon === 'string' && /^[a-z0-9_]{1,50}$/.test(step.icon) ? '<span class="material-symbols-rounded" aria-hidden="true">' + escapeHtml(step.icon) + '</span>' : '')
+            + escapeHtml(step.title || '') + '</strong><span class="sr-only"> · ' + labels[status] + '</span>'
+            + (step.detail ? '<small>' + escapeHtml(step.detail) + '</small>' : '') + '</span>'
+            + '<span class="kw-phase-time">' + (status === 'skipped' ? 'übersprungen' : durationLabel) + '</span></li>';
         });
         var message = run.message || (isBuildout ? 'Wissensaufbau läuft' : 'Projektwissen wird erzeugt');
-        html += '</ol></div><div class="dashboard-knowledge-run-meta"><span>' + escapeHtml(run.progressLabel || message) + '</span><strong>' + percent + ' %</strong></div>'
+        html += '</ol><div class="dashboard-knowledge-run-meta"><span>' + escapeHtml(run.progressLabel || message) + '</span><strong>' + percent + ' %</strong></div>'
           + '<div class="dashboard-knowledge-track" role="progressbar" aria-label="' + (run.percentBasis === 'sections' ? 'Abschnittsfortschritt' : 'Prozessfortschritt') + ' ' + escapeHtml(name) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><span style="width:' + percent + '%"></span></div>'
           + (run.percentBasis === 'sections' ? '<p class="dashboard-knowledge-status">Fortschritt der KI-Abschnitte</p>' : '')
           + '<p class="dashboard-knowledge-status">' + escapeHtml(message) + ' · Laufzeit ' + escapeHtml(elapsedLabel) + '</p>';

@@ -54,7 +54,7 @@ test('the progress widget shows running steps and escaped live data to all signe
   assert.match(html,/aria-label="Abschnittsfortschritt &lt;Projekt&gt;".*aria-valuenow="2"/);
   assert.match(html,/Fortschritt der KI-Abschnitte/);
   assert.match(html,/Dateibaum.*Läuft/);
-  assert.match(html,/commit-ai-step is-active" aria-current="step"/);
+  assert.match(html,/kw-phase is-active" aria-current="step"/);
   assert.match(html,/--knowledge-color:var\(--accent-red\)/);
   assert.match(html,/3 erfasste Fakten/);
   assert.match(html,/Wissen &lt;gesamt&gt;/);
@@ -91,14 +91,20 @@ test('generation and buildout runs are distinguished and show buildout phase err
   h.api.dashboardKnowledge.runs=[
     {projectId:'p1',displayId:'generation',percent:2,steps:[]},
     {projectId:'p1',displayId:'buildout',kind:'buildout',percent:40,progressLabel:'Bereich 1/10 · Projektziel',
-      message:'KI-Antwort abwarten',preview:'<Antwort>',logs:'<Protokoll>',steps:[{title:'Repository',status:'error'}]}
+      message:'KI-Antwort abwarten',preview:'<Antwort>',logs:'<Protokoll>',steps:[
+        {title:'Repository',status:'error',icon:'cloud_download',detail:'<Fehler>',elapsedSeconds:73},
+        {title:'Quellen',status:'skipped'}, {title:'KI',status:'active',icon:'smart_toy'}
+      ]}
   ];
   const html=h.api.renderDashboardKnowledgeProgress([h.project]);
   assert.match(html,/2 aktiv/);
   assert.match(html,/Projektwissen erzeugen/);
   assert.match(html,/Wissensaufbau/);
   assert.match(html,/Bereich 1\/10 · Projektziel/);
-  assert.match(html,/Repository · Fehler/);
+  assert.match(html,/kw-process dashboard-knowledge-steps/);
+  assert.match(html,/kw-phase is-error.*?cloud_download.*?Repository.*?Fehler.*?&lt;Fehler&gt;.*?1 min 13 s/);
+  assert.match(html,/kw-phase is-skipped.*?übersprungen/);
+  assert.match(html,/kw-phase is-active" aria-current="step".*?progress_activity.*?smart_toy/);
   assert.match(html,/KI-Antwort \/ Bereichsdokument \(Live-Vorschau\)/);
   assert.match(html,/&lt;Antwort&gt;/);
   assert.match(html,/&lt;Protokoll&gt;/);

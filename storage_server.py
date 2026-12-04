@@ -1365,7 +1365,12 @@ class StorageHandler(BaseHTTPRequestHandler):
         if (kind not in ('generation', 'buildout') or not isinstance(steps, list)
                 or len(steps) != (10 if kind == 'buildout' else 7)
                 or any(not isinstance(step, dict) or step.get('status') not in ('pending', 'active', 'done', 'skipped', 'error')
-                       or not isinstance(step.get('title'), str) or len(step['title']) > 100 for step in steps)
+                       or not isinstance(step.get('title'), str) or len(step['title']) > 100
+                       or ('icon' in step and (not isinstance(step['icon'], str) or not re.fullmatch(r'[a-z0-9_]{1,50}', step['icon'])))
+                       or ('detail' in step and (not isinstance(step['detail'], str) or len(step['detail']) > 500))
+                       or ('elapsedSeconds' in step and (not isinstance(step['elapsedSeconds'], int)
+                           or isinstance(step['elapsedSeconds'], bool) or not 0 <= step['elapsedSeconds'] <= 2**53 - 1))
+                       for step in steps)
                 or not isinstance(percent, (int, float)) or isinstance(percent, bool) or not 0 <= percent <= 100
                 or not isinstance(message, str) or len(message) > 500):
             self._send_json({'error': 'Ungueltiger Fortschritt.'}, status=400)
@@ -1392,7 +1397,8 @@ class StorageHandler(BaseHTTPRequestHandler):
         run = {'runId': run_id, 'displayId': display_id, 'projectId': project_id, 'kind': kind, 'percent': percent, 'message': message,
                'progressLabel': progress_label, 'percentBasis': percent_basis, 'elapsedSeconds': elapsed,
                'preview': preview, 'logs': logs, 'previewTruncated': preview_truncated, 'logsTruncated': logs_truncated,
-               'steps': [{'title': step['title'], 'status': step['status']} for step in steps]}
+               'steps': [{key: step[key] for key in ('title', 'status', 'icon', 'detail', 'elapsedSeconds') if key in step}
+                         for step in steps]}
         with KNOWLEDGE_RUN_LOCK:
             KNOWLEDGE_RUNS[key] = {'run': run, 'seen': time.monotonic()}
         self._send_json({'ok': True})

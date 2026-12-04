@@ -8460,17 +8460,13 @@ body.light-mode .resolution-dialog::backdrop {
   .dashboard-knowledge-name > span { flex: none; width: .5rem; height: .5rem; border-radius: .15rem; background: var(--knowledge-color); }
   .dashboard-knowledge-run { display: grid; gap: .3rem; padding: .45rem .55rem; border-top: 1px solid var(--border-color); background: var(--bg-secondary); }
   .dashboard-knowledge-run-kind { color: var(--text-secondary); font-size: .68rem; font-weight: 600; }
-  .dashboard-knowledge-steps-scroll { overflow-x: auto; padding: .2rem 0; }
-  .dashboard-knowledge-steps { min-width: 23rem; }
-  .dashboard-knowledge-steps.is-buildout { min-width: 46rem; }
-  .dashboard-knowledge-steps .commit-ai-step { gap: .2rem; font-size: .63rem; }
-  .dashboard-knowledge-steps .commit-ai-step::before { top: .6rem; height: 1px; }
-  .dashboard-knowledge-steps .commit-ai-step-dot { width: 1.2rem; height: 1.2rem; border-width: 1px; font-size: .65rem; }
-  .dashboard-knowledge-steps .commit-ai-step-dot .material-symbols-rounded { font-size: .8rem; }
-  .dashboard-knowledge-steps .commit-ai-step.is-done::before, .dashboard-knowledge-steps .commit-ai-step.is-active::before { background: color-mix(in srgb, var(--accent-green) 45%, var(--border-color)); }
-  .dashboard-knowledge-steps .commit-ai-step.is-done .commit-ai-step-dot { border-color: color-mix(in srgb, var(--accent-green) 55%, var(--text-muted)); background: color-mix(in srgb, var(--accent-green) 55%, var(--text-muted)); }
-  .dashboard-knowledge-steps .commit-ai-step.is-active .commit-ai-step-dot { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-cyan) 12%, transparent); animation: none; }
-  .dashboard-knowledge-steps .commit-ai-step.is-active .commit-ai-step-label { color: var(--text-secondary); }
+  .dashboard-knowledge-process-head h4 { color: var(--text-secondary); font-size: .7rem; }
+  .dashboard-knowledge-process-head h4 .material-symbols-rounded { font-size: .85rem; }
+  .dashboard-knowledge-steps .kw-phase { gap: .35rem; padding: .22rem .35rem; border-radius: .35rem; }
+  .dashboard-knowledge-steps .kw-phase-icon { font-size: .85rem; }
+  .dashboard-knowledge-steps .kw-phase-body strong { gap: .25rem; font-size: .68rem; overflow-wrap: anywhere; }
+  .dashboard-knowledge-steps .kw-phase-body strong .material-symbols-rounded { font-size: .8rem; }
+  .dashboard-knowledge-steps .kw-phase-body small, .dashboard-knowledge-steps .kw-phase-time { font-size: .64rem; }
   .dashboard-knowledge-run-meta { font-size: .68rem; color: var(--text-secondary); }
   .dashboard-knowledge-run-meta > span { min-width: 0; overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
   .dashboard-knowledge-run-meta > strong { flex: none; color: var(--text-secondary); }

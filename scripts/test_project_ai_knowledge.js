@@ -1750,6 +1750,12 @@ test('Wissensaufbau meldet laufende Phasen und Live-Ausgabe und entfernt abgesch
   assert.match(status.progressLabel,/Bereich 1\/10 · Projektziel & Umfang/);
   assert.equal(status.steps.length,10);
   assert.equal(status.steps[4].status,'active');
+  assert.equal(status.steps[4].icon,'smart_toy');
+  assert.match(status.steps[4].detail,/28 Zeichen empfangen/);
+  assert.equal(status.steps[4].elapsedSeconds,5);
+  assert.equal(status.steps[0].status,'skipped');
+  assert.match(status.steps[0].detail,/Kein Repository/);
+  assert.equal(status.steps[9].elapsedSeconds,undefined);
   assert.equal(status.percent,40);
   assert.match(status.message,/KI-Antwort abwarten/);
   assert.match(status.logs,/Quellen zuordnen/);

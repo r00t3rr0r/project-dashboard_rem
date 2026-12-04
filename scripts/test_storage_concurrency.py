@@ -546,12 +546,21 @@ class StorageConcurrencyTest(unittest.TestCase):
             self.assertEqual(next(run for run in runs if run['runId'] == 'employee-visible')['preview'], 'Vorschau')
             buildout = {**payload, 'runId': 'buildout-visible', 'kind': 'buildout',
                         'steps': [{'title': str(i), 'status': 'error' if i == 0 else 'pending'} for i in range(10)]}
+            buildout['steps'][0].update(icon='cloud_download', detail='Nicht lesbar', elapsedSeconds=73)
             self.request_json('POST', '/api/project-knowledge/runs', buildout)
             runs = self.request_json('GET', '/api/project-knowledge/runs?details=1', cookie=employee_cookie)[1]['runs']
-            self.assertEqual(next(run for run in runs if run['runId'] == 'buildout-visible')['kind'], 'buildout')
+            visible = next(run for run in runs if run['runId'] == 'buildout-visible')
+            self.assertEqual(visible['kind'], 'buildout')
+            self.assertEqual(visible['steps'][0], buildout['steps'][0])
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 self.request_json('POST', '/api/project-knowledge/runs', {**buildout, 'steps': buildout['steps'][:7]})
             self.assertEqual(caught.exception.code, 400)
+            for field, value in [('icon', '<script>'), ('detail', 'x' * 501),
+                                 ('elapsedSeconds', True), ('elapsedSeconds', -1)]:
+                invalid_steps = [{**buildout['steps'][0], field: value}, *buildout['steps'][1:]]
+                with self.subTest(field=field, value=value), self.assertRaises(urllib.error.HTTPError) as caught:
+                    self.request_json('POST', '/api/project-knowledge/runs', {**buildout, 'steps': invalid_steps})
+                self.assertEqual(caught.exception.code, 400)
             self.request_json('POST', '/api/project-knowledge/runs', {'runId': 'buildout-visible', 'projectId': 'p1', 'finished': True})
             self.assertEqual(self.request_json('GET', '/api/project-knowledge/history?dashboard=1&projectId=p1', cookie=employee_cookie)[0], 200)
             self.assertEqual(self.request_json('GET', '/api/project-knowledge/document-history?dashboard=1&projectId=p1', cookie=employee_cookie)[0], 200)

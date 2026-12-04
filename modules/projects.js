@@ -8111,7 +8111,12 @@ function openProjectKnowledgeEditor(projectId,options){
         +'/'+KNOWLEDGE_BUILDOUT_STEPS.length+' · '+process.stepTitle;
       payload.message=String(activeMeta?(activeMeta.label+(active.detail?' · '+active.detail:'')):'Bereich wird vorbereitet').slice(0,500);
       payload.elapsedSeconds=Math.max(0,Math.floor((Date.now()-process.startedAt)/1000));
-      payload.steps=process.phases.map(function(phase,index){return {title:BUILDOUT_PHASES[index].label,status:phase.status};});
+      payload.steps=process.phases.map(function(phase,index){
+        var step={title:BUILDOUT_PHASES[index].label,status:phase.status,icon:BUILDOUT_PHASES[index].icon,
+          detail:Array.from(String(phase.detail||'')).slice(0,500).join('')};
+        if(phase.startedAt)step.elapsedSeconds=Math.max(0,Math.round(((phase.endedAt||Date.now())-phase.startedAt)/1000));
+        return step;
+      });
       payload.preview=preview.text;
       payload.previewTruncated=preview.truncated;
       payload.logs=logs.text;
