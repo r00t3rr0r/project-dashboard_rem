@@ -1242,11 +1242,11 @@
     var byId = Object.create(null);
     projects.forEach(function(project) { if (project && project.id) byId[String(project.id)] = project; });
     var runs = dashboardKnowledge.runs.filter(function(run) { return !!run.projectId; });
-    var html = '<section class="dashboard-knowledge-progress" aria-label="Laufende Projektwissen-Erzeugungen"><div class="dashboard-knowledge-heading"><h4><span class="material-symbols-rounded" aria-hidden="true">auto_awesome</span> Projektwissen</h4>'
+    var html = '<section class="dashboard-knowledge-progress" aria-label="Laufende Projektwissen-Prozesse"><div class="dashboard-knowledge-heading"><h4><span class="material-symbols-rounded" aria-hidden="true">auto_awesome</span> Projektwissen</h4>'
       + (runs.length ? '<span class="dashboard-knowledge-count">' + runs.length + ' aktiv</span>' : '') + '</div>';
     if (dashboardKnowledge.runsError) html += '<p role="alert">Prozessstatus nicht verfügbar: ' + escapeHtml(dashboardKnowledge.runsError) + '</p>';
     else if (!runs.length) html += '<p class="dashboard-knowledge-hint">' +
-      (knowledgeRunsPending || !knowledgeRunsCheckedAt ? 'Prozessstatus wird geladen …' : 'Keine laufende Projektwissen-Erzeugung.') + '</p>';
+      (knowledgeRunsPending || !knowledgeRunsCheckedAt ? 'Prozessstatus wird geladen …' : 'Keine laufende Projektwissen-Erzeugung oder Wissensaufbau.') + '</p>';
     var activeIds = runs.map(function(run) { return String(run.projectId); }).filter(function(id, index, ids) { return ids.indexOf(id) === index; });
     activeIds.forEach(function(projectId) {
       var projectLoaded = !!byId[projectId];
@@ -1261,24 +1261,26 @@
         + '<span class="dashboard-knowledge-live"><span class="material-symbols-rounded dashboard-knowledge-spinner" aria-hidden="true">progress_activity</span> In Arbeit</span></div>';
       runs.filter(function(run) { return String(run.projectId) === projectId; }).forEach(function(run, runIndex) {
         var percent = Math.round(Math.max(0, Math.min(100, Number(run.percent) || 0)));
+        var isBuildout = run.kind === 'buildout';
         var runKey = run.displayId || run.runId || JSON.stringify([projectId, runIndex]);
         var elapsed = Math.max(0, Math.floor(Number(run.elapsedSeconds) || 0));
         var elapsedLabel = elapsed < 60 ? elapsed + ' s' : Math.floor(elapsed / 60) + ' min ' + String(elapsed % 60).padStart(2, '0') + ' s';
-        html += '<div class="dashboard-knowledge-run"><div class="dashboard-knowledge-steps-scroll"><ol class="commit-ai-steps dashboard-knowledge-steps" aria-label="Prozessschritte">';
+        html += '<div class="dashboard-knowledge-run"><p class="dashboard-knowledge-run-kind">' + (isBuildout ? 'Wissensaufbau' : 'Projektwissen erzeugen') + '</p>'
+          + '<div class="dashboard-knowledge-steps-scroll"><ol class="commit-ai-steps dashboard-knowledge-steps' + (isBuildout ? ' is-buildout' : '') + '" aria-label="Prozessschritte">';
         (Array.isArray(run.steps) ? run.steps : []).forEach(function(step, index) {
-          var labels = { pending: 'Ausstehend', active: 'Läuft', done: 'Erledigt', skipped: 'Übersprungen' };
+          var labels = { pending: 'Ausstehend', active: 'Läuft', done: 'Erledigt', skipped: 'Übersprungen', error: 'Fehler' };
           var status = Object.prototype.hasOwnProperty.call(labels, step.status) ? step.status : 'pending';
-          var mark = status === 'done' ? 'check' : (status === 'skipped' ? 'remove' : '');
+          var mark = status === 'done' ? 'check' : (status === 'skipped' ? 'remove' : (status === 'error' ? 'priority_high' : ''));
           html += '<li class="commit-ai-step is-' + status + '"' + (status === 'active' ? ' aria-current="step"' : '') + ' title="' + escapeHtml((step.title || '') + ' · ' + labels[status]) + '">'
             + '<span class="commit-ai-step-dot">' + (mark ? '<span class="material-symbols-rounded" aria-hidden="true">' + mark + '</span>' : '<span aria-hidden="true">' + (index + 1) + '</span>') + '</span>'
             + '<span class="commit-ai-step-label">' + escapeHtml(step.title || '') + '</span><span class="sr-only"> · ' + labels[status] + '</span></li>';
         });
-        var message = run.message || 'Projektwissen wird erzeugt';
+        var message = run.message || (isBuildout ? 'Wissensaufbau läuft' : 'Projektwissen wird erzeugt');
         html += '</ol></div><div class="dashboard-knowledge-run-meta"><span>' + escapeHtml(run.progressLabel || message) + '</span><strong>' + percent + ' %</strong></div>'
           + '<div class="dashboard-knowledge-track" role="progressbar" aria-label="' + (run.percentBasis === 'sections' ? 'Abschnittsfortschritt' : 'Prozessfortschritt') + ' ' + escapeHtml(name) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><span style="width:' + percent + '%"></span></div>'
           + (run.percentBasis === 'sections' ? '<p class="dashboard-knowledge-status">Fortschritt der KI-Abschnitte</p>' : '')
           + '<p class="dashboard-knowledge-status">' + escapeHtml(message) + ' · Laufzeit ' + escapeHtml(elapsedLabel) + '</p>';
-        [['logs', 'Ablaufprotokoll', 'Noch keine Meldungen.'], ['preview', 'Erzeugte Wissensdatei (Live-Vorschau)', 'Noch keine Vorschau.']].forEach(function(part) {
+        [['logs', 'Ablaufprotokoll', 'Noch keine Meldungen.'], ['preview', isBuildout ? 'KI-Antwort / Bereichsdokument (Live-Vorschau)' : 'Erzeugte Wissensdatei (Live-Vorschau)', 'Noch keine Vorschau.']].forEach(function(part) {
           var key = JSON.stringify([runKey, part[0]]);
           var content = typeof run[part[0]] === 'string' ? (run[part[0]] || part[2]) : 'Wird geladen …';
           html += '<details class="dashboard-knowledge-stream" data-knowledge-live="' + escapeHtml(key) + '"><summary>' + part[1] + '</summary>'

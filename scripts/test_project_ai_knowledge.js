@@ -17,6 +17,10 @@ function harness(provider, tree) {
   let storedKnowledge = '';
   let storedDraft = {scope:'',items:{}};
   let interval;
+  let timeOffset = 0;
+  class TestDate extends Date {
+    static now(){return Date.now()+timeOffset;}
+  }
   const elements = {
     'knowledge-progress-p1':{textContent:''},
     'knowledge-preview-p1':{textContent:''}
@@ -100,7 +104,7 @@ function harness(provider, tree) {
        chunks:rawKnowledgeChunks,pending:pendingRawKnowledge,dedupe:dedupeKnowledgeDocument};
      window[NAMESPACE]={`
   );
-  const sandbox={window,document,URL,URLSearchParams,Date,console,TextEncoder,TextDecoder,atob,AbortController,
+  const sandbox={window,document,URL,URLSearchParams,Date:TestDate,console,TextEncoder,TextDecoder,atob,AbortController,
     fetch:(url,options)=>{
       if(url.startsWith('/api/project-knowledge/document-history'))return window.testOverrides.backupFetch(url);
       if(url.startsWith('/api/project-knowledge/history'))return window.testOverrides.historyFetch(url);
@@ -119,7 +123,7 @@ function harness(provider, tree) {
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../modules/ai-conf.js'),'utf8'),sandbox);
   vm.runInNewContext(source,sandbox);
   return {window,project,saved,drafts,documentHistory,requests,githubRequests,elements,dialogs,notifications,runStatuses,
-    setKnowledge:value=>{storedKnowledge=value;},tick:()=>interval()};
+    setKnowledge:value=>{storedKnowledge=value;},tick:()=>interval(),advance:ms=>{timeOffset+=ms;}};
 }
 
 test('Projektwissen meldet den Prozess und entfernt ihn nach Abschluss',async()=>{
@@ -1716,6 +1720,52 @@ test('Wissensaufbau zeigt jede Phase eines Schritts und meldet einen fehlgeschla
   assert.match(dialog.querySelector('[data-buildout-status]').textContent,/fehlgeschlagen bei „Bereichsdokument im Projekt speichern“/);
   assert.equal(dialog.querySelector('[data-knowledge-editor-action="buildout-stop"]').hidden,true);
   assert.equal(h.project.aiKnowledge.buildout.steps.stack.status,'open');
+});
+
+test('Wissensaufbau meldet laufende Phasen und Live-Ausgabe und entfernt abgeschlossene und abgebrochene Läufe',async()=>{
+  const h=harness('ollama',{tree:[]});
+  delete h.project.github;
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen');
+  let id=0,release;
+  h.window.DataLayer.generateId=()=> 'doc-'+(++id);
+  h.window.LocalOllama.generate=(path,payload,options)=>new Promise((resolve,reject)=>{
+    options.onProgress('===DOKUMENT===\n# Live <Text>');
+    release=()=>resolve({markdown:'===DOKUMENT===\n# Projektziel & Umfang\nInhalt\n===ZUSAMMENFASSUNG===\nOk.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'});
+    options.signal.addEventListener('abort',()=>reject(Object.assign(new Error('Abgebrochen'),{name:'AbortError'})));
+  });
+  const flush=async()=>{for(let i=0;i<30;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  const click=action=>dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?action:null})}});
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  click('buildout-run');
+  await flush();
+  h.advance(5000);
+  h.tick();
+  await flush();
+  const status=h.runStatuses.at(-1);
+  assert.equal(status.kind,'buildout');
+  assert.match(status.progressLabel,/Bereich 1\/10 · Projektziel & Umfang/);
+  assert.equal(status.steps.length,10);
+  assert.equal(status.steps[4].status,'active');
+  assert.equal(status.percent,40);
+  assert.match(status.message,/KI-Antwort abwarten/);
+  assert.match(status.logs,/Quellen zuordnen/);
+  assert.match(status.preview,/# Live <Text>/);
+  release();
+  await flush();
+  assert.equal(h.runStatuses.at(-1).finished,true);
+  assert.equal(h.runStatuses.at(-1).runId,status.runId);
+  click('buildout-run');
+  await flush();
+  const secondId=h.runStatuses.at(-1).runId;
+  assert.notEqual(secondId,status.runId);
+  click('buildout-stop');
+  await flush();
+  assert.equal(h.runStatuses.at(-1).runId,secondId);
+  assert.equal(h.runStatuses.at(-1).finished,true);
 });
 
 test('Wissensaufbau speichert Index und Fortschritt gemeinsam und zeigt Wiederholungsversuche beim Fortschritt',async()=>{

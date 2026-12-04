@@ -1361,8 +1361,10 @@ class StorageHandler(BaseHTTPRequestHandler):
         steps = payload.get('steps')
         percent = payload.get('percent')
         message = payload.get('message')
-        if (not isinstance(steps, list) or len(steps) != 7
-                or any(not isinstance(step, dict) or step.get('status') not in ('pending', 'active', 'done', 'skipped')
+        kind = payload.get('kind', 'generation')
+        if (kind not in ('generation', 'buildout') or not isinstance(steps, list)
+                or len(steps) != (10 if kind == 'buildout' else 7)
+                or any(not isinstance(step, dict) or step.get('status') not in ('pending', 'active', 'done', 'skipped', 'error')
                        or not isinstance(step.get('title'), str) or len(step['title']) > 100 for step in steps)
                 or not isinstance(percent, (int, float)) or isinstance(percent, bool) or not 0 <= percent <= 100
                 or not isinstance(message, str) or len(message) > 500):
@@ -1387,7 +1389,7 @@ class StorageHandler(BaseHTTPRequestHandler):
             self._send_json({'error': 'Ungueltige Prozessdetails.'}, status=400)
             return
         display_id = hashlib.sha256((str(self._verified_session[0]) + '\0' + run_id).encode('utf-8')).hexdigest()
-        run = {'runId': run_id, 'displayId': display_id, 'projectId': project_id, 'percent': percent, 'message': message,
+        run = {'runId': run_id, 'displayId': display_id, 'projectId': project_id, 'kind': kind, 'percent': percent, 'message': message,
                'progressLabel': progress_label, 'percentBasis': percent_basis, 'elapsedSeconds': elapsed,
                'preview': preview, 'logs': logs, 'previewTruncated': preview_truncated, 'logsTruncated': logs_truncated,
                'steps': [{'title': step['title'], 'status': step['status']} for step in steps]}

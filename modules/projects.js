@@ -8071,14 +8071,53 @@ function openProjectKnowledgeEditor(projectId,options){
     {id:'progress',icon:'flag',label:'Fortschritt speichern',slowAfter:15000,slowHint:SLOW_SAVE_HINT}
   ];
   function startBuildoutProcess(step){
-    state.buildoutProcess={stepId:step.id,stepTitle:step.title,startedAt:Date.now(),finishedAt:0,result:'',
+    state.buildoutProcess={stepId:step.id,stepTitle:step.title,startedAt:Date.now(),finishedAt:0,result:'',preview:'',
+      statusId:'buildout-'+Date.now()+'-'+Math.random().toString(36).slice(2),
       phases:BUILDOUT_PHASES.map(function(phase){return {id:phase.id,status:'pending',detail:'',startedAt:0,endedAt:0,log:[],streaming:false};})};
+    var lastDashboardUpdate=Date.now();
+    publishBuildoutRun(false);
     if(state.buildoutTicker)clearInterval(state.buildoutTicker);
     state.buildoutTicker=setInterval(function(){
       if(!dialog.open||!state.buildoutProcess||state.buildoutProcess.finishedAt){clearInterval(state.buildoutTicker);state.buildoutTicker=null;return;}
       renderBuildoutProcess();
+      if(Date.now()-lastDashboardUpdate>=5000){lastDashboardUpdate=Date.now();publishBuildoutRun(false);}
     },1000);
     renderBuildoutProcess();
+  }
+  function publishBuildoutRun(finished){
+    var process=state.buildoutProcess;
+    if(!process||(process.statusFinished&&!finished))return;
+    if(finished){
+      if(process.statusFinished)return;
+      process.statusFinished=true;
+    }else if(process.statusPending)return;
+    var payload={runId:process.statusId,projectId:projectId,finished:!!finished};
+    if(!finished){
+      var active=process.phases.find(function(phase){return phase.status==='active';});
+      var activeMeta=active&&BUILDOUT_PHASES.find(function(phase){return phase.id===active.id;});
+      var completed=process.phases.filter(function(phase){return phase.status==='done'||phase.status==='skipped'||phase.status==='error';}).length;
+      var log=process.phases.reduce(function(entries,phase){
+        var meta=BUILDOUT_PHASES.find(function(item){return item.id===phase.id;});
+        return entries.concat(phase.log.map(function(entry){return {at:entry.at,text:meta.label+': '+entry.text};}));
+      },[]).sort(function(a,b){return a.at-b.at;}).map(function(entry){
+        return new Date(entry.at).toLocaleTimeString('de-DE')+' '+entry.text;
+      }).join('\n');
+      var preview=knowledgeLiveTail(process.preview,10*1024*1024);
+      var logs=knowledgeLiveTail(log,256*1024);
+      payload.kind='buildout';
+      payload.percent=Math.round(completed/process.phases.length*100);
+      payload.percentBasis='steps';
+      payload.progressLabel='Bereich '+(KNOWLEDGE_BUILDOUT_STEPS.findIndex(function(step){return step.id===process.stepId;})+1)
+        +'/'+KNOWLEDGE_BUILDOUT_STEPS.length+' · '+process.stepTitle;
+      payload.message=String(activeMeta?(activeMeta.label+(active.detail?' · '+active.detail:'')):'Bereich wird vorbereitet').slice(0,500);
+      payload.elapsedSeconds=Math.max(0,Math.floor((Date.now()-process.startedAt)/1000));
+      payload.steps=process.phases.map(function(phase,index){return {title:BUILDOUT_PHASES[index].label,status:phase.status};});
+      payload.preview=preview.text;
+      payload.previewTruncated=preview.truncated;
+      payload.logs=logs.text;
+      payload.logsTruncated=logs.truncated;
+    }
+    sendKnowledgeRunStatus(process,payload);
   }
   function buildoutPhase(id){
     var process=state.buildoutProcess;
@@ -8116,6 +8155,8 @@ function openProjectKnowledgeEditor(projectId,options){
     });
     process.finishedAt=Date.now();
     process.result=result;
+    publishBuildoutRun(true);
+    if(state.buildoutTicker){clearInterval(state.buildoutTicker);state.buildoutTicker=null;}
     renderBuildoutProcess();
   }
   function formatBuildoutDuration(ms){
@@ -8347,6 +8388,7 @@ function openProjectKnowledgeEditor(projectId,options){
       setBuildoutPhase('ai','active',label+' · Auftrag ('+formatBytes(knowledgeBytes(prompt))+') gesendet – warte auf die erste Ausgabe …');
       return requestKnowledgeAi(prompt,temperature,function(text){
         lastText=String(text||'');
+        state.buildoutProcess.preview=lastText;
         received=lastText.length;
         var phase=buildoutPhase('ai');
         if(phase){
@@ -8505,6 +8547,7 @@ function openProjectKnowledgeEditor(projectId,options){
         result.summary=item.summary;
         result.questions=item.questions;
       }
+      state.buildoutProcess.preview=finalDocument;
       setBuildoutPhase('parse','done',formatBytes(knowledgeBytes(finalDocument))+' Dokument'+mergeNote+' · '
         +(result.salvaged?'Antwort konnte nicht vollständig fortgesetzt werden: nur vollständige Abschnitte übernommen, der Rest folgt beim nächsten Durchlauf':
           (result.questions.length?result.questions.length+' Rückfrage(n)':'keine Rückfragen')+' · '+(result.complete?'vollständig':'unvollständig')));
@@ -8825,6 +8868,8 @@ function openProjectKnowledgeEditor(projectId,options){
   });
   dialog.addEventListener('close',function(){
     if(state.controller)state.controller.abort();
+    if(state.buildoutProcess&&!state.buildoutProcess.finishedAt)publishBuildoutRun(true);
+    if(state.buildoutTicker){clearInterval(state.buildoutTicker);state.buildoutTicker=null;}
     dialog.remove();
   });
   dialog.addEventListener('click',function(event){
@@ -9561,6 +9606,10 @@ function publishKnowledgeRun(projectId,run,finished){
       return {title:step.short,status:run.steps[step.id]||'pending'};
     });
   }
+  sendKnowledgeRunStatus(run,payload);
+}
+
+function sendKnowledgeRunStatus(run,payload){
   var previous=run.statusPending||Promise.resolve();
   var pending=previous.then(function(){return postBackendJson('/api/project-knowledge/runs',payload);}).catch(function(error){
     if(!run.statusWarning){

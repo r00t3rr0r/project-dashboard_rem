@@ -8459,8 +8459,10 @@ body.light-mode .resolution-dialog::backdrop {
   .dashboard-knowledge-name { display: flex; align-items: center; gap: .35rem; min-width: 0; color: var(--text-secondary); font-size: .74rem; font-weight: 600; overflow-wrap: anywhere; }
   .dashboard-knowledge-name > span { flex: none; width: .5rem; height: .5rem; border-radius: .15rem; background: var(--knowledge-color); }
   .dashboard-knowledge-run { display: grid; gap: .3rem; padding: .45rem .55rem; border-top: 1px solid var(--border-color); background: var(--bg-secondary); }
+  .dashboard-knowledge-run-kind { color: var(--text-secondary); font-size: .68rem; font-weight: 600; }
   .dashboard-knowledge-steps-scroll { overflow-x: auto; padding: .2rem 0; }
   .dashboard-knowledge-steps { min-width: 23rem; }
+  .dashboard-knowledge-steps.is-buildout { min-width: 46rem; }
   .dashboard-knowledge-steps .commit-ai-step { gap: .2rem; font-size: .63rem; }
   .dashboard-knowledge-steps .commit-ai-step::before { top: .6rem; height: 1px; }
   .dashboard-knowledge-steps .commit-ai-step-dot { width: 1.2rem; height: 1.2rem; border-width: 1px; font-size: .65rem; }

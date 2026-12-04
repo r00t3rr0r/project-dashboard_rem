@@ -86,6 +86,24 @@ test('knowledge activity remains visible when there are no active tasks',()=>{
   assert.match(h.container.innerHTML,/Wird bearbeitet/);
 });
 
+test('generation and buildout runs are distinguished and show buildout phase errors safely',()=>{
+  const h=harness('employee',{});
+  h.api.dashboardKnowledge.runs=[
+    {projectId:'p1',displayId:'generation',percent:2,steps:[]},
+    {projectId:'p1',displayId:'buildout',kind:'buildout',percent:40,progressLabel:'Bereich 1/10 · Projektziel',
+      message:'KI-Antwort abwarten',preview:'<Antwort>',logs:'<Protokoll>',steps:[{title:'Repository',status:'error'}]}
+  ];
+  const html=h.api.renderDashboardKnowledgeProgress([h.project]);
+  assert.match(html,/2 aktiv/);
+  assert.match(html,/Projektwissen erzeugen/);
+  assert.match(html,/Wissensaufbau/);
+  assert.match(html,/Bereich 1\/10 · Projektziel/);
+  assert.match(html,/Repository · Fehler/);
+  assert.match(html,/KI-Antwort \/ Bereichsdokument \(Live-Vorschau\)/);
+  assert.match(html,/&lt;Antwort&gt;/);
+  assert.match(html,/&lt;Protokoll&gt;/);
+});
+
 test('employees see the knowledge section when there are no active runs',async()=>{
   const h=harness('employee',{'/api/project-knowledge/runs':{runs:[]}});
   h.api.refreshDashboardKnowledgeRuns();
