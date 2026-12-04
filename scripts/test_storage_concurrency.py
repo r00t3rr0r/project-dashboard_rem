@@ -98,6 +98,23 @@ class GitHubCommitQueryTest(unittest.TestCase):
         self.assertEqual(chunks, ['Teil'])
         self.assertEqual(urlopen.call_count, 1)
 
+    def test_tailscale_instance_header_selects_tailscale_ollama(self):
+        handler = object.__new__(storage.StorageHandler)
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.__iter__.return_value = iter([b'{"response":"Hallo","done":true}\n'])
+        response.read.return_value = b'{"models":[{"name":"ts-model"}]}'
+        with mock.patch.object(storage, 'OLLAMA_BASE_URLS', ('http://default',)), \
+                mock.patch.object(storage, 'OLLAMA_TAILSCALE_URLS', ('http://100.68.192.31:11434',)), \
+                mock.patch.object(storage.urllib.request, 'urlopen', return_value=response) as urlopen:
+            handler.headers = {'X-Ollama-Instance': 'tailscale'}
+            self.assertEqual(handler._call_ollama('model', 'prompt')[0], 'Hallo')
+            self.assertEqual(handler._check_ai_health()['ollamaBaseUrl'], 'http://100.68.192.31:11434')
+            handler.headers = {}
+            self.assertEqual(handler._check_ai_health()['ollamaBaseUrl'], 'http://default')
+        self.assertEqual([call.args[0].full_url for call in urlopen.call_args_list], [
+            'http://100.68.192.31:11434/api/generate', 'http://100.68.192.31:11434/api/tags', 'http://default/api/tags'])
+
 
 class StorageConcurrencyTest(unittest.TestCase):
     @classmethod

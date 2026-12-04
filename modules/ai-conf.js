@@ -1247,7 +1247,7 @@ function syncActivityUI(status){
   if(stop)stop.disabled=!busy||current.status==='stopping';
 }
 function renderWorkspace(root,config,models,error,checking){
-  var provider=window.LocalOllama&&window.LocalOllama.getProvider?window.LocalOllama.getProvider():'ollama';
+  var provider=window.LocalOllama&&window.LocalOllama.getSelection?window.LocalOllama.getSelection():(window.LocalOllama&&window.LocalOllama.getProvider?window.LocalOllama.getProvider():'ollama');
   activeModelProvider=provider;activeModelConfig=config;
   var selection=modelSelection(config,provider);
   var selectedPrimary=selection.primaryModel;
@@ -1333,7 +1333,7 @@ window.AIConfModule.importedCommitShas=importedCommitShas;
 window.AIConfModule.openCommitTopicTasks=openCommitTopicTasks;
 window.addEventListener('localOllamaStatusChanged',function(event){syncActivityUI(event.detail);});
 window.addEventListener('aiProviderChanged',function(event){
-  var root=document.getElementById('ai-conf-root'),provider=event&&event.detail&&event.detail.provider;
+  var root=document.getElementById('ai-conf-root'),detail=event&&event.detail||{},provider=detail.selection||detail.provider;
   if(!root||!root.querySelector('.ai-conf-layout')||!provider||provider===activeModelProvider)return;
   activeModelProvider=provider;
   updateModelSelect(root.querySelector('#ai-primary-model'),[],'');

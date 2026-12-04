@@ -6,13 +6,15 @@
 
 var OLLAMA_BASES=['http://127.0.0.1:11434','http://localhost:11434'];
 var PROVIDER_KEY='pd_ai_provider';
+// 'ollama-tailscale' is a selection of the ollama provider that the dashboard server proxies to the Tailscale instance.
 var PROVIDERS={
   ollama:{label:'Ollama (lokal)'},
+  'ollama-tailscale':{label:'Ollama (Tailscale 100.68.192.31)',provider:'ollama',instance:'tailscale'},
   claude:{label:'Claude',keyField:'claude'},
   openai:{label:'ChatGPT',keyField:'openai'}
 };
-var discoveredModels={ollama:[],claude:[],openai:[]};
-var modelDiscoverySequence={ollama:0,claude:0,openai:0};
+var discoveredModels={ollama:[],'ollama-tailscale':[],claude:[],openai:[]};
+var modelDiscoverySequence={ollama:0,'ollama-tailscale':0,claude:0,openai:0};
 var activeOperations=[];
 var operationSequence=0;
 var progressTimer=null;
@@ -199,17 +201,17 @@ function localFetch(path,options){
 }
 
 function health(provider){
-  provider=provider||getProvider();
+  provider=selectionFor(provider);
   var sequence=++modelDiscoverySequence[provider];
   discoveredModels[provider]=[];
   if(isCloudProvider(provider))return cloudHealth(provider,sequence);
-  if(isRemoteProxyMode()){
-    return remoteFetch('/api/ai/health','GET').then(function(result){
+  if(usesServerProxy(provider)){
+    return remoteFetch('/api/ai/health','GET',undefined,{instance:ollamaInstance(provider)}).then(function(result){
       var body=Object.assign({},result.body||{status:'error'});
       if(body.status==='error')throw new Error(body.error||'Ollama nicht erreichbar.');
       if(!Array.isArray(body.models))throw new Error('Ollama hat keine gueltige Modellliste geliefert.');
       body.models=generationModels(body.models);
-      if(sequence===modelDiscoverySequence.ollama)discoveredModels.ollama=body.models.map(function(item){return String(item&&(item.name||item.model)||item||'').trim();}).filter(Boolean);
+      if(sequence===modelDiscoverySequence[provider])discoveredModels[provider]=body.models.map(function(item){return String(item&&(item.name||item.model)||item||'').trim();}).filter(Boolean);
       return {
         endpoint:result.endpoint,
         body:body
@@ -243,7 +245,7 @@ function resolvedPayload(payload){
 }
 
 function resolveModels(provider){
-  provider=provider||getProvider();
+  provider=selectionFor(provider);
   return Promise.resolve(window.DataLayer&&window.DataLayer.ready).then(function(){
   var global=globalConfig();
   var routing=String(global.routing||'auto').toLowerCase();
@@ -254,7 +256,7 @@ function resolveModels(provider){
   var configured=routing==='fixed'?[primary]:(routing==='fallback'?[primary,fallback]:[primary,fallback]);
   configured=configured.filter(function(model,index){return !!model&&configured.indexOf(model)===index;});
   if(configured.length)return Promise.resolve(configured);
-  if(provider==='ollama'&&discoveredModels[provider].length)return Promise.resolve([discoveredModels[provider][0]]);
+  if(providerOf(provider)==='ollama'&&discoveredModels[provider].length)return Promise.resolve([discoveredModels[provider][0]]);
   return health(provider).then(function(){
     if(discoveredModels[provider].length)return [discoveredModels[provider][0]];
     throw new Error('Kein textgenerierendes Modell fuer '+PROVIDERS[provider].label+' verfuegbar. Bitte unter Auswahl & Fallback ein Modell auswaehlen.');
@@ -286,11 +288,17 @@ function wrapResult(path,payload,text){
   return parsed;
 }
 
+function proxyHeaders(instance){
+  var headers={'Content-Type':'application/json'};
+  if(instance&&instance!=='local')headers['X-Ollama-Instance']=instance;
+  return headers;
+}
+
 function remoteFetch(path,method,payload,options){
   var url=(window.location&&window.location.origin?window.location.origin:'')+String(path||'');
   var init={
     method:String(method||'GET'),
-    headers:{'Content-Type':'application/json'}
+    headers:proxyHeaders(options&&options.instance)
   };
   if(options&&options.signal)init.signal=options.signal;
   if(method&&String(method).toUpperCase()!=='GET'&&typeof payload!=='undefined'){
@@ -401,7 +409,7 @@ function localKnowledgeStream(requestBody,options){
 
 function remoteKnowledgeStream(payload,options){
   var url=window.location.origin+'/api/ai/project-knowledge';
-  return fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({},payload,{stream:true})),signal:options.signal}).then(function(response){
+  return fetch(url,{method:'POST',headers:proxyHeaders(options.instance),body:JSON.stringify(Object.assign({},payload,{stream:true})),signal:options.signal}).then(function(response){
     if(!response.ok)return response.json().then(function(body){
       var error=new Error(body.error||'HTTP '+response.status);
       error.code=body.code;
@@ -466,16 +474,39 @@ function currentEmployee(){
   }catch(_err){return null;}
 }
 
-function getProvider(){
+function getSelection(){
   var value='ollama';
   try{value=window.localStorage.getItem(PROVIDER_KEY)||'ollama';}catch(_err){}
   return PROVIDERS[value]?value:'ollama';
 }
 
-function setProvider(provider){
-  if(!PROVIDERS[provider])return;
-  try{window.localStorage.setItem(PROVIDER_KEY,provider);}catch(_err){}
-  window.dispatchEvent(new CustomEvent('aiProviderChanged',{detail:{provider:provider}}));
+function providerOf(selection){
+  return PROVIDERS[selection]&&PROVIDERS[selection].provider||(PROVIDERS[selection]?selection:'ollama');
+}
+
+function getProvider(){return providerOf(getSelection());}
+
+// Maps a provider or selection id to the concrete selection; plain 'ollama' follows the chosen Ollama instance.
+function selectionFor(value){
+  var current=getSelection();
+  if(!value)return current;
+  if(value==='ollama'&&providerOf(current)==='ollama')return current;
+  return PROVIDERS[value]?value:'ollama';
+}
+
+function ollamaInstance(selection){
+  var entry=PROVIDERS[selectionFor(selection)];
+  return entry&&entry.instance||'local';
+}
+
+function usesServerProxy(selection){
+  return isRemoteProxyMode()||ollamaInstance(selection)!=='local';
+}
+
+function setProvider(selection){
+  if(!PROVIDERS[selection])return;
+  try{window.localStorage.setItem(PROVIDER_KEY,selection);}catch(_err){}
+  window.dispatchEvent(new CustomEvent('aiProviderChanged',{detail:{provider:providerOf(selection),selection:selection}}));
 }
 
 function isCloudProvider(provider){return !!(PROVIDERS[provider]&&PROVIDERS[provider].keyField);}
@@ -487,7 +518,7 @@ function providerKey(provider){
 }
 
 function providerSelectHtml(id){
-  var current=getProvider();
+  var current=getSelection();
   return '<label class="form-group ai-provider-select"><span>KI-Schnittstelle</span><select id="'+id+'" data-ai-provider-select>'
     +Object.keys(PROVIDERS).map(function(key){return '<option value="'+key+'"'+(key===current?' selected':'')+'>'+PROVIDERS[key].label+'</option>';}).join('')
     +'</select></label>';
@@ -495,18 +526,19 @@ function providerSelectHtml(id){
 
 function bindProviderSelect(root){
   Array.prototype.forEach.call((root||document).querySelectorAll('[data-ai-provider-select]'),function(select){
-    select.value=getProvider();
+    select.value=getSelection();
   });
 }
 
 if(typeof document!=='undefined')document.addEventListener('change',function(event){
   var target=event.target;
-  if(target&&target.hasAttribute&&target.hasAttribute('data-ai-provider-select')&&getProvider()!==target.value)setProvider(target.value);
+  if(target&&target.hasAttribute&&target.hasAttribute('data-ai-provider-select')&&getSelection()!==target.value)setProvider(target.value);
 });
 
 if(typeof document!=='undefined'&&window.addEventListener)window.addEventListener('aiProviderChanged',function(event){
-  var provider=event&&event.detail&&event.detail.provider;
-  Array.prototype.forEach.call(document.querySelectorAll('[data-ai-provider-select]'),function(select){select.value=provider;});
+  var detail=event&&event.detail||{};
+  var selection=detail.selection||detail.provider;
+  Array.prototype.forEach.call(document.querySelectorAll('[data-ai-provider-select]'),function(select){select.value=selection;});
 });
 
 function missingKeyError(provider){
@@ -610,26 +642,27 @@ function generateCloud(provider,path,payload,options){
 }
 
 function generateCore(path,payload,options){
-  var provider=options&&options.provider||getProvider();
+  var provider=selectionFor(options&&options.provider);
   if(isCloudProvider(provider))return generateCloud(provider,path,payload,options);
   payload=resolvedPayload(payload);
   var config=configFrom(payload||{});
   return (path==='/api/ai/project-knowledge'&&payload.model?Promise.resolve([payload.model]):resolveModels(provider)).then(function(models){
     var selectedModel=models[0];
     applyModel(payload,selectedModel);
-    if(isRemoteProxyMode()){
+    if(usesServerProxy(provider)){
+      var proxyOptions=Object.assign({},options||{},{instance:ollamaInstance(provider)});
       if(path==='/api/ai/project-knowledge'&&options&&typeof options.onProgress==='function'){
-        return remoteKnowledgeStream(payload,options).then(function(result){
+        return remoteKnowledgeStream(payload,proxyOptions).then(function(result){
           if(result.model)applyModel(payload,result.model);
           return wrapResult(path,payload,result.text);
         });
       }
-      return remoteFetch(path,'POST',payload||{},options||{}).then(function(result){
+      return remoteFetch(path,'POST',payload||{},proxyOptions).then(function(result){
         return result.body||{};
       }).catch(function(error){
         if(models.length<2||!isModelUnavailableError(error))throw error;
         applyModel(payload,models[1]);
-        return remoteFetch(path,'POST',payload||{},options||{}).then(function(result){return result.body||{};});
+        return remoteFetch(path,'POST',payload||{},proxyOptions).then(function(result){return result.body||{};});
       });
     }
     var requestBody={
@@ -725,9 +758,9 @@ function request(path,method,payload,options){
     if(method!=='POST')return Promise.reject(new Error('Nicht unterstuetzte KI-Methode: '+method));
     return generate(path,payload||{},options||{}).then(function(body){return {endpoint:getProvider(),body:body};});
   }
-  if(isRemoteProxyMode()){
+  if(usesServerProxy()){
     if(method!=='POST')return Promise.reject(new Error('Nicht unterstuetzte remote Ollama-Methode: '+method));
-    return remoteFetch(path,method,payload||{},options||{}).then(function(result){
+    return remoteFetch(path,method,payload||{},Object.assign({},options||{},{instance:ollamaInstance()})).then(function(result){
       return {endpoint:result.endpoint,body:result.body||{}};
     });
   }
@@ -742,6 +775,8 @@ window.LocalOllama={
   health:health,
   resolveModels:resolveModels,
   getProvider:getProvider,
+  getSelection:getSelection,
+  getOllamaInstance:function(){return ollamaInstance();},
   setProvider:setProvider,
   providers:function(){return Object.keys(PROVIDERS).map(function(key){return {id:key,label:PROVIDERS[key].label};});},
   providerSelectHtml:providerSelectHtml,

@@ -50,6 +50,12 @@ OLLAMA_BASE_URLS = tuple(
     for url in str(os.environ.get('OLLAMA_BASE_URLS', OLLAMA_BASE_URL) or '').split(',')
     if url.strip()
 ) or (OLLAMA_BASE_URL,)
+OLLAMA_TAILSCALE_URLS = tuple(
+    url.strip().rstrip('/')
+    for url in str(os.environ.get('OLLAMA_TAILSCALE_URLS', 'http://100.68.192.31:11434') or '').split(',')
+    if url.strip()
+)
+OLLAMA_INSTANCE_HEADER = 'X-Ollama-Instance'
 OLLAMA_DEFAULT_MODEL = os.environ.get('OLLAMA_MODEL', 'hf.co/HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4_K_M')
 OLLAMA_AUTOSTART = str(os.environ.get('PROJECT_DASHBOARD_OLLAMA_AUTOSTART', '1')).strip().lower() not in ('0', 'false', 'no')
 ROUTINE_EXECUTION_ENABLED = str(os.environ.get('PROJECT_DASHBOARD_ROUTINE_EXECUTION', '0')).strip().lower() in ('1', 'true', 'yes')
@@ -2698,7 +2704,7 @@ class StorageHandler(BaseHTTPRequestHandler):
         self._apply_cors_headers()
         self._apply_security_headers()
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-GitHub-Token')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-GitHub-Token, X-Ollama-Instance')
         self.send_header('Access-Control-Max-Age', '600')
         self.end_headers()
 
@@ -3011,7 +3017,7 @@ class StorageHandler(BaseHTTPRequestHandler):
                 payload['think'] = False
         data = json.dumps(payload).encode('utf-8')
         errors = []
-        for base_url in OLLAMA_BASE_URLS:
+        for base_url in self._ollama_base_urls():
             emitted = False
             endpoint = base_url + '/api/generate'
             request = urllib.request.Request(
@@ -3062,9 +3068,22 @@ class StorageHandler(BaseHTTPRequestHandler):
                 errors.append(base_url + ': ' + str(exc))
         raise RuntimeError('Ollama nicht erreichbar. Gepruefte Instanzen: ' + '; '.join(errors))
 
+    def _ollama_base_urls(self):
+        headers = getattr(self, 'headers', None)
+        instance = str(headers.get(OLLAMA_INSTANCE_HEADER, '') if headers else '').strip().lower()
+        if instance == 'tailscale':
+            if not OLLAMA_TAILSCALE_URLS:
+                raise RuntimeError('Keine Tailscale-Ollama-Instanz konfiguriert (OLLAMA_TAILSCALE_URLS).')
+            return OLLAMA_TAILSCALE_URLS
+        return OLLAMA_BASE_URLS
+
     def _check_ai_health(self):
         errors = []
-        for base_url in OLLAMA_BASE_URLS:
+        try:
+            base_urls = self._ollama_base_urls()
+        except RuntimeError as exc:
+            return {'status': 'error', 'ollamaBaseUrls': [], 'error': str(exc)}
+        for base_url in base_urls:
             endpoint = base_url + '/api/tags'
             request = urllib.request.Request(endpoint, method='GET')
             try:
@@ -3073,14 +3092,14 @@ class StorageHandler(BaseHTTPRequestHandler):
                 return {
                     'status': 'ok',
                     'ollamaBaseUrl': base_url,
-                    'ollamaBaseUrls': list(OLLAMA_BASE_URLS),
+                    'ollamaBaseUrls': list(base_urls),
                     'models': body.get('models', [])
                 }
             except Exception as exc:
                 errors.append(base_url + ': ' + str(exc))
         return {
             'status': 'error',
-            'ollamaBaseUrls': list(OLLAMA_BASE_URLS),
+            'ollamaBaseUrls': list(base_urls),
             'error': '; '.join(errors)
         }
 

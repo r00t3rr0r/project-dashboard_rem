@@ -417,6 +417,9 @@ Bei Verwendung der Ollama-App unter macOS muss die Variable vor dem vollstaendig
 launchctl setenv OLLAMA_ORIGINS "http://178.105.213.50,http://178.105.213.50:8766"
 ```
 
+#### Ollama-Instanz im Tailscale-VPN
+
+Unter „KI-Schnittstelle" (AI Conf, Projektkarte, Aufgabendialog) kann zusätzlich „Ollama (Tailscale 100.68.192.31)" gewählt werden. KI-Aufgaben laufen dann immer über den Storage-Server (Header `X-Ollama-Instance: tailscale`), der sie an `OLLAMA_TAILSCALE_URLS` weiterleitet (Standard `http://100.68.192.31:11434`, kommasepariert für Fallbacks). Voraussetzungen: Der Server-Rechner ist im Tailscale-Netz, und Ollama auf der Tailscale-Maschine lauscht nicht nur auf Loopback (`OLLAMA_HOST=0.0.0.0:11434 ollama serve`). Modelle für diese Instanz werden unter AI Conf getrennt von „Ollama (lokal)" ausgewählt.
 ### 2) Storage-Server starten
 
 ```bash

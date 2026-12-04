@@ -436,3 +436,19 @@ test('a temperature supplied by the caller is not replaced by the global tempera
   assert.equal(client.calls[0].options.temperature,0.1);
   assert.equal(client.calls[1].options.temperature,0.9);
 });
+test('the Tailscale Ollama selection is proxied through the server even from localhost',async()=>{
+  const client=makeClient('127.0.0.1',{primaryModel:'local-model',providerModels:{'ollama-tailscale':{primaryModel:'ts-model'}}});
+  client.window.localStorage={getItem:()=>'ollama-tailscale'};
+  const requests=[];
+  client.sandbox.fetch=async(url,init)=>{
+    requests.push({url,headers:init.headers,body:init.body&&JSON.parse(init.body)});
+    return {ok:true,json:async()=>init.method==='GET'?{status:'ok',models:[{name:'ts-model'}]}:{markdown:'# Konzept',model:'ts-model'}};
+  };
+  assert.equal(client.api.getProvider(),'ollama');
+  assert.deepEqual(Array.from((await client.api.health()).body.models,model=>model.name),['ts-model']);
+  const result=await client.api.generate('/api/ai/meeting-to-concept',{notes:'x'},{provider:'ollama'});
+  assert.equal(result.markdown,'# Konzept');
+  assert.deepEqual(requests.map(item=>item.url),['http://127.0.0.1/api/ai/health','http://127.0.0.1/api/ai/meeting-to-concept']);
+  requests.forEach(item=>assert.equal(item.headers['X-Ollama-Instance'],'tailscale'));
+  assert.equal(requests[1].body.model,'ts-model');
+});

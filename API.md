@@ -186,7 +186,7 @@ Schnelle Ereignisfolgen werden clientseitig je Key zusammengefuehrt und geordnet
 
 ## Lokale KI API (Besucher-Rechner)
 
-Bei lokal geöffnetem Dashboard laufen Ollama-Anfragen direkt an `http://127.0.0.1:11434` beziehungsweise `http://localhost:11434`; bei Remote-Zugriff werden sie über die KI-Endpunkte des Storage-Servers weitergeleitet. Claude und ChatGPT werden vom Browser direkt aufgerufen.
+Bei lokal geöffnetem Dashboard laufen Ollama-Anfragen direkt an `http://127.0.0.1:11434` beziehungsweise `http://localhost:11434`; bei Remote-Zugriff werden sie über die KI-Endpunkte des Storage-Servers weitergeleitet. Ist „Ollama (Tailscale 100.68.192.31)" gewählt, gehen alle Ollama-Anfragen (auch `GET /api/ai/health`) mit dem Header `X-Ollama-Instance: tailscale` an den Storage-Server, der sie an `OLLAMA_TAILSCALE_URLS` (Standard `http://100.68.192.31:11434`) statt an `OLLAMA_BASE_URLS` weiterleitet. Claude und ChatGPT werden vom Browser direkt aufgerufen.
 
 ### `GET http://127.0.0.1:11434/api/tags`
 

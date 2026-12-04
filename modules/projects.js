@@ -1140,16 +1140,18 @@ function renderModelOptions(selectedModel){
 
 function refreshAiHealthStatus(force){
   var provider=window.LocalOllama&&window.LocalOllama.getProvider?window.LocalOllama.getProvider():'ollama';
+  var selection=window.LocalOllama&&window.LocalOllama.getSelection?window.LocalOllama.getSelection():provider;
   var checkedAtTs=AI_HEALTH_STATE.checkedAt?Date.parse(AI_HEALTH_STATE.checkedAt):0;
-  var cacheValid=AI_HEALTH_STATE.provider===provider&&checkedAtTs&&((Date.now()-checkedAtTs)<45000)&&AI_HEALTH_STATE.backendStatus!=='unknown';
+  var cacheValid=AI_HEALTH_STATE.selection===selection&&checkedAtTs&&((Date.now()-checkedAtTs)<45000)&&AI_HEALTH_STATE.backendStatus!=='unknown';
   if(!force&&cacheValid)return Promise.resolve(AI_HEALTH_STATE);
   if(AI_HEALTH_STATE.loading&&AI_HEALTH_PROMISE){
-    if(AI_HEALTH_STATE.provider===provider)return AI_HEALTH_PROMISE;
+    if(AI_HEALTH_STATE.selection===selection)return AI_HEALTH_PROMISE;
     return AI_HEALTH_PROMISE.catch(function(){}).then(function(){return refreshAiHealthStatus(true);});
   }
 
   AI_HEALTH_STATE.loading=true;
   AI_HEALTH_STATE.provider=provider;
+  AI_HEALTH_STATE.selection=selection;
   AI_HEALTH_PROMISE=fetchJsonWithFallback('/api/ai/health').then(function(result){
     var body=result.body||{};
     AI_HEALTH_STATE.endpoint=result.endpoint||'';
@@ -8335,7 +8337,7 @@ function openProjectKnowledgeEditor(projectId,options){
     var built,promptOptions,visibleKeys=null;
     var promptBudget=knowledgeWorkbenchBudget(currentProvider())-knowledgeBytes(retryNote);
     var provider=currentProvider();
-    var providerLabel=provider==='ollama'?'Ollama (lokal)':(provider==='claude'?'Claude':'ChatGPT');
+    var providerLabel=provider==='ollama'?(window.LocalOllama.getOllamaInstance&&window.LocalOllama.getOllamaInstance()==='tailscale'?'Ollama (Tailscale)':'Ollama (lokal)'):(provider==='claude'?'Claude':'ChatGPT');
     var abortCheck=function(){if(state.controller.signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});};
     function askAi(prompt,temperature,attempt,part,previousLength){
       var received=0,lastText='';

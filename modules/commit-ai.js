@@ -342,7 +342,7 @@ function startRun(){
     if(!window.AIConfModule||typeof window.AIConfModule.fetchRecentCommits!=='function'||typeof window.AIConfModule.translateCommitBatch!=='function'||typeof window.AIConfModule.prepareCommitTopics!=='function'||typeof window.AIConfModule.openCommitTopicTasks!=='function')throw new Error('Das KI-Modul fuer Commits ist nicht geladen.');
     if(!window.LocalOllama||typeof window.LocalOllama.generate!=='function')throw new Error('Die KI-Schnittstelle ist nicht verfuegbar.');
     if(!window.QuickTaskModule||typeof window.QuickTaskModule.open!=='function')throw new Error('Der Aufgabendialog ist nicht verfuegbar.');
-    var providerId=typeof window.LocalOllama.getProvider==='function'?window.LocalOllama.getProvider():'';
+    var providerId=typeof window.LocalOllama.getSelection==='function'?window.LocalOllama.getSelection():(typeof window.LocalOllama.getProvider==='function'?window.LocalOllama.getProvider():'');
     var provider=(typeof window.LocalOllama.providers==='function'?window.LocalOllama.providers():[]).find(function(item){return item.id===providerId;});
     log('KI-Schnittstelle: '+(provider?provider.label:providerId||'Standard'));
     log(user.github&&String(user.github.privateAccessToken||'').trim()?'Persoenlicher GitHub-Token wird fuer den Abruf verwendet (wird nicht an die KI gesendet).':'Kein persoenlicher GitHub-Token hinterlegt – Abruf ueber zentralen Token bzw. oeffentlichen Zugriff.');
