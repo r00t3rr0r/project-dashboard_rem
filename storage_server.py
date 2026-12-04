@@ -1362,15 +1362,25 @@ class StorageHandler(BaseHTTPRequestHandler):
         percent = payload.get('percent')
         message = payload.get('message')
         kind = payload.get('kind', 'generation')
+
+        def valid_seconds(value):
+            return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2**53 - 1
+
+        def valid_step(step):
+            if (not isinstance(step, dict) or step.get('status') not in ('pending', 'active', 'done', 'skipped', 'error')
+                    or not isinstance(step.get('title'), str) or len(step['title']) > 100
+                    or ('icon' in step and (not isinstance(step['icon'], str) or not re.fullmatch(r'[a-z0-9_]{1,50}', step['icon'])))
+                    or any(key in step and (not isinstance(step[key], str) or len(step[key]) > 500) for key in ('detail', 'hint'))
+                    or any(key in step and not valid_seconds(step[key]) for key in ('elapsedSeconds', 'logCount'))):
+                return False
+            entries = step.get('log', [])
+            return (isinstance(entries, list) and len(entries) <= 8
+                    and all(isinstance(entry, dict) and valid_seconds(entry.get('elapsedSeconds'))
+                            and isinstance(entry.get('text'), str) and len(entry['text']) <= 500 for entry in entries))
+
         if (kind not in ('generation', 'buildout') or not isinstance(steps, list)
                 or len(steps) != (10 if kind == 'buildout' else 7)
-                or any(not isinstance(step, dict) or step.get('status') not in ('pending', 'active', 'done', 'skipped', 'error')
-                       or not isinstance(step.get('title'), str) or len(step['title']) > 100
-                       or ('icon' in step and (not isinstance(step['icon'], str) or not re.fullmatch(r'[a-z0-9_]{1,50}', step['icon'])))
-                       or ('detail' in step and (not isinstance(step['detail'], str) or len(step['detail']) > 500))
-                       or ('elapsedSeconds' in step and (not isinstance(step['elapsedSeconds'], int)
-                           or isinstance(step['elapsedSeconds'], bool) or not 0 <= step['elapsedSeconds'] <= 2**53 - 1))
-                       for step in steps)
+                or any(not valid_step(step) for step in steps)
                 or not isinstance(percent, (int, float)) or isinstance(percent, bool) or not 0 <= percent <= 100
                 or not isinstance(message, str) or len(message) > 500):
             self._send_json({'error': 'Ungueltiger Fortschritt.'}, status=400)
@@ -1397,7 +1407,9 @@ class StorageHandler(BaseHTTPRequestHandler):
         run = {'runId': run_id, 'displayId': display_id, 'projectId': project_id, 'kind': kind, 'percent': percent, 'message': message,
                'progressLabel': progress_label, 'percentBasis': percent_basis, 'elapsedSeconds': elapsed,
                'preview': preview, 'logs': logs, 'previewTruncated': preview_truncated, 'logsTruncated': logs_truncated,
-               'steps': [{key: step[key] for key in ('title', 'status', 'icon', 'detail', 'elapsedSeconds') if key in step}
+               'steps': [{key: ([{'elapsedSeconds': item['elapsedSeconds'], 'text': item['text']} for item in step[key]]
+                                if key == 'log' else step[key])
+                          for key in ('title', 'status', 'icon', 'detail', 'hint', 'elapsedSeconds', 'logCount', 'log') if key in step}
                          for step in steps]}
         with KNOWLEDGE_RUN_LOCK:
             KNOWLEDGE_RUNS[key] = {'run': run, 'seen': time.monotonic()}

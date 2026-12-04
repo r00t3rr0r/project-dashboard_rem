@@ -1265,10 +1265,12 @@
         var runKey = run.displayId || run.runId || JSON.stringify([projectId, runIndex]);
         var elapsed = Math.max(0, Math.floor(Number(run.elapsedSeconds) || 0));
         var elapsedLabel = elapsed < 60 ? elapsed + ' s' : Math.floor(elapsed / 60) + ' min ' + String(elapsed % 60).padStart(2, '0') + ' s';
+        var processTitle = isBuildout && run.progressLabel ? String(run.progressLabel).replace(/^Bereich \d+\/\d+ · /, '') : '';
         html += '<div class="dashboard-knowledge-run"><p class="dashboard-knowledge-run-kind">' + (isBuildout ? 'Wissensaufbau' : 'Projektwissen erzeugen') + '</p>'
-          + '<div class="kw-process-head dashboard-knowledge-process-head"><h4><span class="material-symbols-rounded" aria-hidden="true">account_tree</span>Ablauf</h4></div>'
+          + '<div class="dashboard-knowledge-process"><div class="kw-process-head dashboard-knowledge-process-head"><h4><span class="material-symbols-rounded" aria-hidden="true">account_tree</span>Ablauf'
+          + (processTitle ? ': ' + escapeHtml(processTitle) : '') + '</h4><span class="ai-health-pill unknown">Läuft · ' + escapeHtml(elapsedLabel) + '</span></div>'
           + '<ol class="kw-process dashboard-knowledge-steps" aria-label="Prozessschritte">';
-        (Array.isArray(run.steps) ? run.steps : []).forEach(function(step) {
+        (Array.isArray(run.steps) ? run.steps : []).forEach(function(step, index) {
           var labels = { pending: 'Ausstehend', active: 'Läuft', done: 'Erledigt', skipped: 'Übersprungen', error: 'Fehler' };
           var icons = { pending: 'radio_button_unchecked', active: 'progress_activity', done: 'check_circle', skipped: 'remove_circle_outline', error: 'error' };
           var status = Object.prototype.hasOwnProperty.call(labels, step.status) ? step.status : 'pending';
@@ -1279,11 +1281,21 @@
             + '<span class="kw-phase-body"><strong>'
             + (typeof step.icon === 'string' && /^[a-z0-9_]{1,50}$/.test(step.icon) ? '<span class="material-symbols-rounded" aria-hidden="true">' + escapeHtml(step.icon) + '</span>' : '')
             + escapeHtml(step.title || '') + '</strong><span class="sr-only"> · ' + labels[status] + '</span>'
-            + (step.detail ? '<small>' + escapeHtml(step.detail) + '</small>' : '') + '</span>'
-            + '<span class="kw-phase-time">' + (status === 'skipped' ? 'übersprungen' : durationLabel) + '</span></li>';
+            + (step.detail ? '<small>' + escapeHtml(step.detail) + '</small>' : '')
+            + (step.hint ? '<small class="kw-phase-hint"><span class="material-symbols-rounded" aria-hidden="true">hourglass_top</span>' + escapeHtml(step.hint) + '</small>' : '');
+          if (Array.isArray(step.log) && step.log.length) {
+            var logHtml = '<ul class="kw-phase-log">' + step.log.map(function(entry) {
+              var seconds = Number.isSafeInteger(entry.elapsedSeconds) && entry.elapsedSeconds >= 0 ? entry.elapsedSeconds : 0;
+              var time = seconds < 60 ? seconds + ' s' : Math.floor(seconds / 60) + ' min ' + (seconds % 60) + ' s';
+              return '<li><span class="kw-phase-log-time">+' + time + '</span>' + escapeHtml(entry.text) + '</li>';
+            }).join('') + '</ul>';
+            html += status === 'active' || status === 'error' ? logHtml :
+              '<details class="kw-phase-log-details" data-knowledge-phase-log="' + escapeHtml(JSON.stringify([runKey, index])) + '"><summary>Ablaufdetails (' + (Number.isSafeInteger(step.logCount) ? step.logCount : step.log.length) + ')</summary>' + logHtml + '</details>';
+          }
+          html += '</span><span class="kw-phase-time">' + (status === 'skipped' ? 'übersprungen' : durationLabel) + '</span></li>';
         });
         var message = run.message || (isBuildout ? 'Wissensaufbau läuft' : 'Projektwissen wird erzeugt');
-        html += '</ol><div class="dashboard-knowledge-run-meta"><span>' + escapeHtml(run.progressLabel || message) + '</span><strong>' + percent + ' %</strong></div>'
+        html += '</ol></div><div class="dashboard-knowledge-run-meta"><span>' + escapeHtml(run.progressLabel || message) + '</span><strong>' + percent + ' %</strong></div>'
           + '<div class="dashboard-knowledge-track" role="progressbar" aria-label="' + (run.percentBasis === 'sections' ? 'Abschnittsfortschritt' : 'Prozessfortschritt') + ' ' + escapeHtml(name) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><span style="width:' + percent + '%"></span></div>'
           + (run.percentBasis === 'sections' ? '<p class="dashboard-knowledge-status">Fortschritt der KI-Abschnitte</p>' : '')
           + '<p class="dashboard-knowledge-status">' + escapeHtml(message) + ' · Laufzeit ' + escapeHtml(elapsedLabel) + '</p>';
@@ -1353,6 +1365,10 @@
     Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-overview][open]'), function(details) {
       expandedKnowledgeOverviews[details.getAttribute('data-knowledge-overview')] = true;
     });
+    var expandedPhaseLogs = Object.create(null);
+    Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-phase-log][open]'), function(details) {
+      expandedPhaseLogs[details.getAttribute('data-knowledge-phase-log')] = true;
+    });
     var liveState = Object.create(null);
     Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-live][open]'), function(details) {
       var pre = details.querySelector('pre');
@@ -1365,6 +1381,9 @@
         });
         Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-overview]'), function(details) {
           details.open = !!expandedKnowledgeOverviews[details.getAttribute('data-knowledge-overview')];
+        });
+        Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-phase-log]'), function(details) {
+          details.open = !!expandedPhaseLogs[details.getAttribute('data-knowledge-phase-log')];
         });
         Array.prototype.forEach.call(container.querySelectorAll('[data-knowledge-live]'), function(details) {
           var state = liveState[details.getAttribute('data-knowledge-live')];

@@ -8112,9 +8112,15 @@ function openProjectKnowledgeEditor(projectId,options){
       payload.message=String(activeMeta?(activeMeta.label+(active.detail?' · '+active.detail:'')):'Bereich wird vorbereitet').slice(0,500);
       payload.elapsedSeconds=Math.max(0,Math.floor((Date.now()-process.startedAt)/1000));
       payload.steps=process.phases.map(function(phase,index){
+        var now=Date.now();
         var step={title:BUILDOUT_PHASES[index].label,status:phase.status,icon:BUILDOUT_PHASES[index].icon,
-          detail:Array.from(String(phase.detail||'')).slice(0,500).join('')};
-        if(phase.startedAt)step.elapsedSeconds=Math.max(0,Math.round(((phase.endedAt||Date.now())-phase.startedAt)/1000));
+          detail:Array.from(String(phase.detail||'')).slice(0,500).join(''),
+          hint:buildoutPhaseHintText(phase,BUILDOUT_PHASES[index],now),logCount:phase.log.length,
+          log:phase.log.length<2?[]:phase.log.slice(-8).map(function(entry){
+            return {elapsedSeconds:Math.max(0,Math.round((entry.at-phase.startedAt)/1000)),
+              text:Array.from(String(entry.text)).slice(0,500).join('')};
+          })};
+        if(phase.startedAt)step.elapsedSeconds=Math.max(0,Math.round(((phase.endedAt||now)-phase.startedAt)/1000));
         return step;
       });
       payload.preview=preview.text;
@@ -8176,9 +8182,13 @@ function openProjectKnowledgeEditor(projectId,options){
     if(phase.status==='active'||phase.status==='error')return '<ul class="kw-phase-log">'+items+'</ul>';
     return '<details class="kw-phase-log-details"><summary>Ablaufdetails ('+phase.log.length+')</summary><ul class="kw-phase-log">'+items+'</ul></details>';
   }
-  function buildoutPhaseHint(phase,meta,now){
+  function buildoutPhaseHintText(phase,meta,now){
     if(phase.status!=='active'||!meta.slowAfter||!phase.startedAt||now-phase.startedAt<meta.slowAfter)return '';
-    var text=phase.streaming&&meta.streamingHint?meta.streamingHint:meta.slowHint;
+    return phase.streaming&&meta.streamingHint?meta.streamingHint:meta.slowHint;
+  }
+  function buildoutPhaseHint(phase,meta,now){
+    var text=buildoutPhaseHintText(phase,meta,now);
+    if(!text)return '';
     return '<small class="kw-phase-hint"><span class="material-symbols-rounded" aria-hidden="true">hourglass_top</span>'+escapeHtml(text)+'</small>';
   }
   function renderBuildoutProcess(){
