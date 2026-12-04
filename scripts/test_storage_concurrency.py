@@ -546,17 +546,22 @@ class StorageConcurrencyTest(unittest.TestCase):
             self.assertEqual(next(run for run in runs if run['runId'] == 'employee-visible')['preview'], 'Vorschau')
             buildout = {**payload, 'runId': 'buildout-visible', 'kind': 'buildout',
                         'steps': [{'title': str(i), 'status': 'error' if i == 0 else 'pending'} for i in range(10)]}
-            buildout['steps'][0].update(icon='cloud_download', detail='Nicht lesbar', elapsedSeconds=73)
+            buildout['steps'][0].update(icon='cloud_download', detail='Nicht lesbar', elapsedSeconds=73,
+                                        hint='Bitte warten', logCount=2,
+                                        log=[{'elapsedSeconds': 1, 'text': 'Beginn'}, {'elapsedSeconds': 2, 'text': 'Fehler'}])
             self.request_json('POST', '/api/project-knowledge/runs', buildout)
-            runs = self.request_json('GET', '/api/project-knowledge/runs?details=1', cookie=employee_cookie)[1]['runs']
+            runs = self.request_json('GET', '/api/project-knowledge/runs', cookie=employee_cookie)[1]['runs']
             visible = next(run for run in runs if run['runId'] == 'buildout-visible')
             self.assertEqual(visible['kind'], 'buildout')
             self.assertEqual(visible['steps'][0], buildout['steps'][0])
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 self.request_json('POST', '/api/project-knowledge/runs', {**buildout, 'steps': buildout['steps'][:7]})
             self.assertEqual(caught.exception.code, 400)
-            for field, value in [('icon', '<script>'), ('detail', 'x' * 501),
-                                 ('elapsedSeconds', True), ('elapsedSeconds', -1)]:
+            for field, value in [('icon', '<script>'), ('detail', 'x' * 501), ('hint', 'x' * 501),
+                                 ('elapsedSeconds', True), ('elapsedSeconds', -1), ('logCount', -1),
+                                 ('log', [{'elapsedSeconds': 1, 'text': 'x'}] * 9),
+                                 ('log', [{'elapsedSeconds': True, 'text': 'x'}]),
+                                 ('log', [{'elapsedSeconds': 0, 'text': 'x' * 501}])]:
                 invalid_steps = [{**buildout['steps'][0], field: value}, *buildout['steps'][1:]]
                 with self.subTest(field=field, value=value), self.assertRaises(urllib.error.HTTPError) as caught:
                     self.request_json('POST', '/api/project-knowledge/runs', {**buildout, 'steps': invalid_steps})

@@ -90,21 +90,28 @@ test('generation and buildout runs are distinguished and show buildout phase err
   const h=harness('employee',{});
   h.api.dashboardKnowledge.runs=[
     {projectId:'p1',displayId:'generation',percent:2,steps:[]},
-    {projectId:'p1',displayId:'buildout',kind:'buildout',percent:40,progressLabel:'Bereich 1/10 · Projektziel',
+    {projectId:'p1',displayId:'buildout',kind:'buildout',percent:40,progressLabel:'Bereich 1/10 · Projektziel <Umfang>',elapsedSeconds:73,
       message:'KI-Antwort abwarten',preview:'<Antwort>',logs:'<Protokoll>',steps:[
         {title:'Repository',status:'error',icon:'cloud_download',detail:'<Fehler>',elapsedSeconds:73},
-        {title:'Quellen',status:'skipped'}, {title:'KI',status:'active',icon:'smart_toy'}
+        {title:'Quellen',status:'done',logCount:10,log:[{elapsedSeconds:1,text:'Quelle <1>'},{elapsedSeconds:2,text:'Quelle 2'}]},
+        {title:'Lücken',status:'skipped'},
+        {title:'KI',status:'active',icon:'smart_toy',hint:'Bitte <warten>',logCount:2,
+          log:[{elapsedSeconds:3,text:'Auftrag gesendet'},{elapsedSeconds:65,text:'Ausgabe <Live>'}]}
       ]}
   ];
   const html=h.api.renderDashboardKnowledgeProgress([h.project]);
   assert.match(html,/2 aktiv/);
   assert.match(html,/Projektwissen erzeugen/);
   assert.match(html,/Wissensaufbau/);
-  assert.match(html,/Bereich 1\/10 · Projektziel/);
+  assert.match(html,/Ablauf: Projektziel &lt;Umfang&gt;/);
+  assert.match(html,/Läuft · 1 min 13 s/);
   assert.match(html,/kw-process dashboard-knowledge-steps/);
   assert.match(html,/kw-phase is-error.*?cloud_download.*?Repository.*?Fehler.*?&lt;Fehler&gt;.*?1 min 13 s/);
   assert.match(html,/kw-phase is-skipped.*?übersprungen/);
   assert.match(html,/kw-phase is-active" aria-current="step".*?progress_activity.*?smart_toy/);
+  assert.match(html,/kw-phase-hint.*?Bitte &lt;warten&gt;/);
+  assert.match(html,/\+1 min 5 s.*?Ausgabe &lt;Live&gt;/);
+  assert.match(html,/<details class="kw-phase-log-details".*?Ablaufdetails \(10\).*?Quelle &lt;1&gt;/);
   assert.match(html,/KI-Antwort \/ Bereichsdokument \(Live-Vorschau\)/);
   assert.match(html,/&lt;Antwort&gt;/);
   assert.match(html,/&lt;Protokoll&gt;/);
@@ -135,11 +142,15 @@ test('live details keep their open and scroll state per run when the widget upda
     pre:{scrollTop:top,scrollLeft:left},querySelector(){return this.pre;}});
   const previous=[detail('run-one',true,50,12),detail('run-two',true,80,3)];
   const next=[detail('run-one',false,0,0),detail('run-two',false,0,0)];
+  const phaseBefore={open:true,getAttribute:()=> 'phase-one'};
+  const phaseAfter={open:false,getAttribute:()=> 'phase-one'};
   let html='',replaced=false;
   Object.defineProperty(h.container,'innerHTML',{get:()=>html,set:value=>{html=value;replaced=true;}});
   h.container.querySelectorAll=selector=>{
     if(selector==='[data-knowledge-live][open]') return replaced?[]:previous;
     if(selector==='[data-knowledge-live]') return replaced?next:[];
+    if(selector==='[data-knowledge-phase-log][open]') return replaced?[]:[phaseBefore];
+    if(selector==='[data-knowledge-phase-log]') return replaced?[phaseAfter]:[];
     return [];
   };
   h.api.dashboardKnowledge.runs=[{projectId:'p1',displayId:'run-one',percent:2,steps:[]}];
@@ -149,6 +160,7 @@ test('live details keep their open and scroll state per run when the widget upda
   assert.equal(next[0].pre.scrollLeft,12);
   assert.equal(next[1].open,true);
   assert.equal(next[1].pre.scrollTop,80);
+  assert.equal(phaseAfter.open,true);
 });
 
 test('live contents are fetched only while a detail is open',async()=>{

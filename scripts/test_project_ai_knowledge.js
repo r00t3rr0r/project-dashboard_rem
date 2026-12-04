@@ -1760,6 +1760,14 @@ test('Wissensaufbau meldet laufende Phasen und Live-Ausgabe und entfernt abgesch
   assert.match(status.message,/KI-Antwort abwarten/);
   assert.match(status.logs,/Quellen zuordnen/);
   assert.match(status.preview,/# Live <Text>/);
+  assert.equal(status.steps[4].logCount,2);
+  assert.match(status.steps[4].log[0].text,/Auftrag/);
+  assert.match(status.steps[4].log[1].text,/Erste Ausgabe/);
+  assert.equal(status.steps[4].hint,'');
+  h.advance(15000);
+  h.tick();
+  await flush();
+  assert.match(h.runStatuses.at(-1).steps[4].hint,/Die KI schreibt noch/);
   release();
   await flush();
   assert.equal(h.runStatuses.at(-1).finished,true);

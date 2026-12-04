@@ -14,6 +14,7 @@ die Versionierung folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - KI-Schnittstellen „Ollama (Tailscale 100.68.192.31)" und „Ollama (Tailscale 100.95.253.36)": KI-Aufgaben können über Ollama-Instanzen im Tailscale-VPN laufen. Der Browser sendet die Anfragen mit `X-Ollama-Instance: tailscale` bzw. `tailscale-2` an den Storage-Server, der sie an `OLLAMA_TAILSCALE_URLS` bzw. `OLLAMA_TAILSCALE_2_URLS` weiterleitet; Modellauswahl und Health-Check gelten getrennt je Instanz. Neuer Endpunkt `GET /api/ai/instances`; die Auswahllisten und AI Conf zeigen je Instanz „frei", „belegt (n aktiv)" oder „offline" sowie in AI Conf die geladenen Modelle (`modules/local-ollama.js`, `modules/ai-conf.js`, `modules/projects.js`, `modules/commit-ai.js`, `storage_server.py`, `theme-override.css`, `scripts/projekt-dashboard-ollama.env`)
 
 ### Changed
+- Dashboard-Projektwissen: Der Wissensaufbau zeigt Bereich, Gesamtlaufzeit, Wartehinweise und Phasenprotokolle wie im Ablauf des KI-Projektwissen-Dialogs.
 - Dashboard-Projektwissen: Der Prozessablauf nutzt die vertikale Phasenliste des KI-Projektwissen-Dialogs; beim Wissensaufbau erscheinen zusätzlich Phasendetails und -laufzeiten.
 - Dashboard-Projektwissen: Aktive Wissensaufbau-Bereiche erscheinen neben der Erzeugung mit ihren Prozessphasen, Laufzeit, Protokoll und Live-Vorschau für alle angemeldeten Nutzer.
 - Dashboard-Projektwissen: Der Bereich bleibt für angemeldete Nutzer auch ohne laufende Erzeugung sichtbar. Läufe erscheinen auch dann, wenn die zugehörigen Projektdaten im Browser noch nicht geladen sind.
