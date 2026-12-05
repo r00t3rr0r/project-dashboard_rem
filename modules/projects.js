@@ -508,7 +508,9 @@ function saveProjectScrollState(projectId, sectionName, stateObj) {
     scrollY: typeof stateObj.scrollY === 'number' ? stateObj.scrollY : 0,
     activeTab: typeof stateObj.activeTab === 'string' ? stateObj.activeTab : ''
   };
-  return safeWriteLocalStorage(key, JSON.stringify(state));
+  var serialized = JSON.stringify(state);
+  if (safeReadLocalStorage(key) === serialized) return true;
+  return safeWriteLocalStorage(key, serialized);
 }
 
 /**
@@ -554,12 +556,6 @@ function restoreProjectScrollState(projectId, sectionName, activateTabFn, opts) 
     try {
       activateTabFn(state.activeTab);
     } catch (_err) {}
-  } else if (state.activeTab) {
-    // Fallback: Versuche Tab per DOM zu aktivieren
-    var tab = document.querySelector('.project-tab[data-tab-name="'+state.activeTab.replace(/"/g,'&quot;')+'"]');
-    if (tab && typeof tab.click === 'function' && !tab.classList.contains('active')) {
-      tab.click();
-    }
   }
 
   // 2. Scroll-Position wiederherstellen (ggf. mit Retry bei dynamischem Content)
@@ -680,7 +676,7 @@ function setupProjectScrollTracking(){
     scrollTimer=window.setTimeout(function(){
       scrollTimer=null;
       saveActiveProjectScrollState();
-    },120);
+    },500);
   },{passive:true});
 }
 
@@ -696,17 +692,16 @@ function restoreProjectSectionStates(){
   });
   var context=getProjectScrollContext();
   if(!context)return;
+  var activeHub=null;
+  projectList.querySelectorAll('.project-card[data-project-id]').forEach(function(card){
+    if(card.getAttribute('data-project-id')!==context.projectId)return;
+    card.querySelectorAll('.infohub-shell').forEach(function(hub){
+      if(getProjectScrollSection(hub)===context.section)activeHub=hub;
+    });
+  });
+  if(!activeHub)return;
   restoreProjectScrollState(context.projectId,context.section,function(tab){
-    var card=null;
-    projectList.querySelectorAll('.project-card[data-project-id]').forEach(function(candidate){
-      if(candidate.getAttribute('data-project-id')===context.projectId)card=candidate;
-    });
-    if(!card)return;
-    var hub=null;
-    card.querySelectorAll('.infohub-shell').forEach(function(candidate){
-      if(getProjectScrollSection(candidate)===context.section)hub=candidate;
-    });
-    if(hub)selectInfoHubTab(hub,context.projectId,tab,false,false);
+    selectInfoHubTab(activeHub,context.projectId,tab,false,false);
   },{maxWaitMs:2600});
 }
 
