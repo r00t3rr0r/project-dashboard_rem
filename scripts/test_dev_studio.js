@@ -232,6 +232,17 @@ test('knowledge proposals are matched to documents and applied in the right sect
     {document:'Projektwissen (Rohdatei)',section:'Tests',action:'remove',current:'gibt es nicht'},
     {document:'Architektur.md',section:'Module',action:'update',current:'veraltet',proposed:'- `src/x.js`'}
   ]},[raw,area]);
+  const loose=api.normalizeKnowledgeProposals({proposals:[{document:'Architektur.md',section:'Module',action:'update',current:'src/calc.js: add.',proposed:'`src/calc.js`: add, multiply'}]},[raw,area])[0];
+  assert.equal(loose.currentFound,true);
+  assert.equal(loose.current,'- `src/calc.js`: add');
+  assert.equal(api.applyKnowledgeProposal(area.text,loose),'# Architektur\n\n## Module\n- `src/calc.js`: add, multiply\n');
+  const relabeled=api.normalizeKnowledgeProposals({proposals:[
+    {document:'Projektwissen (Rohdatei)',section:'Tests',action:'add',current:'node --test',proposed:'node --test (add, multiply)'},
+    {document:'Projektwissen (Rohdatei)',section:'Tests',action:'add',current:'gibt es nicht',proposed:'- neu'}]},[raw,area]);
+  assert.equal(relabeled[0].action,'update');
+  assert.equal(api.applyKnowledgeProposal(raw.text,relabeled[0]),'# Wissen\n\n## API\n- GET /a\n\n## Tests\n- node --test (add, multiply)\n');
+  assert.equal(relabeled[1].current,'');
+  assert.equal(relabeled[1].currentFound,true);
   assert.equal(proposals.length,4);
   assert.equal(proposals[0].docKey,'doc:d1');
   assert.equal(proposals[1].docKey,'raw');

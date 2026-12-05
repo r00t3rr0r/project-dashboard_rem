@@ -1505,6 +1505,30 @@ function resolveKnowledgeDocument(documents,name){
     ||documents.find(function(doc){return doc.kind==='raw';})||documents[0]||null;
 }
 
+function normalizeFactLine(line){
+  return String(line||'').replace(/^\s*(?:[-*+]|\d+[.)])\s+/,'').replace(/[`*_]/g,'').replace(/[\s.;:,]+$/,'').replace(/\s+/g,' ').trim().toLowerCase();
+}
+
+// Models often quote existing lines without bullet, backticks or final punctuation. Maps such a quote to the exact
+// line(s) of the document so updates replace the stale statement instead of adding a second one.
+function resolveCurrentText(text,current){
+  if(!current||text.indexOf(current)!==-1)return current;
+  var wanted=current.split('\n').map(normalizeFactLine).filter(Boolean);
+  if(!wanted.length)return '';
+  var lines=String(text).split('\n');
+  for(var start=0;start<lines.length;start++){
+    var picked=[],index=start,position=0;
+    while(index<lines.length&&position<wanted.length){
+      var normalized=normalizeFactLine(lines[index]);
+      if(!normalized&&picked.length){picked.push(lines[index]);index++;continue;}
+      if(normalized!==wanted[position])break;
+      picked.push(lines[index]);index++;position++;
+    }
+    if(position===wanted.length)return picked.join('\n').replace(/\n+$/,'');
+  }
+  return '';
+}
+
 function normalizeKnowledgeProposals(raw,documents){
   return (Array.isArray(raw&&raw.proposals)?raw.proposals:[]).slice(0,12).map(function(item,index){
     item=item&&typeof item==='object'?item:{};
@@ -1518,7 +1542,18 @@ function normalizeKnowledgeProposals(raw,documents){
       current:current.slice(0,4000),proposed:proposed.slice(0,6000),original:proposed.slice(0,6000),
       reason:String(item.reason||'').trim().slice(0,600),decision:'pending'
     };
-    proposal.currentFound=!current||!!(doc&&doc.text.indexOf(current)!==-1);
+    var resolved=doc&&current?resolveCurrentText(doc.text,current):'';
+    if(resolved){
+      proposal.current=resolved;
+      var bullet=resolved.match(/^(\s*(?:[-*+]|\d+[.)])\s+)/);
+      if(bullet&&proposal.proposed&&!/^\s*(?:[-*+]|\d+[.)])\s+/.test(proposal.proposed)&&proposal.proposed.indexOf('\n')===-1){
+        proposal.proposed=proposal.original=bullet[1]+proposal.proposed;
+      }
+    }
+    // A quoted, existing line means the model wants to replace it, whatever action it named.
+    if(resolved&&(action==='add'||action==='mention'))proposal.action='update';
+    if(!resolved&&current&&(action==='add'||action==='mention'))proposal.current='';
+    proposal.currentFound=!proposal.current||!!resolved;
     return proposal;
   }).filter(function(proposal){return proposal.action==='remove'?proposal.current&&proposal.currentFound:!!proposal.proposed;});
 }

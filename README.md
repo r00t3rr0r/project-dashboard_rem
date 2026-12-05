@@ -392,7 +392,12 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    optional prüfen, committen und pushen. Nicht anwendbare Änderungen, fehlgeschlagene Prüfungen und abgeschnittene
    Antworten werden automatisch korrigiert (einstellbare Versuche). Pausieren, Stoppen, Wiederholen, Überspringen.
 5. **Abschluss** – Kennzahlen, Commits, Branch-Vergleich, Pull Request und Entwicklungsprotokoll
-   (`docs/ki-entwicklung/<datum>-<titel>.md` im Branch).
+   (`docs/ki-entwicklung/<datum>-<titel>.md` im Branch). Zusätzlich vergleicht die KI die umgesetzten Änderungen
+   mit dem Projektwissen (Rohdatei und Wissensbereiche) und schlägt je Dokument und Abschnitt vor, Fakten zu
+   ergänzen, zu aktualisieren, zu entfernen oder zu erwähnen. Jeder Vorschlag zeigt Begründung, bisherigen und neuen
+   Text; der neue Text ist bearbeitbar. Vorschläge werden einzeln oder gesammelt übernommen bzw. abgelehnt und mit
+   „Entscheidungen anwenden“ gespeichert – über die bestehenden Speicherwege mit Versionsverlauf. „Neu prüfen“
+   wiederholt die Prüfung.
 
 Zu jeder Entwicklung wird automatisch eine Aufgabe im Projekt angelegt und laufend aktualisiert: Analyse,
 jeder Planschritt (mit wichtigen Dateien und Commit) und der Abschluss sind Teilaufgaben; dazu kommen Labels
