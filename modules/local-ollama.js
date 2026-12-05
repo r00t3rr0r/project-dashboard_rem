@@ -6,6 +6,8 @@
 
 var OLLAMA_BASES=['http://127.0.0.1:11434','http://localhost:11434'];
 var PROVIDER_KEY='pd_ai_provider';
+// Raw-prompt path of the AI development studio; always streamed, with a larger context and output budget.
+var DEV_PATH='/api/ai/dev-studio';
 // 'ollama-tailscale*' are selections of the ollama provider that the dashboard server proxies to Tailscale instances.
 var PROVIDERS={
   ollama:{label:'Ollama (lokal)'},
@@ -35,7 +37,8 @@ function operationLabel(path){
     '/api/ai/dashboard-updates':'Dashboard-Neuerungen erstellen',
     '/api/ai/dashboard-analysis':'Commits lokal analysieren',
     '/api/ai/project-milestones-draft':'Meilensteine erstellen',
-    '/api/ai/project-knowledge':'Projektwissen aufbereiten'
+    '/api/ai/project-knowledge':'Projektwissen aufbereiten',
+    '/api/ai/dev-studio':'KI-Entwicklung'
   };
   return labels[path]||'KI-Anfrage bearbeiten';
 }
@@ -138,11 +141,20 @@ function configFrom(payload){
   };
 }
 
+function devBudget(payload){
+  var maxTokens=Number(payload&&payload.maxTokens),contextTokens=Number(payload&&payload.contextTokens);
+  return {
+    maxTokens:isFinite(maxTokens)&&maxTokens>0?Math.max(200,Math.min(16384,Math.round(maxTokens))):8192,
+    contextTokens:isFinite(contextTokens)&&contextTokens>0?Math.max(4096,Math.min(131072,Math.round(contextTokens))):32768
+  };
+}
+
 function jsonContext(payload){
   return JSON.stringify(payload||{},null,2);
 }
 
 function buildPrompt(path,payload){
+  if(path===DEV_PATH)return String(payload&&payload.devPrompt||'');
   if(path==='/api/ai/project-knowledge'&&payload&&payload.knowledgePrompt)return String(payload.knowledgePrompt);
   var supplied=payload&&payload.promptConfig&&String(payload.promptConfig.prompt||'').trim();
   var context='\n\nEingabedaten (JSON):\n'+jsonContext(payload);
@@ -290,6 +302,7 @@ function isModelUnavailableError(error){
 function wrapResult(path,payload,text){
   var generatedAt=new Date().toISOString();
   var model=String(payload&&payload.model||'').trim();
+  if(path===DEV_PATH)return {ok:true,model:model,generatedAt:generatedAt,text:text};
   if(path==='/api/ai/meeting-to-concept')return {ok:true,stage:'concept',model:model,generatedAt:generatedAt,markdown:text,markdownChunks:[text]};
   if(path==='/api/ai/concept-to-plan')return {ok:true,stage:'plan',model:model,generatedAt:generatedAt,markdown:text,markdownChunks:[text]};
   if(path==='/api/ai/project-knowledge')return {ok:true,model:model,generatedAt:generatedAt,markdown:text,filePath:'',bytes:new TextEncoder().encode(text).length};
@@ -420,8 +433,8 @@ function localKnowledgeStream(requestBody,options){
   return tryBase(0,null);
 }
 
-function remoteKnowledgeStream(payload,options){
-  var url=window.location.origin+'/api/ai/project-knowledge';
+function remoteKnowledgeStream(payload,options,path){
+  var url=window.location.origin+(path||'/api/ai/project-knowledge');
   return fetch(url,{method:'POST',headers:proxyHeaders(options.instance),body:JSON.stringify(Object.assign({},payload,{stream:true})),signal:options.signal}).then(function(response){
     if(!response.ok)return response.json().then(function(body){
       var error=new Error(body.error||'HTTP '+response.status);
@@ -705,7 +718,7 @@ function generateCloud(provider,path,payload,options){
   payload=resolvedPayload(payload);
   var config=configFrom(payload);
   return resolveModels(provider).then(function(models){
-  var requestBody={model:models[0],prompt:'',temperature:config.temperature,maxTokens:config.maxTokens,json:isJsonPath(path),requireComplete:path==='/api/ai/project-knowledge'};
+  var requestBody={model:models[0],prompt:'',temperature:config.temperature,maxTokens:path===DEV_PATH?devBudget(payload).maxTokens:config.maxTokens,json:isJsonPath(path),requireComplete:path==='/api/ai/project-knowledge'||path===DEV_PATH};
   function complete(model){applyModel(payload,model);requestBody.model=model;requestBody.prompt=buildPrompt(path,payload);return cloudComplete(provider,requestBody,options);}
   return complete(models[0]).catch(function(error){
     if(models.length<2||!isModelUnavailableError(error))throw error;
@@ -726,11 +739,18 @@ function generateCore(path,payload,options){
   if(isCloudProvider(provider))return generateCloud(provider,path,payload,options);
   payload=resolvedPayload(payload);
   var config=configFrom(payload||{});
-  return (path==='/api/ai/project-knowledge'&&payload.model?Promise.resolve([payload.model]):resolveModels(provider)).then(function(models){
+  return ((path==='/api/ai/project-knowledge'||path===DEV_PATH)&&payload.model?Promise.resolve([payload.model]):resolveModels(provider)).then(function(models){
     var selectedModel=models[0];
     applyModel(payload,selectedModel);
     if(usesServerProxy(provider)){
       var proxyOptions=Object.assign({},options||{},{instance:ollamaInstance(provider)});
+      if(path===DEV_PATH){
+        if(typeof proxyOptions.onProgress!=='function')proxyOptions.onProgress=function(){};
+        return remoteKnowledgeStream(payload,proxyOptions,'/api/ai/dev-generate').then(function(result){
+          if(result.model)applyModel(payload,result.model);
+          return wrapResult(path,payload,result.text);
+        });
+      }
       if(path==='/api/ai/project-knowledge'&&options&&typeof options.onProgress==='function'){
         return remoteKnowledgeStream(payload,proxyOptions).then(function(result){
           if(result.model)applyModel(payload,result.model);
@@ -751,6 +771,16 @@ function generateCore(path,payload,options){
       stream:false,
       options:{temperature:config.temperature,num_predict:config.maxTokens}
     };
+    if(path===DEV_PATH){
+      var budget=devBudget(payload);
+      requestBody.stream=true;
+      requestBody.think=false;
+      requestBody.truncate=false;
+      requestBody.options.num_ctx=budget.contextTokens;
+      requestBody.options.num_predict=budget.maxTokens;
+      return localKnowledgeStream(requestBody,Object.assign({},options||{},{onProgress:options&&typeof options.onProgress==='function'?options.onProgress:function(){}}))
+        .then(function(result){return wrapResult(path,payload,result.text);});
+    }
     if(path==='/api/ai/project-knowledge'){
       requestBody.truncate=false;
       requestBody.options.num_ctx=8192;
@@ -819,11 +849,12 @@ function generate(path,payload,options){
   var operation=beginOperation(path,suppliedOptions.signal);
   var trackedOptions=Object.assign({},suppliedOptions);
   if(operation.controller)trackedOptions.signal=operation.controller.signal;
-  if(path==='/api/ai/project-knowledge'&&typeof suppliedOptions.onProgress==='function'){
+  if((path==='/api/ai/project-knowledge'||path===DEV_PATH)&&typeof suppliedOptions.onProgress==='function'){
     trackedOptions.onProgress=function(text){suppliedOptions.onProgress(visibleKnowledgeText(text));};
   }
   return generateCore(path,payload,trackedOptions).then(function(result){
     if(path==='/api/ai/project-knowledge'&&typeof suppliedOptions.onProgress==='function')result.markdown=visibleKnowledgeText(result.markdown);
+    if(path===DEV_PATH)result.text=visibleKnowledgeText(result.text);
     finishOperation(operation,null);
     return result;
   }).catch(function(error){

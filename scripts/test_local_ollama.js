@@ -473,3 +473,28 @@ test('the second Tailscale instance is routed separately and the select shows in
   assert.match(html,/value="ollama-tailscale-2" selected>Ollama \(Tailscale 100\.95\.253\.36\) – frei/);
   assert.match(html,/>Ollama \(lokal\)</);
 });
+
+test('dev-studio path streams raw prompts with the dev budget locally and via the server proxy',async()=>{
+  for(const hostname of ['127.0.0.1','dashboard.example']){
+    const client=makeClient(hostname,{primaryModel:'text-a'});
+    const requests=[];
+    const line=hostname==='127.0.0.1'?JSON.stringify({response:'<think>x</think>DATEI: a.js',done:true})+'\n':
+      JSON.stringify({type:'delta',text:'DATEI: a.js'})+'\n'+JSON.stringify({type:'done',model:'text-a'})+'\n';
+    const stream=stagedStream(line,'');
+    stream.release();
+    client.sandbox.fetch=async(url,init)=>{requests.push({url,body:JSON.parse(init.body)});return {ok:true,body:stream.body};};
+    const progress=[];
+    const result=await client.api.generate('/api/ai/dev-studio',{devPrompt:'Baue X',maxTokens:9000,contextTokens:65536},{onProgress:text=>progress.push(text)});
+    assert.equal(result.text,'DATEI: a.js');
+    assert.equal(progress.at(-1),'DATEI: a.js');
+    if(hostname==='127.0.0.1'){
+      assert.equal(requests[0].url,'http://127.0.0.1:11434/api/generate');
+      assert.equal(requests[0].body.prompt,'Baue X');
+      assert.equal(requests[0].body.options.num_ctx,65536);
+      assert.equal(requests[0].body.options.num_predict,9000);
+    }else{
+      assert.equal(requests[0].url,'http://dashboard.example/api/ai/dev-generate');
+      assert.equal(requests[0].body.devPrompt,'Baue X');
+    }
+  }
+});

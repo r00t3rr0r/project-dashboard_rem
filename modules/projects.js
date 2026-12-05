@@ -2085,6 +2085,10 @@ function renderProjectStartPlanInline(project,canEdit,menuHtml){
     actions=''
       +'<button class="btn btn-primary project-card-head-inline-btn" data-action="start-project" data-id="'+escapeHtml(project.id)+'" '+(canEdit?'':'disabled')+'>Projektstart & Meilensteine</button>';
   }
+  if(isProjectKnowledgeAdmin()&&project.github&&project.github.url){
+    actions+='<button type="button" class="btn btn-secondary project-card-head-inline-btn ds-open-btn" data-dev-studio-open="'+escapeHtml(project.id)+'" title="Projekt mit KI weiterentwickeln: planen, umsetzen, committen">'
+      +'<span class="material-symbols-rounded" aria-hidden="true">smart_toy</span>KI-Entwicklung</button>';
+  }
 
   return '<div class="project-card-head-titlebar">'
     +'<h3>'+escapeHtml(getProjectTitle(project))+'</h3>'
@@ -3537,6 +3541,7 @@ function renderInfoHubAiPanel(project,flow,aiState,run){
     +'<button type="button" class="btn btn-secondary" data-action="edit-ai-knowledge" data-mode="buildout" data-id="'+id+'"><span class="material-symbols-rounded" aria-hidden="true">route</span>Wissensaufbau ('+knowledgeBuildoutDoneCount(aiState.buildout)+'/'+KNOWLEDGE_BUILDOUT_STEPS.length+')</button>'
     +'<button type="button" class="btn btn-secondary" data-action="generate-ai-knowledge" data-id="'+id+'" '+(hasGithubLink&&!run?'':'disabled')+'><span class="material-symbols-rounded" aria-hidden="true">auto_awesome</span>Projektwissen KI erzeugen</button>'
     +'<button type="button" class="btn btn-secondary" data-action="generate-ai-tasks" data-id="'+id+'" '+(aiState.filePath?'':'disabled')+'><span class="material-symbols-rounded" aria-hidden="true">task_alt</span>Aufgaben aus KI-Wissen</button>'
+    +(isProjectKnowledgeAdmin()?'<button type="button" class="btn btn-secondary ds-open-btn" data-dev-studio-open="'+id+'" '+(hasGithubLink?'':'disabled')+'><span class="material-symbols-rounded" aria-hidden="true">smart_toy</span>KI-Entwicklung</button>':'')
     +'</div>'
     +(hasGithubLink?'':'<p class="infohub-hint">Für die KI-Erzeugung bitte zuerst ein GitHub-Repository am Projekt hinterlegen.</p>')
     +(run?'<p class="infohub-hint" id="knowledge-progress-'+id+'" role="status">'+escapeHtml(run.message)+'</p><pre class="infohub-run-preview" id="knowledge-preview-'+id+'">'+escapeHtml(run.preview)+'</pre>':'')
@@ -4333,6 +4338,7 @@ function renderProjectList(){
       +'<button class="project-card-menu-item project-card-menu-item-danger" data-action="delete" data-id="'+escapeHtml(project.id)+'" '+(canDelete?'':'disabled')+'>Loeschen</button>'
       +'<button class="project-card-menu-item" data-action="sync" data-id="'+escapeHtml(project.id)+'" '+(canEdit?'':'disabled')+'>Commits aktualisieren</button>'
       +(isProjectKnowledgeAdmin()?'<button class="project-card-menu-item" data-action="generate-ai-knowledge" data-id="'+escapeHtml(project.id)+'" '+(gh.url?'':'disabled')+'>Projektwissen KI</button>':'')
+      +(isProjectKnowledgeAdmin()?'<button class="project-card-menu-item" data-dev-studio-open="'+escapeHtml(project.id)+'" '+(gh.url?'':'disabled')+'>KI-Entwicklung</button>':'')
       +'</div>'
       +'</details>';
     html+=renderProjectStartPlanInline(project,canEdit,cardMenu);
@@ -11632,6 +11638,7 @@ window[NAMESPACE]={
   importCommitsForProject:importCommitsForProject,
   syncAllRepositories:syncAllProjectRepositories,
   getCentralGitHubToken:getCentralGitHubToken,
+  getGitHubApiToken:getGitHubApiToken,
   setCentralGitHubToken:setCentralGitHubToken,
   generateAiKnowledgeForProject:generateAiKnowledgeForProject,
   createProjectFromGitHub:createProjectFromGitHub,

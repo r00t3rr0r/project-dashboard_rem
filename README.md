@@ -376,6 +376,34 @@ Auch lange Beschreibungen, Aufgabenlisten und Unicode-Texte werden ohne Abschnei
 
 Die Datei enthält den vollständigen Dateibaum, den Commit und Hinweise auf nicht belegte Informationen. Gelesen werden nur ausgewählte Wissens- und Konfigurationsdateien: README, Manifeste wie `package.json`, Build-/Deploy-Dateien, CI-Workflows, Dokumentation sowie `.env.example` nur mit Schlüsselnamen. Werte von Secret-Schlüsseln werden vor dem Senden maskiert. Daraus und aus Dateibaum und Projektdaten entsteht je Wissensaufbau-Bereich 2–7 ein Abschnitt `## <Bereichstitel>` mit belegten Fakten, den der Wissensaufbau direkt diesem Bereich zuordnet. **Übrige Dateiinhalte werden nicht gelesen oder analysiert**: Implementierungsdetails können daher nicht vollständig belegt werden und müssen am Quellcode überprüft werden. Eine fehlgeschlagene oder weiterhin abgeschnittene Erstellung ersetzt die bisherige Datei nicht. Der angemeldete Storage-Server speichert das Ergebnis unter `data/project-knowledge/`.
 
+### KI-Entwicklung (Projekte mit KI weiterentwickeln)
+
+Administratoren starten über den Button **KI-Entwicklung** (Projektkarte, Kartenmenü oder KI-Bereich der InfoHub)
+ein Entwicklungsfenster für das Projekt. Ablauf:
+
+1. **Auftrag** – im Klartext beschreiben, was geändert oder ergänzt werden soll; Basis-/Arbeits-Branch, Push,
+   Pull Request, Entwicklungsprotokoll, optionaler Prüfbefehl und KI-Budget einstellen.
+2. **Analyse & Planung** – die KI liest Projektdaten, Projektwissen (Rohdatei und Wissensbereiche), den Dateibaum
+   und relevanten Code einer eigenen Arbeitskopie und erstellt einen Implementierungsplan. Jede Phase zeigt live,
+   welche Dateien und wie viel Kontext verwendet werden.
+3. **Plan prüfen** – Titel, Vorgehen, Ziele, Annahmen, Risiken und Schritte (Dateien, Akzeptanzkriterien,
+   Commit-Nachricht) bearbeiten, umsortieren, ergänzen oder mit KI überarbeiten; Erkenntnisse notieren.
+4. **Umsetzung** – je Schritt: Kontext laden, Code mit KI erzeugen (SEARCH/REPLACE-Blöcke), atomar anwenden,
+   optional prüfen, committen und pushen. Nicht anwendbare Änderungen, fehlgeschlagene Prüfungen und abgeschnittene
+   Antworten werden automatisch korrigiert (einstellbare Versuche). Pausieren, Stoppen, Wiederholen, Überspringen.
+5. **Abschluss** – Kennzahlen, Commits, Branch-Vergleich, Pull Request und Entwicklungsprotokoll
+   (`docs/ki-entwicklung/<datum>-<titel>.md` im Branch).
+
+Das Fenster lässt sich minimieren: Läufe arbeiten im Hintergrund weiter, eine Leiste unten rechts zeigt Phase und
+Fortschritt. Sitzungen (Auftrag, Analyse, Plan, Notizen, vollständiges Protokoll) werden automatisch unter
+`data/dev-sessions/` gespeichert und lassen sich über „Gespeicherte Entwicklungen“ wieder öffnen und fortsetzen.
+Das Protokoll ist nach KI/Git/Dateien/Problemen filterbar, „Verbose“ zeigt vollständige Prompts und KI-Antworten.
+
+Jede Sitzung arbeitet in einem eigenen Klon unter `data/dev-workspaces/<sitzung>`. Commits landen ausschließlich
+im separaten Arbeits-Branch, nie im Basis-Branch. Für Push und Pull Request wird ein GitHub Token benötigt
+(Projekt, Mitarbeiterprofil oder zentraler Token). Prüfbefehle führen KI-generierten Code auf dem Server aus und
+sind deshalb standardmäßig aus; freischalten mit `PROJECT_DASHBOARD_DEV_CHECKS=1`.
+
 ### Projektwissen und Hosting
 
 Auf dem Dashboard und der Projektseite zeigt jede Projektkarte bereits geschlossen Titel, Beschreibung, Planung, Aufgabenübersicht, Ansprechpartner, Fortschritt und Termine samt Wochenkalender sowie gegebenenfalls Branches und GitHub-Matrix. Bei genügend Platz stehen die Termine neben der Projektübersicht, sonst darunter. „Weitere Informationen anzeigen“ öffnet die zugehörigen Funktionen; der Bereich „Projektdetails“ ist zunächst geschlossen und lässt sich separat aufklappen. Das Dashboard bleibt dabei eine Leseansicht, Änderungen erfolgen auf der Projektseite.
@@ -455,6 +483,7 @@ projekt-dashboard/
 |- theme-override.css
 |- THEME-TOKENS-DARK.md
 |- storage_server.py
+|- dev_workspace.py
 |- modules/
 |  |- app.js
 |  |- analytics.js
@@ -468,6 +497,7 @@ projekt-dashboard/
 |  |- labels.js
 |  |- notifications.js
 |  |- projects.js
+|  |- dev-studio.js
 |  |- quicktask.js
 |  |- releases.js
 |  |- search.js

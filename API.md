@@ -330,6 +330,40 @@ Genutzt von „Im Code suchen“ bei den Rückfragen im Wissensaufbau: Die KI le
 die Frage ausschließlich anhand der Fundstellen, mit Pfad:Zeile als Beleg. Die Antwort wird nur als Entwurf in das
 Antwortfeld eingetragen. Abgelehnte Tokens fallen auf den zentralen Token und zuletzt auf anonymen Zugriff zurück.
 
+### KI-Entwicklung (`modules/dev-studio.js`, `dev_workspace.py`)
+
+Alle Endpunkte erfordern eine Admin-Sitzung. Git-Aufrufe erhalten den Token aus `X-GitHub-Token` nur als
+HTTP-Header des jeweiligen Befehls; er wird nie gespeichert. Jede Sitzung (`sessionId`, 8–80 Zeichen
+`[A-Za-z0-9_-]`) hat eine eigene Arbeitskopie unter `data/dev-workspaces/<sessionId>`.
+
+| Methode & Pfad | Body / Query | Zweck |
+|---|---|---|
+| `GET /api/dev/capabilities` | – | `{"checksEnabled":bool,"maxEdits":60}` |
+| `GET /api/dev/sessions?projectId=` | – | Gespeicherte Sitzungen (Zusammenfassungen, neueste zuerst) |
+| `GET /api/dev/session?projectId=&sessionId=` | – | Vollständige Sitzung |
+| `POST /api/dev/session` | `{projectId, session}` | Sitzung speichern (max. 8 MB, `data/dev-sessions/`) |
+| `DELETE /api/dev/session?projectId=&sessionId=` | – | Sitzung und Arbeitskopie löschen (gepushte Branches bleiben) |
+| `GET /api/dev/status?sessionId=` | – | Branch, HEAD, Änderungsstatus und Dateibaum der Arbeitskopie |
+| `POST /api/dev/workspace` | `{sessionId, projectId, owner, repo, baseBranch?, workBranch?}` | Klonen bzw. wiederverwenden; fehlt der Klon, aber der Arbeits-Branch existiert remote, wird er daraus wiederhergestellt (`action`: `cloned`/`reused`/`resumed`) |
+| `POST /api/dev/branch` | `{sessionId, workBranch}` | Arbeits-Branch anlegen/auschecken (muss sich vom Basis-Branch unterscheiden) |
+| `POST /api/dev/files` | `{sessionId, paths[], maxChars}` | Dateien für den KI-Kontext lesen (max. 30, Secrets maskiert, Secret-Dateien übersprungen) |
+| `POST /api/dev/search` | `{sessionId, terms[], maxBytes}` | Codesuche in der Arbeitskopie (wie `repo-search`) |
+| `POST /api/dev/apply` | `{sessionId, edits[]}` | Änderungen anwenden, Antwort mit Diff; 422 mit `results[]`, wenn eine Änderung nicht passt (dann wird nichts geschrieben) |
+| `POST /api/dev/diff` / `POST /api/dev/revert` | `{sessionId}` | Diff der Arbeitskopie / nicht committete Änderungen verwerfen |
+| `POST /api/dev/check` | `{sessionId, command}` | Prüfbefehl per `bash -c` (Timeout 300 s); nur mit `PROJECT_DASHBOARD_DEV_CHECKS=1`, sonst 403 |
+| `POST /api/dev/commit` | `{sessionId, message, authorName?, push?}` | Commit im Arbeits-Branch (optional direkt pushen) |
+| `POST /api/dev/push` | `{sessionId}` | `HEAD` nach `refs/heads/<workBranch>` pushen (kein Force-Push) |
+| `POST /api/dev/pull-request` | `{sessionId, title, body}` | Pull Request `workBranch → baseBranch`; existiert schon einer, wird er zurückgegeben |
+| `POST /api/ai/dev-generate` | `{devPrompt, model?, maxTokens?, contextTokens?, temperature?}` | Ollama-Proxy (Remote-/Tailscale-Betrieb) als NDJSON-Stream `{"type":"delta"|"done"|"error"}`; `num_ctx` 4096–131072 (Standard 32768), Ausgabe bis 16384 Tokens |
+
+Änderungen (`edits[]`): `{"op":"replace","path","search","replace"}` ersetzt genau ein Vorkommen (Fallback:
+zeilenweiser Vergleich ohne Rand-Leerraum bzw. Einrückung; leeres `search` legt eine neue Datei an),
+`{"op":"write","path","content"}` schreibt eine Datei, `{"op":"delete","path"}` löscht sie. Pfade außerhalb des
+Repositories, `.git/`, Abhängigkeitsordner, Symlinks und Secret-Dateien (`.env`, Schlüssel …) werden abgelehnt.
+
+Im Browser läuft die KI über `LocalOllama.generate('/api/ai/dev-studio', {devPrompt, maxTokens, contextTokens})`
+mit Live-Stream für alle Schnittstellen (lokales Ollama, Tailscale-Proxy, Claude, ChatGPT).
+
 ### GitHub-Commits in QuickTask
 
 Im Dialog "Neue Aufgabe" laedt "Neue GitHub-Commits abrufen" alle Seiten der

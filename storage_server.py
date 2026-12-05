@@ -22,6 +22,7 @@ import time
 import urllib.request
 import hosting_monitor
 import repo_search
+import dev_workspace
 import screenshot_capture
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -40,6 +41,8 @@ REPO_CACHE_DIR = os.path.join(ROOT, 'data', 'repo-cache')
 KNOWLEDGE_DRAFT_DIR = os.path.join(ROOT, 'data', 'project-knowledge-drafts')
 MEETINGS_DIR = os.path.join(ROOT, 'data', 'meetings')
 TASK_ATTACHMENT_DIR = os.path.join(ROOT, 'data', 'task-attachments')
+DEV_WORKSPACE_DIR = os.path.join(ROOT, 'data', 'dev-workspaces')
+DEV_SESSIONS_DIR = os.path.join(ROOT, 'data', 'dev-sessions')
 HOST = os.environ.get('PROJECT_DASHBOARD_STORAGE_HOST', '0.0.0.0')
 PORT = int(os.environ.get('PROJECT_DASHBOARD_STORAGE_PORT', '8766'))
 AUTH_COOKIE = 'pd_session'
@@ -76,6 +79,7 @@ def ollama_instance_urls(instance):
 OLLAMA_DEFAULT_MODEL = os.environ.get('OLLAMA_MODEL', 'hf.co/HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4_K_M')
 OLLAMA_AUTOSTART = str(os.environ.get('PROJECT_DASHBOARD_OLLAMA_AUTOSTART', '1')).strip().lower() not in ('0', 'false', 'no')
 ROUTINE_EXECUTION_ENABLED = str(os.environ.get('PROJECT_DASHBOARD_ROUTINE_EXECUTION', '0')).strip().lower() in ('1', 'true', 'yes')
+DEV_CHECKS_ENABLED = str(os.environ.get('PROJECT_DASHBOARD_DEV_CHECKS', '0')).strip().lower() in ('1', 'true', 'yes')
 GITHUB_API_BASE = 'https://api.github.com'
 GITHUB_COMMIT_PATCH_LIMIT = 60000
 TRUSTED_ORIGINS_ENV = str(os.environ.get('PROJECT_DASHBOARD_TRUSTED_ORIGINS', '') or '').strip()
@@ -705,6 +709,9 @@ class StorageHandler(BaseHTTPRequestHandler):
         if parsed.path == '/api/project-knowledge/draft':
             self._handle_project_knowledge_draft_get(parsed)
             return
+        if parsed.path.startswith('/api/dev/'):
+            self._handle_dev_get(parsed)
+            return
         if parsed.path == '/api/hosting/checks':
             try:
                 conn = open_db_connection()
@@ -809,6 +816,12 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == '/api/routines/execute':
             self._handle_routine_execute_post()
+            return
+        if parsed.path == '/api/ai/dev-generate':
+            self._handle_dev_generate_post()
+            return
+        if parsed.path.startswith('/api/dev/'):
+            self._handle_dev_post(parsed.path)
             return
         self.send_response(404)
         self.end_headers()
@@ -2825,6 +2838,9 @@ class StorageHandler(BaseHTTPRequestHandler):
         if parsed.path == '/api/dashboard/updates':
             self._delete_dashboard_updates()
             return
+        if parsed.path == '/api/dev/session':
+            self._handle_dev_session_delete(parsed)
+            return
         self._send_json({'error': 'Nicht gefunden.'}, status=404)
 
     def do_OPTIONS(self):
@@ -3050,6 +3066,146 @@ class StorageHandler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
 
+    # KI-Entwicklung: repository work happens in dev_workspace; the AI runs in the browser or via _handle_dev_generate_post.
+    def _handle_dev_get(self, parsed):
+        if not self._require_admin():
+            return
+        params = parse_qs(parsed.query or '')
+
+        def param(name):
+            return str((params.get(name) or [''])[0]).strip()
+
+        try:
+            if parsed.path == '/api/dev/capabilities':
+                result = {'ok': True, 'checksEnabled': DEV_CHECKS_ENABLED, 'maxEdits': dev_workspace.MAX_EDITS}
+            elif parsed.path == '/api/dev/sessions':
+                result = {'ok': True, 'sessions': dev_workspace.list_sessions(DEV_SESSIONS_DIR, param('projectId'))}
+            elif parsed.path == '/api/dev/session':
+                result = {'ok': True, 'session': dev_workspace.load_session(DEV_SESSIONS_DIR, param('projectId'), param('sessionId'))}
+            elif parsed.path == '/api/dev/status':
+                result = dev_workspace.status(DEV_WORKSPACE_DIR, param('sessionId'))
+            else:
+                self._send_json({'error': 'Nicht gefunden.'}, status=404)
+                return
+        except dev_workspace.DevWorkspaceError as exc:
+            self._send_json({'error': str(exc)}, status=exc.status)
+            return
+        except (OSError, subprocess.SubprocessError) as exc:
+            self._send_json({'error': 'KI-Entwicklung: ' + str(exc)}, status=500)
+            return
+        self._send_json(result)
+
+    def _handle_dev_post(self, path):
+        if not self._require_admin():
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        token = self._read_github_token_header()
+        session_id = payload.get('sessionId')
+        try:
+            if path == '/api/dev/session':
+                result = dev_workspace.save_session(DEV_SESSIONS_DIR, str(payload.get('projectId') or ''), payload.get('session'))
+            elif path == '/api/dev/workspace':
+                result = dev_workspace.prepare(DEV_WORKSPACE_DIR, session_id, str(payload.get('projectId') or ''),
+                                               payload.get('owner'), payload.get('repo'), payload.get('baseBranch') or '',
+                                               payload.get('workBranch') or '', token)
+            elif path == '/api/dev/branch':
+                result = dev_workspace.checkout_work_branch(DEV_WORKSPACE_DIR, session_id, payload.get('workBranch'))
+            elif path == '/api/dev/files':
+                result = dev_workspace.read_files(DEV_WORKSPACE_DIR, session_id, payload.get('paths'), payload.get('maxChars') or 40000)
+            elif path == '/api/dev/search':
+                result = dev_workspace.search(DEV_WORKSPACE_DIR, session_id, payload.get('terms'), payload.get('maxBytes') or 24000)
+            elif path == '/api/dev/apply':
+                result = dev_workspace.apply_edits(DEV_WORKSPACE_DIR, session_id, payload.get('edits'))
+            elif path == '/api/dev/diff':
+                result = dict(dev_workspace.diff(DEV_WORKSPACE_DIR, session_id), ok=True)
+            elif path == '/api/dev/revert':
+                result = dev_workspace.revert(DEV_WORKSPACE_DIR, session_id)
+            elif path == '/api/dev/check':
+                if not DEV_CHECKS_ENABLED:
+                    self._send_json({'error': 'Pruefbefehle sind deaktiviert. Setze PROJECT_DASHBOARD_DEV_CHECKS=1 nach eigener Pruefung.'}, status=403)
+                    return
+                result = dev_workspace.run_check(DEV_WORKSPACE_DIR, session_id, payload.get('command'))
+                result['ok'] = True
+                result['passed'] = result['exitCode'] == 0
+            elif path == '/api/dev/commit':
+                result = dev_workspace.commit(DEV_WORKSPACE_DIR, session_id, payload.get('message'), payload.get('authorName') or '')
+                if payload.get('push') is True:
+                    result['push'] = dev_workspace.push(DEV_WORKSPACE_DIR, session_id, token)
+            elif path == '/api/dev/push':
+                result = dev_workspace.push(DEV_WORKSPACE_DIR, session_id, token)
+            elif path == '/api/dev/pull-request':
+                result = dev_workspace.create_pull_request(DEV_WORKSPACE_DIR, session_id, payload.get('title'), payload.get('body'), token)
+            else:
+                self._send_json({'error': 'Nicht gefunden.'}, status=404)
+                return
+        except dev_workspace.DevWorkspaceError as exc:
+            self._send_json({'error': str(exc)}, status=exc.status)
+            return
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+            print('[DevStudio] ' + path + ': ' + str(exc))
+            self._send_json({'error': 'KI-Entwicklung: ' + str(exc)}, status=500)
+            return
+        self._send_json(result, status=200 if result.get('ok', True) else 422)
+
+    def _handle_dev_session_delete(self, parsed):
+        if not self._require_admin():
+            return
+        params = parse_qs(parsed.query or '')
+        try:
+            result = dev_workspace.delete_session(DEV_SESSIONS_DIR, DEV_WORKSPACE_DIR,
+                                                  str((params.get('projectId') or [''])[0]).strip(),
+                                                  str((params.get('sessionId') or [''])[0]).strip())
+        except dev_workspace.DevWorkspaceError as exc:
+            self._send_json({'error': str(exc)}, status=exc.status)
+            return
+        self._send_json(result)
+
+    def _handle_dev_generate_post(self):
+        if not self._require_admin():
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        prompt = str(payload.get('devPrompt') or '').strip()
+        model = str(payload.get('model') or OLLAMA_DEFAULT_MODEL).strip() or OLLAMA_DEFAULT_MODEL
+        if not prompt or len(prompt) > 600000:
+            self._send_json({'error': 'Prompt fehlt oder ist zu gross.'}, status=400)
+            return
+        try:
+            max_tokens = max(200, min(16384, int(payload.get('maxTokens') or 8192)))
+            context_tokens = max(4096, min(131072, int(payload.get('contextTokens') or 32768)))
+            temperature = max(0.0, min(1.0, float(payload.get('temperature', 0.2))))
+        except (TypeError, ValueError):
+            self._send_json({'error': 'Ungueltige Modellparameter.'}, status=400)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.send_header('Connection', 'close')
+        self._apply_security_headers()
+        self.end_headers()
+        self.close_connection = True
+
+        def send_chunk(item):
+            self.wfile.write((json.dumps(item, ensure_ascii=False) + '\n').encode('utf-8'))
+            self.wfile.flush()
+
+        try:
+            self._call_ollama(model, prompt, temperature=temperature, max_tokens=max_tokens, require_complete=True,
+                              num_ctx=context_tokens, predict_cap=16384,
+                              on_chunk=lambda text: send_chunk({'type': 'delta', 'text': text}))
+            send_chunk({'type': 'done', 'model': model})
+        except RuntimeError as exc:
+            message = str(exc)
+            send_chunk({'type': 'error', 'error': message, 'code': 'AI_OUTPUT_TRUNCATED' if 'abgeschnitten' in message else ''})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _proxy_github_json(self, endpoint, token=''):
         headers = {
             'Accept': 'application/vnd.github+json',
@@ -3142,21 +3298,22 @@ class StorageHandler(BaseHTTPRequestHandler):
             with OLLAMA_ACTIVE_LOCK:
                 OLLAMA_ACTIVE_REQUESTS[instance] = max(0, OLLAMA_ACTIVE_REQUESTS.get(instance, 0) - 1)
 
-    def _generate_ollama(self, model, prompt, temperature=0.2, max_tokens=1400, response_format=None, require_complete=False, on_chunk=None):
+    def _generate_ollama(self, model, prompt, temperature=0.2, max_tokens=1400, response_format=None, require_complete=False, on_chunk=None,
+                         num_ctx=None, predict_cap=6000):
         payload = {
             'model': model,
             'prompt': prompt,
             'stream': True,
             'options': {
                 'temperature': max(0.0, min(1.0, float(temperature))),
-                'num_predict': max(200, min(6000, int(max_tokens)))
+                'num_predict': max(200, min(predict_cap, int(max_tokens)))
             }
         }
         if response_format:
             payload['format'] = response_format
         if require_complete:
             payload['truncate'] = False
-            payload['options']['num_ctx'] = 8192
+            payload['options']['num_ctx'] = num_ctx or 8192
             if on_chunk:
                 payload['think'] = False
         data = json.dumps(payload).encode('utf-8')
