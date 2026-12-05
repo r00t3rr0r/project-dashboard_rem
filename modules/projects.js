@@ -530,6 +530,76 @@ function loadProjectScrollState(projectId, sectionName) {
   }
 }
 
+// === Scroll-Position und Bereichsauswahl speichern (Schritt 2/5) ===
+
+/**
+ * Initialisiert das Speichern der Scroll-Position und Bereichsauswahl für Projektseiten.
+ * Wird beim Rendern der Projekt-Detailansicht aufgerufen.
+ * @param {string} projectId
+ * @param {string} sectionName
+ * @param {function} [getActiveTabFn] - Funktion, die den aktuellen Tab-Namen zurückgibt
+ */
+function setupProjectScrollStateSaving(projectId, sectionName, getActiveTabFn) {
+  if (!projectId || !sectionName) return;
+
+  // Debounce für Scroll-Events
+  var debounceTimeout = null;
+  var lastScrollY = window.scrollY || 0;
+  var lastActiveTab = (typeof getActiveTabFn === 'function') ? getActiveTabFn() : '';
+
+  function saveStateDebounced() {
+    var currentY = window.scrollY || 0;
+    var currentTab = (typeof getActiveTabFn === 'function') ? getActiveTabFn() : '';
+    // Nur speichern, wenn sich etwas geändert hat
+    if (currentY !== lastScrollY || currentTab !== lastActiveTab) {
+      lastScrollY = currentY;
+      lastActiveTab = currentTab;
+      saveProjectScrollState(projectId, sectionName, {
+        scrollY: currentY,
+        activeTab: currentTab
+      });
+    }
+  }
+
+  function onScroll() {
+    if (debounceTimeout) clearTimeout(debounceTimeout);
+    debounceTimeout = setTimeout(saveStateDebounced, 120);
+  }
+
+  window.addEventListener('scroll', onScroll, {passive:true});
+
+  // Bereichs-/Tab-Wechsel: z.B. Klick auf Tab, Bereichsauswahl etc.
+  // Annahme: Bereichs-Tabs haben ein gemeinsames Attribut oder Klasse, z.B. data-project-tab
+  // und getActiveTabFn liefert den aktuellen Tab-Namen
+  var tabContainer = document.querySelector('[data-project-tabs]');
+  if (tabContainer) {
+    tabContainer.addEventListener('click', function (e) {
+      // Nach kurzem Delay speichern, damit der Tab-Wechsel im DOM reflektiert ist
+      setTimeout(saveStateDebounced, 50);
+    }, true);
+  }
+
+  // Optional: Externen Hook zurückgeben, um bei expliziten Bereichswechseln zu speichern
+  return {
+    saveNow: saveStateDebounced
+  };
+}
+
+// === Integration: Automatisches Setup beim Rendern eines Projekts ===
+// (Diese Integration wird im nächsten Schritt weiter ausgebaut.)
+// Beispiel für Verwendung im Render-Code eines Bereichs:
+/*
+setupProjectScrollStateSaving(
+  projectId,
+  sectionName,
+  function() {
+    // Liefert den Namen des aktiven Bereichs/Tabs, z.B. aus DOM oder State
+    var active = document.querySelector('.project-tab.active[data-tab-name]');
+    return active ? active.getAttribute('data-tab-name') : '';
+  }
+);
+*/
+
 function readJsonFromLocalStorage(key,fallback){
   var raw=safeReadLocalStorage(key);
   if(!raw)return fallback;
