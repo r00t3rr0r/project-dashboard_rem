@@ -4,7 +4,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const {test} = require('node:test');
 
-function harness(projects, tasks, events = []) {
+function harness(projects, tasks, events = [], storage = new Map()) {
   const list = {
     html: '',
     details: [],
@@ -31,7 +31,10 @@ function harness(projects, tasks, events = []) {
   };
   const window = {
     location: {origin: 'http://localhost'},
-    localStorage: {getItem() { return null; }},
+    localStorage: {
+      getItem(key) { return storage.has(key) ? storage.get(key) : null; },
+      setItem(key, value) { storage.set(key, String(value)); }
+    },
     CalendarModule: {getTimelineEventMeta: () => ({color: 'var(--accent-blue)'})},
     DataLayer: {
       getProjects: () => projects, getTasks: () => tasks, getEvents: () => [],
@@ -41,9 +44,9 @@ function harness(projects, tasks, events = []) {
     }
   };
   const source = fs.readFileSync(path.join(__dirname, '../modules/projects.js'), 'utf8')
-    .replace('var projectPageWasActive=false;', 'window.renderProjectListTest=renderProjectList;\nvar projectPageWasActive=false;');
+    .replace('var projectPageWasActive=false;', 'window.renderProjectListTest=renderProjectList;\nwindow.projectScrollTest={save:saveProjectScrollState,load:loadProjectScrollState};\nvar projectPageWasActive=false;');
   vm.runInNewContext(source, {window, document, console, URL, Date});
-  return {list, render: window.renderProjectListTest};
+  return {list, render: window.renderProjectListTest, scrollState: window.projectScrollTest};
 }
 
 test('compact cards show project-specific status and task, with detail sections collapsed by default', () => {
@@ -69,6 +72,22 @@ test('rerender preserves the nested disclosure of each project independently', (
   h.render();
   assert.equal(h.list.details.find(d => d.key === 'project-last-commits-one').open, true);
   assert.equal(h.list.details.find(d => d.key === 'project-last-commits-two').open, false);
+});
+
+test('project scroll sections persist independently and restore their selected tab', () => {
+  const storage = new Map();
+  const h = harness([{id: 'one', title: 'Alpha'}, {id: 'two', title: 'Beta'}], [], [], storage);
+  h.scrollState.save('one', 'details', {scrollY: 420, activeTab: 'tasks'});
+  h.render();
+
+  const cards = h.list.html.split('<article class="project-card').slice(1);
+  assert.match(cards[0], /id="details-tab-one-tasks" aria-controls="details-panel-one-tasks" aria-selected="true" data-action="infohub-tab"/);
+  assert.match(cards[0], /id="details-panel-one-tasks"[^>]*data-infohub-panel="tasks"/);
+  assert.match(cards[0], /id="details-tab-one-overview" aria-controls="details-panel-one-overview" aria-selected="false"/);
+  assert.match(cards[1], /id="details-tab-two-overview" aria-controls="details-panel-two-overview" aria-selected="true"/);
+  assert.equal(h.scrollState.load('one', 'details').scrollY, 420);
+  assert.equal(h.scrollState.load('two', 'details'), null);
+  assert.equal(h.scrollState.load('one', 'wissen'), null);
 });
 
 test('collapsed project exposes the title, description, task summary, contact, progress and GitHub matrix', () => {
