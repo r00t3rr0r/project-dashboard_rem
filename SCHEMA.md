@@ -114,9 +114,11 @@ Alle folgenden Schlüssel speichern **JSON-encoded Arrays** (`[]`). Der Default-
 | `schedule`    | `object`   | Terminlogik: `mode`, `deadline`, `fixedAt`, `rangeStart`, `rangeEnd` |
 | `githubCommitImport` | `object` | GitHub-Import mit `repository`, `since`, `until`, `shas` und optional `commits` fuer rueckwirkende Kalendereintraege |
 | `timeTracking` | `object`  | Arbeitszeit/Pausenstatus: `totalMinutes`, `activeStartedAt`, `inProgressConfirmedAt`, `isPaused`, `pausedAt`, `pauseReasonPending`, `lastPauseReason`, `minutesByDate`, `pauseHistory` |
-| `subtasks`    | `object[]` | Liste der Teilaufgaben (`id`, `title`, `completed`, `createdAt`) |
+| `subtasks`    | `object[]` | Liste der Teilaufgaben (`id`, `title`, `completed`, `createdAt`); von der KI-Entwicklung gepflegte Einträge (auch in `attachments`/`notes`) tragen `devKey` |
 | `notes`       | `object[]` | Hinweise/Notizen zur Aufgabe (`id`, `text`, `createdAt`) |
 | `attachments` | `object[]` | Dateien/Links (`id`, `name`, `url`, `type`, `size`, `addedAt`); Alt-Dateien koennen `dataUrl` enthalten |
+| `devSessionId` | `string` | Optional: Sitzung der KI-Entwicklung, die diese Aufgabe pflegt (`modules/dev-studio.js`) |
+| `devStatus` / `devStatusDetail` | `string` | Optional: Status der KI-Entwicklung (`planning`, `planned`, `executing`, `paused`, `failed`, `completed` …) und Kurzhinweis für das Dashboard |
 | `createdAt`   | `string`   | ISO-8601 Timestamp                            |
 | `updatedAt`   | `string`   | ISO-8601 Timestamp                            |
 | `completedAt` | `string`   | ISO-8601 Abschlusszeitpunkt; wird beim Wiederöffnen geleert |

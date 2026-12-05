@@ -98,7 +98,7 @@ function slugify(text){
 }
 function defaultWorkBranch(session){
   var date=new Date().toISOString().slice(0,10).replace(/-/g,'');
-  return 'ki/'+date+'-'+slugify(session.title||session.request);
+  return 'ki/'+date+'-'+slugify(session.title||session.request)+'-'+String(session.id||'').slice(-5).toLowerCase();
 }
 function stripThink(text){
   return String(text||'').replace(/<think>[\s\S]*?<\/think>\s*/gi,'').replace(/^[\s\S]*?<\/think>\s*/i,'');
@@ -701,14 +701,49 @@ function startRunner(session,kind){
   var runner={kind:kind,controller:typeof AbortController!=='undefined'?new AbortController():null,pauseRequested:false,startedAt:Date.now()};
   runners[session.id]=runner;
   if(typeof document!=='undefined'&&!clockTimer)clockTimer=setInterval(tickClock,1000);
+  if(kind!=='ai'&&typeof setInterval==='function'&&typeof document!=='undefined'){
+    runner.publishTimer=setInterval(function(){publishRun(session,false);},RUN_PUBLISH_MS);
+  }
   renderDock();
   return runner;
 }
 
 function endRunner(session){
+  var runner=runners[session.id];
+  if(runner&&runner.publishTimer){clearInterval(runner.publishTimer);publishRun(session,true);}
   delete runners[session.id];
   if(session.live)session.live.done=true;
   renderDock();
+}
+
+/* ---------- live run status for the dashboard ---------- */
+
+var RUN_PUBLISH_MS=2500;
+
+function runSnapshot(session){
+  var runner=runners[session.id];
+  var progress=computeProgress(session);
+  var planning=session.status==='planning';
+  var steps=planning?session.phases.map(function(phase){
+    return {title:phase.title,status:phase.status==='active'?'running':phase.status==='error'?'failed':phase.status,detail:phase.detail||''};
+  }):(session.plan?session.plan.steps.map(function(step){
+    var active=(step.phases||[]).find(function(phase){return phase.status==='active';});
+    return {title:step.title,status:step.status,detail:step.commit?step.commit.sha.slice(0,7)+(step.diff?' · +'+step.diff.added+'/−'+step.diff.removed:''):(step.status==='running'&&active?active.title+(active.detail?': '+active.detail:''):(step.lastError||''))};
+  }):[]);
+  return {
+    sessionId:session.id,taskId:session.taskId||'',projectId:session.projectId,title:session.plan&&session.plan.title||session.title||'KI-Entwicklung',
+    kind:planning?'planning':'execution',status:session.status,percent:progress.percent,label:progress.label,
+    elapsedSeconds:runner?Math.round((Date.now()-runner.startedAt)/1000):0,
+    branch:session.settings.workBranch,repo:session.repo?session.repo.owner+'/'+session.repo.repo:'',
+    steps:steps.slice(0,25),
+    logs:session.log.filter(function(entry){return entry.level!=='debug';}).slice(-5).map(function(entry){return {t:entry.t,level:entry.level,msg:clip(entry.msg,280)};}),
+    live:session.live&&!session.live.done?{purpose:session.live.purpose,chars:session.live.chars||0}:null
+  };
+}
+
+function publishRun(session,finished){
+  var body=finished?{sessionId:session.id,finished:true}:runSnapshot(session);
+  Promise.resolve().then(function(){return api('POST','/api/dev/run',body);}).catch(function(){});
 }
 
 function isAbort(error){return !!error&&(error.name==='AbortError'||/abort/i.test(String(error.message||'')));}
@@ -843,6 +878,8 @@ async function runPlanning(session){
   session.phases=PLANNING_PHASES.map(function(phase){return {id:phase.id,title:phase.title,icon:phase.icon,status:'pending'};});
   ui.stageView='';
   log(session,'info','Planung','Analyse & Planung gestartet für „'+session.title+'“ mit '+providerLabel()+'.');
+  syncTask(session);
+  publishRun(session,false);
   render();
   try{
     await runPhase(session,'project',async function(phase){
@@ -951,6 +988,7 @@ async function runPlanning(session){
   }finally{
     endRunner(session);
     updateProgress(session);
+    syncTask(session);
     scheduleSave(session,true);
     render();
   }
@@ -978,7 +1016,7 @@ async function revisePlan(session,instruction){
   }catch(error){
     if(!isAbort(error)){log(session,'error','Plan überarbeiten',error.message);toast('Überarbeitung fehlgeschlagen: '+error.message,true);}
   }finally{
-    endRunner(session);scheduleSave(session,true);render();
+    endRunner(session);syncTask(session);scheduleSave(session,true);render();
   }
 }
 
@@ -997,7 +1035,7 @@ async function reviseStep(session,stepId,instruction){
   }catch(error){
     if(!isAbort(error)){log(session,'error','Schritt überarbeiten',error.message);toast('Überarbeitung fehlgeschlagen: '+error.message,true);}
   }finally{
-    endRunner(session);scheduleSave(session,true);render();
+    endRunner(session);syncTask(session);scheduleSave(session,true);render();
   }
 }
 
@@ -1139,6 +1177,12 @@ async function executeStep(session,step){
       });
       setStepPhase(session,step,'generate','done',parsed.edits.length+' Änderungen in '+touched.length+' Dateien');
       setStepPhase(session,step,'apply','active','Änderungen werden geprüft und geschrieben …');
+      // Whole-file rewrites are only allowed for files the AI saw completely and unmasked.
+      parsed.edits.forEach(function(edit){
+        if(edit.op!=='write')return;
+        var seen=context.files.find(function(file){return file.path===edit.path;});
+        if(seen&&!seen.truncated&&!seen.masked)edit.overwrite=true;
+      });
       var result=await api('POST','/api/dev/apply',{sessionId:session.id,edits:parsed.edits},{allowFail:true});
       if(!result.ok){
         var failures=(result.results||[]).filter(function(item){return !item.ok;});
@@ -1150,6 +1194,13 @@ async function executeStep(session,step){
         log(session,'warn',label,'Korrekturversuch '+attempt+'/'+maxRepair+': aktuelle Dateiinhalte werden erneut geladen.');
         context=await loadStepContext(session,step,failures.map(function(item){return item.path;}).filter(Boolean));
         continue;
+      }
+      if(!(result.files||[]).length){
+        step.status='skipped';step.finishedAt=Date.now();
+        step.summary='Keine effektiven Änderungen – der Stand entspricht bereits dem Ziel dieses Schritts.';
+        step.phases.forEach(function(phase){if(phase.status==='pending'||phase.status==='active')phase.status='skipped';});
+        log(session,'warn',label,'Die Änderungen der KI ergeben keinen Unterschied zum aktuellen Stand – Schritt wird ohne Commit abgeschlossen.');
+        return;
       }
       step.diff={files:result.files||[],added:result.added||0,removed:result.removed||0,patch:clip(result.patch,80000),patchTruncated:!!result.patchTruncated};
       log(session,'git',label,'Änderungen angewendet: +'+step.diff.added+' / −'+step.diff.removed+' Zeilen in '+step.diff.files.length+' Dateien ('+step.diff.files.map(function(file){return file.path;}).join(', ')+').',result.patch);
@@ -1211,6 +1262,7 @@ async function executeStep(session,step){
   }finally{
     session.execution.currentStepId='';
     updateProgress(session);
+    syncTask(session);
     scheduleSave(session,true);
     render();
   }
@@ -1323,7 +1375,7 @@ async function retryPullRequest(session){
     log(session,'error','Abschluss','Pull Request fehlgeschlagen: '+error.message);
     toast('Pull Request fehlgeschlagen: '+error.message,true);
   }finally{
-    endRunner(session);scheduleSave(session,true);render();
+    endRunner(session);syncTask(session);scheduleSave(session,true);render();
   }
 }
 
@@ -1347,6 +1399,8 @@ async function runExecution(session){
   var open=session.plan.steps.filter(function(step){return step.status!=='done'&&step.status!=='skipped';}).length;
   log(session,'info','Umsetzung',(resumed?'Umsetzung fortgesetzt':'Umsetzung gestartet')+': '+open+' offene Schritte auf Branch '+session.settings.workBranch+(checksActive(session)?' · Prüfbefehl: '+session.settings.checkCommand:'')+'.');
   if(session.settings.checkCommand.trim()&&!checksActive(session))log(session,'warn','Umsetzung','Prüfbefehle sind auf dem Server deaktiviert (PROJECT_DASHBOARD_DEV_CHECKS=1) – Schritte werden ohne Prüfung committet.');
+  syncTask(session);
+  publishRun(session,false);
   render();
   try{
     var data=await prepareWorkspace(session,null);
@@ -1383,9 +1437,191 @@ async function runExecution(session){
   }finally{
     endRunner(session);
     updateProgress(session);
+    syncTask(session);
     scheduleSave(session,true);
     render();
   }
+}
+
+/* ---------- linked task ---------- */
+
+// Every development owns one task: description, labels, effort, links and notes are kept current, and the plan steps
+// become subtasks, so the Kanban board and the dashboard's "Projekt-Fortschritt" show the process like any other task.
+var TASK_LABELS={feature:'Feature',fix:'Bugfix',refactor:'Refactoring',test:'Tests',docs:'Dokumentation',config:'Konfiguration',chore:'Wartung'};
+var TASK_LABEL_COLORS={'KI-Entwicklung':'#9b59b6',Feature:'#4a9eff',Bugfix:'#e74c3c',Refactoring:'#22b8cf',Tests:'#2ecc71',Dokumentation:'#f1c40f',Konfiguration:'#95a5a6',Wartung:'#7f8c8d'};
+var taskSyncTimers={};
+
+function ensureLabelId(name){
+  var data=window.DataLayer;
+  if(!data||typeof data.getLabels!=='function')return '';
+  var existing=(data.getLabels()||[]).find(function(label){return label&&String(label.name||'').toLowerCase()===name.toLowerCase();});
+  if(existing)return existing.id;
+  if(typeof data.createLabel!=='function')return '';
+  return data.createLabel({name:name,color:TASK_LABEL_COLORS[name]||'#4a9eff'}).id;
+}
+
+// Once the implementation started, the task stays active until completion, so paused or failed runs remain visible.
+function taskStatusFor(session){
+  if(session.status==='planning'||session.status==='executing'||session.status==='paused'||session.status==='failed')return 'in-progress';
+  if(session.status==='completed')return session.execution&&session.execution.pullRequest&&session.execution.pullRequest.url?'review':'done';
+  return 'todo';
+}
+
+function taskStatusDetail(session){
+  var failed=session.plan&&session.plan.steps.find(function(step){return step.status==='failed';});
+  if(failed)return clip('Schritt „'+failed.title+'“: '+(failed.lastError||'fehlgeschlagen'),240);
+  var done=session.plan?session.plan.steps.filter(function(step){return step.status==='done'||step.status==='skipped';}).length:0;
+  return session.plan?done+' von '+session.plan.steps.length+' Schritten umgesetzt':'';
+}
+
+function importantFiles(session){
+  var files=[];
+  (session.plan?session.plan.steps:[]).forEach(function(step){
+    (step.diff&&step.diff.files?step.diff.files.map(function(file){return file.path;}):step.files).forEach(function(path){if(files.indexOf(path)===-1)files.push(path);});
+  });
+  if(!files.length)(session.analysis.relevantFiles||[]).forEach(function(path){if(files.indexOf(path)===-1)files.push(path);});
+  return files.slice(0,25);
+}
+
+function buildTaskDescription(session){
+  var plan=session.plan,a=session.analysis||{};
+  var lines=['KI-Entwicklung (Sitzung '+session.id+')','','Auftrag:',session.request];
+  if(a.understanding)lines.push('','Analyse:',a.understanding);
+  if(plan&&plan.summary)lines.push('','Vorgehen:',plan.summary);
+  if(session.repo)lines.push('','Repository: '+session.repo.owner+'/'+session.repo.repo+' · Branch: '+session.settings.workBranch+' (Basis: '+session.settings.baseBranch+')');
+  var files=importantFiles(session);
+  if(files.length)lines.push('','Wichtige Dateien:',files.map(function(path){return '- '+path;}).join('\n'));
+  if(plan&&plan.risks.length)lines.push('','Hinweise / Risiken:',plan.risks.map(function(item){return '- '+item;}).join('\n'));
+  return lines.join('\n').slice(0,12000);
+}
+
+function buildTaskSubtasks(session,previous){
+  var byKey={};
+  (previous||[]).forEach(function(subtask){if(subtask&&subtask.devKey)byKey[subtask.devKey]=subtask;});
+  function subtask(key,title,completed){
+    var existing=byKey[key];
+    var item=existing?Object.assign({},existing):{id:(window.DataLayer&&window.DataLayer.generateId?window.DataLayer.generateId():uid()),devKey:key,createdAt:nowIso()};
+    item.title=title.slice(0,240);
+    if(completed&&!item.completed)item.completedAt=nowIso();
+    item.completed=!!completed;
+    return item;
+  }
+  var planned=!!session.plan;
+  var list=[subtask('planning','Analyse & Planung: Projektwissen, Code und Implementierungsplan',planned)];
+  (planned?session.plan.steps:[]).forEach(function(step,index){
+    var files=(step.diff&&step.diff.files.length?step.diff.files.map(function(file){return file.path;}):step.files).slice(0,4);
+    var suffix=step.status==='skipped'?' (übersprungen)':step.status==='failed'?' (fehlgeschlagen)':'';
+    list.push(subtask(step.id,'Schritt '+(index+1)+': '+step.title+(files.length?' – '+files.join(', '):'')+(step.commit?' · '+step.commit.sha.slice(0,7):'')+suffix,step.status==='done'||step.status==='skipped'));
+  });
+  if(planned)list.push(subtask('finalize','Abschluss: Entwicklungsprotokoll'+(session.settings.createPullRequest?' & Pull Request':'')+' · Review',session.status==='completed'));
+  return list;
+}
+
+function buildTaskLinks(session,previous){
+  var own=[],exec=session.execution||{};
+  function link(key,name,url){if(url)own.push({id:'dev-'+key+'-'+session.id.slice(-8),devKey:key,type:'link',name:name,url:url,addedAt:nowIso()});}
+  if(session.repo){
+    link('branch','Branch '+session.settings.workBranch,branchUrl(session,session.settings.workBranch));
+    if(exec.commits&&exec.commits.length)link('compare','Änderungen gegenüber '+session.settings.baseBranch,compareUrl(session));
+  }
+  if(exec.pullRequest&&exec.pullRequest.url)link('pr','Pull Request #'+exec.pullRequest.number,exec.pullRequest.url);
+  if(exec.docsCommit)link('docs','Entwicklungsprotokoll '+exec.docsCommit.path,exec.docsCommit.url);
+  (session.plan?session.plan.steps:[]).forEach(function(step,index){
+    if(step.commit)link('commit-'+step.id,'Commit '+step.commit.sha.slice(0,7)+' – Schritt '+(index+1)+': '+step.commitMessage,step.commit.url);
+  });
+  var foreign=(previous||[]).filter(function(item){return item&&!item.devKey;});
+  var previousByKey={};
+  (previous||[]).forEach(function(item){if(item&&item.devKey)previousByKey[item.devKey]=item;});
+  own.forEach(function(item){if(previousByKey[item.devKey])item.addedAt=previousByKey[item.devKey].addedAt||item.addedAt;});
+  return foreign.concat(own);
+}
+
+function buildTaskNotes(session,previous){
+  var notes=(previous||[]).slice();
+  var known={};
+  notes.forEach(function(note){if(note&&note.devKey)known[note.devKey]=note;});
+  function add(key,text){
+    if(!text)return;
+    if(known[key]){known[key].text=text;return;}
+    var note={id:'dev-note-'+key+'-'+session.id.slice(-8),devKey:key,text:text,createdAt:nowIso()};
+    known[key]=note;notes.push(note);
+  }
+  var plan=session.plan,exec=session.execution;
+  if(plan)add('plan','Plan erstellt: '+plan.steps.length+' Schritte'+(plan.model?' (Modell '+plan.model+')':'')+'. Arbeits-Branch '+session.settings.workBranch+'.'+(plan.assumptions.length?' Annahmen: '+plan.assumptions.join('; '):''));
+  if(session.status==='plan-failed')add('plan-failed','Planung fehlgeschlagen – siehe Protokoll der KI-Entwicklung.');
+  (plan?plan.steps:[]).forEach(function(step,index){
+    if(step.lastError&&step.status==='failed')add('fail-'+step.id+'-'+(step.attempts||0),'Schritt '+(index+1)+' fehlgeschlagen (Versuch '+(step.attempts||1)+'): '+step.lastError);
+  });
+  if(exec&&exec.pushPending)add('push-pending','Push ausstehend – Commits liegen noch nicht vollständig auf GitHub.');
+  if(exec&&exec.pullRequestError)add('pr-error','Pull Request konnte nicht erstellt werden: '+exec.pullRequestError);
+  if(session.status==='completed')add('completed','Entwicklung abgeschlossen: '+(exec&&exec.commits?exec.commits.length:0)+' Commits'+(exec&&exec.pullRequest&&exec.pullRequest.url?', Pull Request '+exec.pullRequest.url:'')+'.');
+  if(session.notes.trim())add('insights','Erkenntnisse: '+session.notes.trim());
+  return notes;
+}
+
+function taskEffortHours(session){
+  if(!session.plan)return 1;
+  var minutes=session.plan.steps.reduce(function(sum,step){return sum+(step.estimateMinutes||30);},0)+30;
+  return Math.max(0.5,Math.round(minutes/60*4)/4);
+}
+
+function syncTask(session){
+  clearTimeout(taskSyncTimers[session.id]);
+  var data=window.DataLayer;
+  if(!data||typeof data.createTask!=='function'||!session.request.trim())return null;
+  try{
+    var existing=session.taskId&&typeof data.getTaskById==='function'?data.getTaskById(session.taskId):null;
+    var labels=['KI-Entwicklung'];
+    (session.plan?session.plan.steps:[]).forEach(function(step){var name=TASK_LABELS[step.type];if(name&&labels.indexOf(name)===-1)labels.push(name);});
+    var labelIds=labels.map(ensureLabelId).filter(Boolean);
+    var user=currentUser();
+    var fields={
+      title:('KI-Entwicklung: '+(session.plan&&session.plan.title||session.title||clip(session.request,80))).slice(0,200),
+      description:buildTaskDescription(session),
+      status:taskStatusFor(session),
+      effortHours:taskEffortHours(session),
+      devSessionId:session.id,
+      devStatus:session.status,
+      devStatusDetail:taskStatusDetail(session)
+    };
+    if(!existing){
+      var created=data.createTask(Object.assign(fields,{
+        projectId:session.projectId,projectIds:[session.projectId],priority:'medium',
+        assigneeIds:user&&user.id?[String(user.id)]:[],labels:labelIds,
+        subtasks:buildTaskSubtasks(session,[]),attachments:buildTaskLinks(session,[]),notes:buildTaskNotes(session,[])
+      }));
+      session.taskId=created&&created.id||'';
+      if(session.taskId)log(session,'info','Aufgabe','Aufgabe „'+fields.title+'“ angelegt – Fortschritt erscheint auf dem Board und im Dashboard.');
+      return created;
+    }
+    var next=Object.assign({},existing,fields);
+    next.labels=(Array.isArray(existing.labels)?existing.labels:[]).concat(labelIds.filter(function(id){return (existing.labels||[]).indexOf(id)===-1;}));
+    next.subtasks=buildTaskSubtasks(session,existing.subtasks);
+    next.attachments=buildTaskLinks(session,existing.attachments);
+    next.notes=buildTaskNotes(session,existing.notes);
+    var keys=['title','description','status','effortHours','labels','subtasks','attachments','notes','devStatus','devStatusDetail'];
+    if(JSON.stringify(keys.map(function(key){return existing[key];}))===JSON.stringify(keys.map(function(key){return next[key];})))return existing;
+    data.updateTask(next);
+    return next;
+  }catch(error){
+    log(session,'warn','Aufgabe','Aufgabe konnte nicht aktualisiert werden: '+error.message);
+    return null;
+  }
+}
+
+// Coalesces edits so typing in the plan does not write the task store on every keystroke.
+function syncTaskSoon(session,delay){
+  if(!session.taskId)return;
+  clearTimeout(taskSyncTimers[session.id]);
+  taskSyncTimers[session.id]=setTimeout(function(){syncTask(session);scheduleSave(session);},delay===undefined?4000:delay);
+}
+
+function openTask(session){
+  if(!session.taskId)return;
+  if(window.KanbanBoard&&typeof window.KanbanBoard.openTaskDetail==='function'){
+    ui.minimized=true;render();
+    window.KanbanBoard.openTaskDetail(session.taskId);
+  }else toast('Die Aufgabe ist im Aufgabenboard zu finden: '+((window.DataLayer.getTaskById(session.taskId)||{}).title||''));
 }
 
 /* ---------- progress ---------- */
@@ -1529,6 +1765,7 @@ function renderHeader(session){
     +'<div class="ds-header-actions">'
     +iconButton('list','history','Gespeicherte Entwicklungen')
     +iconButton('new','add','Neue Entwicklung')
+    +(session&&ui.view!=='list'&&session.taskId?iconButton('open-task','task_alt','Verknüpfte Aufgabe öffnen'):'')
     +(session&&ui.view!=='list'?iconButton('save','save','Sitzung speichern')+iconButton('download-log','download','Protokoll herunterladen'):'')
     +iconButton('minimize','minimize','Minimieren – läuft im Hintergrund weiter')
     +iconButton('maximize',ui.maximized?'close_fullscreen':'open_in_full',ui.maximized?'Verkleinern':'Maximieren')
@@ -1966,7 +2203,7 @@ function moveStep(session,stepId,delta){
   steps.splice(target,0,moved);
   session.plan.revisions.push({at:nowIso(),by:'user',text:'Schritt „'+moved.title+'“ verschoben ('+(index+1)+' → '+(target+1)+')'});
   log(session,'info','Plan','Schritt „'+moved.title+'“ von Position '+(index+1)+' nach '+(target+1)+' verschoben.');
-  render();
+  syncTaskSoon(session,500);render();
 }
 
 function handleAction(action,target){
@@ -2014,6 +2251,7 @@ function handleAction(action,target){
     }
     case 'start-execution':runExecution(session);return;
     case 'retry-pr':retryPullRequest(session);return;
+    case 'open-task':openTask(session);return;
     case 'retry-step':{
       var retry=findStep(session,stepId);
       if(retry){retry.status='pending';retry.lastError='';log(session,'info','Steuerung','Schritt „'+retry.title+'“ wird wiederholt.');}
@@ -2024,7 +2262,7 @@ function handleAction(action,target){
       if(!skip||!window.confirm('Schritt „'+skip.title+'“ überspringen? Er wird nicht umgesetzt.'))return;
       skip.status='skipped';skip.summary='Vom Nutzer übersprungen.';skip.lastError='';
       log(session,'warn','Steuerung','Schritt „'+skip.title+'“ übersprungen.');
-      scheduleSave(session,true);render();return;
+      scheduleSave(session,true);syncTaskSoon(session,500);render();return;
     }
     case 'toggle-step':{
       var toggled=findStep(session,stepId);
@@ -2039,7 +2277,7 @@ function handleAction(action,target){
       session.plan.steps=session.plan.steps.filter(function(step){return step.id!==stepId;});
       session.plan.revisions.push({at:nowIso(),by:'user',text:'Schritt „'+removed.title+'“ entfernt'});
       log(session,'info','Plan','Schritt „'+removed.title+'“ entfernt.');
-      render();return;
+      syncTaskSoon(session,500);render();return;
     }
     case 'step-add':{
       var step=normalizeStep({title:'Neuer Schritt',description:''},session.plan.steps.length);
@@ -2099,6 +2337,7 @@ function handleField(target){
     else if(stepKey==='acceptance')step.acceptance=String(value).split('\n').map(function(line){return line.trim();}).filter(Boolean);
     else step[stepKey]=String(value);
   }
+  if(field.indexOf('setting-')!==0)syncTaskSoon(session);
   scheduleSave(session);
 }
 
@@ -2178,7 +2417,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,sessions:sessions,aiJson:aiJson}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot}
 };
 
 })();

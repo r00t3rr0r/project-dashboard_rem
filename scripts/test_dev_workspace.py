@@ -89,6 +89,14 @@ class DevWorkspaceTest(unittest.TestCase):
         self.assertEqual(dev_workspace.diff(self.root, 'session-0001')['files'], [])
         with self.assertRaises(DevError):
             dev_workspace.apply_replace('a\nb\na\nb\n', 'a\nb', 'c')
+        overwrite = dev_workspace.apply_edits(self.root, 'session-0001', [{'op': 'write', 'path': 'src/app.js', 'content': 'x'}])
+        self.assertIn('existiert bereits', overwrite['results'][0]['error'])
+        self.assertTrue(dev_workspace.apply_edits(self.root, 'session-0001', [
+            {'op': 'write', 'path': 'src/app.js', 'content': 'x\n', 'overwrite': True}])['ok'])
+        with open(os.path.join(self.root, 'session-0001', 'legacy.txt'), 'wb') as handle:
+            handle.write('Gr\xfc\xdfe\n'.encode('latin-1'))
+        legacy = dev_workspace.apply_edits(self.root, 'session-0001', [{'op': 'replace', 'path': 'legacy.txt', 'search': 'Gr', 'replace': 'Hi'}])
+        self.assertIn('UTF-8', legacy['results'][0]['error'])
 
     def test_read_files_masks_secrets_and_skips_secret_files(self):
         self.prepare()
@@ -112,6 +120,8 @@ class DevWorkspaceTest(unittest.TestCase):
         with self.assertRaises(DevError):
             dev_workspace.prepare(self.root, 'session-0001', 'other-project', 'acme', 'app', '', '', '',
                                   remote_base=self.remote_base)
+        foreign = self.prepare(session='session-0002', work_branch='ki/resume')
+        self.assertEqual((foreign['action'], foreign['currentBranch']), ('cloned', 'main'))
 
     def test_sessions_are_saved_listed_and_deleted_per_project(self):
         session = {'id': 'session-0002', 'projectId': 'p1', 'title': 'Login', 'status': 'planned',
@@ -146,6 +156,24 @@ class DevRoutesTest(unittest.TestCase):
             handler._handle_dev_post('/api/dev/check')
         run.assert_not_called()
         self.assertEqual(send.call_args.kwargs['status'], 403)
+
+    def test_dev_runs_are_stored_sanitized_listed_and_removed(self):
+        handler = self.handler({'sessionId': 'session-0001', 'taskId': 't1', 'percent': 140, 'title': 'x' * 500,
+                                'steps': [{'title': 'A', 'status': 'bogus'}], 'logs': [{'t': 1, 'level': 'git', 'msg': 'ok'}]})
+        handler._verified_session = ('emp1', False)
+        storage.DEV_RUNS.clear()
+        with mock.patch.object(handler, '_require_admin', return_value=True), mock.patch.object(handler, '_send_json'):
+            handler._handle_dev_post('/api/dev/run')
+        reader = object.__new__(storage.StorageHandler)
+        with mock.patch.object(reader, '_send_json') as send:
+            reader._handle_dev_get(storage.urlparse('/api/dev/runs'))
+        run = send.call_args.args[0]['runs'][0]
+        self.assertEqual((run['taskId'], run['percent'], len(run['title']), run['steps'][0]['status']), ('t1', 100, 200, 'pending'))
+        handler = self.handler({'sessionId': 'session-0001', 'finished': True})
+        handler._verified_session = ('emp1', False)
+        with mock.patch.object(handler, '_require_admin', return_value=True), mock.patch.object(handler, '_send_json'):
+            handler._handle_dev_post('/api/dev/run')
+        self.assertEqual(storage.DEV_RUNS, {})
 
     def test_commit_with_push_forwards_the_token_header(self):
         handler = self.handler({'sessionId': 'session-0001', 'message': 'feat: x', 'push': True})

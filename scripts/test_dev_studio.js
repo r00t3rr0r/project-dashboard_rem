@@ -139,3 +139,83 @@ test('JSON planning calls retry invalid and truncated answers with a larger budg
   assert.equal(result.data.understanding,'ok');
   assert.deepEqual(budgets,[3000,3000,6000]);
 });
+
+test('a step whose edits change nothing is skipped without a commit and gets a unique branch name',async()=>{
+  const urls=[];
+  const fetch=async(url,init)=>{
+    urls.push(url);
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url==='/api/dev/workspace')return reply({action:'reused',baseBranch:'main',currentBranch:'ki/x',head:'a',files:[],totalFiles:0});
+    if(url==='/api/dev/branch')return reply({ok:true,created:false,head:'a'});
+    if(url==='/api/dev/files')return reply({files:[{path:'a.js',exists:true,lines:1,chars:5,content:'x = 1'}]});
+    if(url==='/api/dev/apply')return reply({ok:true,files:[],added:0,removed:0,patch:''});
+    return reply({ok:true});
+  };
+  const {api}=load({fetch,LocalOllama:{generate:async()=>({text:'DATEI: a.js\n<<<<<<< SEARCH\nx = 1\n=======\nx = 1\n>>>>>>> REPLACE'})}});
+  const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'r',title:'Gleich'});
+  assert.match(api.defaultWorkBranch(session),new RegExp('^ki/\\d{8}-gleich-'+session.id.slice(-5)+'$'));
+  Object.assign(session.settings,{baseBranch:'main',workBranch:'ki/x',docsCommit:false,createPullRequest:false,autoPush:false});
+  session.plan=api.normalizePlan({steps:[{title:'Nichts',files:['a.js']}]});
+  await api.runExecution(session);
+  assert.equal(session.plan.steps[0].status,'skipped');
+  assert.ok(!urls.includes('/api/dev/commit'));
+});
+
+test('each development keeps one linked task with subtasks, labels, links, notes and effort up to date',()=>{
+  const tasks=[],labels=[];
+  const DataLayer={
+    getProjectById:id=>({id,title:'Shop',github:{owner:'acme',repo:'shop'}}),getTasks:()=>tasks,
+    getLabels:()=>labels,createLabel:label=>{label.id='l'+labels.length;labels.push(label);return label;},
+    generateId:()=>'id'+Math.random().toString(36).slice(2),
+    createTask:task=>{task.id='task1';tasks.push(task);return task;},
+    getTaskById:id=>tasks.find(task=>task.id===id),
+    updateTask:task=>{tasks[tasks.findIndex(item=>item.id===task.id)]=task;return true;}
+  };
+  const {api}=load({DataLayer,fetch:async()=>({ok:true,status:200,json:async()=>({})})});
+  const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  Object.assign(session,{request:'Login bauen',title:'Login',status:'planning'});
+  session.settings.workBranch='ki/login';
+  api.syncTask(session);
+  assert.equal(session.taskId,'task1');
+  assert.equal(tasks[0].status,'in-progress');
+  assert.equal(tasks[0].projectId,'p1');
+  assert.deepEqual(Array.from(tasks[0].assigneeIds),[]);
+  assert.equal(tasks[0].subtasks.length,1);
+  session.status='executing';
+  session.analysis={understanding:'Formular'};
+  session.plan=api.normalizePlan({title:'Login',summary:'s',risks:['Session-Handling'],steps:[
+    {title:'Formular',type:'feature',files:['src/login.js'],estimateMinutes:45},{title:'Tests',type:'test',files:['test/login.test.js'],estimateMinutes:30}]});
+  session.plan.steps[0].status='done';
+  session.plan.steps[0].commit={sha:'abcdef1234',url:'https://github.com/acme/shop/commit/abcdef1234'};
+  session.plan.steps[0].diff={files:[{path:'src/login.js',added:3,removed:0}],added:3,removed:0};
+  session.execution={commits:[{sha:'abcdef1234'}]};
+  session.notes='Passwort-Regeln klären';
+  api.syncTask(session);
+  const task=tasks[0];
+  assert.deepEqual(Array.from(task.subtasks,item=>item.completed),[true,true,false,false]);
+  assert.match(task.subtasks[1].title,/^Schritt 1: Formular – src\/login\.js · abcdef1$/);
+  assert.equal(task.effortHours,1.75);
+  assert.deepEqual(Array.from(labels,label=>label.name),['KI-Entwicklung','Feature','Tests']);
+  assert.deepEqual(Array.from(task.labels),['l0','l1','l2']);
+  assert.ok(task.attachments.some(link=>/Commit abcdef1/.test(link.name)&&link.url.endsWith('abcdef1234')));
+  assert.ok(task.attachments.some(link=>link.name==='Branch ki/login'));
+  assert.match(task.description,/Wichtige Dateien:\n- src\/login\.js/);
+  assert.match(task.description,/Session-Handling/);
+  assert.ok(task.notes.some(note=>note.text==='Erkenntnisse: Passwort-Regeln klären'));
+  session.status='failed';
+  session.plan.steps[1].status='failed';session.plan.steps[1].lastError='Exit 1';
+  api.syncTask(session);
+  assert.equal(tasks[0].status,'in-progress');
+  assert.equal(tasks[0].devStatusDetail,'Schritt „Tests“: Exit 1');
+  session.plan.steps[1].status='pending';
+  session.status='completed';
+  session.execution.pullRequest={url:'https://github.com/acme/shop/pull/3',number:3};
+  api.syncTask(session);
+  assert.equal(tasks[0].status,'review');
+  assert.equal(tasks.length,1);
+  const snapshot=api.runSnapshot(session);
+  assert.equal(snapshot.taskId,'task1');
+  assert.equal(snapshot.steps[0].detail,'abcdef1 · +3/−0');
+});

@@ -1098,7 +1098,7 @@
       String(parsed.getDate()).padStart(2, '0');
   }
 
-  var dashboardKnowledge = { runs: [], changes: [], runsError: '', changesError: '', loading: true };
+  var dashboardKnowledge = { runs: [], devRuns: [], changes: [], runsError: '', changesError: '', loading: true };
   var knowledgeRunsPending = false;
   var knowledgeDetailsRefreshNeeded = false;
   var knowledgeChangesPending = false;
@@ -1175,7 +1175,12 @@
     var includeDetails = container && container.querySelectorAll('[data-knowledge-live][open]').length > 0;
     knowledgeRunsPending = true;
     knowledgeRunsCheckedAt = Date.now();
-    knowledgeGetJson('/api/project-knowledge/runs' + (includeDetails ? '?details=1' : '')).then(function(body) {
+    var devRuns = knowledgeGetJson('/api/dev/runs').then(function(body) {
+      dashboardKnowledge.devRuns = Array.isArray(body.runs) ? body.runs : [];
+    }).catch(function() {
+      dashboardKnowledge.devRuns = [];
+    });
+    var knowledgeRuns = knowledgeGetJson('/api/project-knowledge/runs' + (includeDetails ? '?details=1' : '')).then(function(body) {
       if (!Array.isArray(body.runs)) throw new Error('Ungültiger Prozessstatus.');
       dashboardKnowledge.runs = body.runs;
       dashboardKnowledge.runsError = '';
@@ -1183,7 +1188,8 @@
     }).catch(function(error) {
       dashboardKnowledge.runs = [];
       dashboardKnowledge.runsError = error.message || String(error);
-    }).finally(function() {
+    });
+    Promise.all([knowledgeRuns, devRuns]).finally(function() {
       knowledgeRunsPending = false;
       if (canViewDashboardKnowledge()) renderProjectProgress();
       if (knowledgeDetailsRefreshNeeded) {
@@ -1342,6 +1348,50 @@
       html += '<p class="dashboard-knowledge-hint">Zeilenvergleich der ersten und letzten heute gespeicherten Version; bei nur einer Version mit dem vorherigen Stand.</p></div></details></article>';
     });
     return html + '</section>';
+  }
+
+  // Live process of a KI-Entwicklung (modules/dev-studio.js) inside its task card.
+  function buildDevProcessHtml(task, compact) {
+    if (!task || !task.devSessionId) return '';
+    var run = (dashboardKnowledge.devRuns || []).find(function(item) {
+      return item && (item.sessionId === task.devSessionId || (item.taskId && item.taskId === String(task.id)));
+    });
+    var html = '<div class="dashboard-dev-process' + (run ? ' is-running' : ' is-idle') + '">';
+    html += '<div class="dashboard-dev-process-head"><span class="material-symbols-rounded" aria-hidden="true">smart_toy</span>';
+    html += '<strong>KI-Entwicklung · ' + (run ? (run.kind === 'planning' ? 'Analyse & Planung' : 'Umsetzung') : 'Prozess') + '</strong>';
+    if (!run) {
+      var idle = {
+        paused: 'Pausiert – in der KI-Entwicklung fortsetzen.',
+        failed: 'Fehler – Schritt prüfen und in der KI-Entwicklung wiederholen.',
+        planned: 'Plan wartet auf Prüfung und Freigabe.',
+        'plan-failed': 'Planung fehlgeschlagen – in der KI-Entwicklung erneut planen.',
+        executing: 'Unterbrochen (Browser geschlossen) – in der KI-Entwicklung fortsetzen.',
+        planning: 'Unterbrochen (Browser geschlossen) – in der KI-Entwicklung neu planen.'
+      }[task.devStatus] || 'Derzeit kein laufender KI-Prozess.';
+      return html + '</div><p class="dashboard-dev-process-hint' + (task.devStatus === 'failed' ? ' is-error' : '') + '">' + escapeHtml(idle)
+        + (task.devStatusDetail ? '<br><small>' + escapeHtml(task.devStatusDetail) + '</small>' : '') + '</p></div>';
+    }
+    var minutes = Math.floor(run.elapsedSeconds / 60);
+    html += '<span class="dashboard-dev-process-time">' + (minutes ? minutes + ' min ' : '') + (run.elapsedSeconds % 60) + ' s</span></div>';
+    html += '<div class="dashboard-dev-process-track" role="img" aria-label="Prozessfortschritt ' + run.percent + '%"><span style="width:' + run.percent + '%"></span></div>';
+    html += '<div class="dashboard-dev-process-label">' + run.percent + '% · ' + escapeHtml(run.label || '') + (run.live ? ' <span class="dashboard-dev-process-live">KI schreibt · ' + run.live.chars + ' Zeichen</span>' : '') + '</div>';
+    if (compact) return html + '</div>';
+    var icons = { done: 'check_circle', skipped: 'remove_circle', failed: 'error', running: 'progress_activity', pending: 'radio_button_unchecked' };
+    html += '<ol class="dashboard-dev-process-steps">';
+    run.steps.forEach(function(step) {
+      html += '<li class="is-' + escapeHtml(step.status) + '"><span class="material-symbols-rounded" aria-hidden="true">' + (icons[step.status] || 'radio_button_unchecked') + '</span>';
+      html += '<span class="dashboard-dev-process-step">' + escapeHtml(step.title) + '</span>';
+      if (step.detail) html += '<small>' + escapeHtml(step.detail) + '</small>';
+      html += '</li>';
+    });
+    html += '</ol>';
+    if (run.logs.length) {
+      html += '<ul class="dashboard-dev-process-log">' + run.logs.slice(-3).map(function(entry) {
+        var time = entry.t ? new Date(entry.t).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+        return '<li class="is-' + escapeHtml(entry.level) + '"><span>' + escapeHtml(time) + '</span>' + escapeHtml(entry.msg) + '</li>';
+      }).join('') + '</ul>';
+    }
+    return html + '</div>';
   }
 
   // --- Projekt-Fortschrittsbalken rendern ---
@@ -1518,6 +1568,7 @@
         html += '</div>';
         html += '<span class="project-progress-task-value"><span>' + taskProgress + '%</span><small>+' + taskProgressToday + '% heute</small></span>';
         html += buildDashboardSubtasksHtml(task, expandedSubtaskTaskIds);
+        html += buildDevProcessHtml(task, isCollapsed);
         html += buildProjectProgressCommitsHtml(task, expandedCommitTaskIds);
         html += '</div>';
       });

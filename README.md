@@ -394,6 +394,15 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
 5. **Abschluss** – Kennzahlen, Commits, Branch-Vergleich, Pull Request und Entwicklungsprotokoll
    (`docs/ki-entwicklung/<datum>-<titel>.md` im Branch).
 
+Zu jeder Entwicklung wird automatisch eine Aufgabe im Projekt angelegt und laufend aktualisiert: Analyse,
+jeder Planschritt (mit wichtigen Dateien und Commit) und der Abschluss sind Teilaufgaben; dazu kommen Labels
+(„KI-Entwicklung“ plus Schritt-Typen wie Feature/Tests), Aufwand aus den Schätzungen, Links zu Branch, Vergleich,
+Commits, Pull Request und Protokoll sowie Hinweise (Plan, Fehler, Erkenntnisse). Die Aufgabe ist „In Arbeit“,
+solange geplant oder umgesetzt wird bzw. die Umsetzung pausiert/fehlgeschlagen ist, „To Do“ bei wartendem Plan
+und am Ende „Review“ (mit Pull Request) oder „Erledigt“. Im Dashboard unter „Projekt-Fortschritt“ zeigt die
+Aufgabe den laufenden Prozess live (Phase/Schritt, Prozent, Laufzeit, Schrittliste, letzte Protokollzeilen) für
+alle angemeldeten Nutzer, ohne Lauf den Grund (pausiert, Fehler mit Schritt, Plan wartet auf Freigabe).
+
 Das Fenster lässt sich minimieren: Läufe arbeiten im Hintergrund weiter, eine Leiste unten rechts zeigt Phase und
 Fortschritt. Sitzungen (Auftrag, Analyse, Plan, Notizen, vollständiges Protokoll) werden automatisch unter
 `data/dev-sessions/` gespeichert und lassen sich über „Gespeicherte Entwicklungen“ wieder öffnen und fortsetzen.

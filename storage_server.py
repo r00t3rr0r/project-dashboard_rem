@@ -51,6 +51,9 @@ AUTH_LOCK = threading.RLock()
 KNOWLEDGE_RUN_LOCK = threading.Lock()
 KNOWLEDGE_RUNS = {}
 KNOWLEDGE_RUN_TTL = 120
+DEV_RUN_LOCK = threading.Lock()
+DEV_RUNS = {}
+DEV_RUN_STATUSES = ('pending', 'running', 'active', 'done', 'skipped', 'failed', 'error')
 OLLAMA_BASE_URL = os.environ.get('OLLAMA_BASE_URL', 'http://127.0.0.1:11434').rstrip('/')
 OLLAMA_BASE_URLS = tuple(
     url.strip().rstrip('/')
@@ -3068,6 +3071,15 @@ class StorageHandler(BaseHTTPRequestHandler):
 
     # KI-Entwicklung: repository work happens in dev_workspace; the AI runs in the browser or via _handle_dev_generate_post.
     def _handle_dev_get(self, parsed):
+        if parsed.path == '/api/dev/runs':
+            # Live process status of running developments for the dashboard; visible to every logged-in user.
+            with DEV_RUN_LOCK:
+                now = time.monotonic()
+                for key in [key for key, value in DEV_RUNS.items() if now - value['seen'] > KNOWLEDGE_RUN_TTL]:
+                    del DEV_RUNS[key]
+                runs = [dict(value['run']) for value in DEV_RUNS.values()]
+            self._send_json({'runs': runs})
+            return
         if not self._require_admin():
             return
         params = parse_qs(parsed.query or '')
@@ -3105,7 +3117,9 @@ class StorageHandler(BaseHTTPRequestHandler):
         token = self._read_github_token_header()
         session_id = payload.get('sessionId')
         try:
-            if path == '/api/dev/session':
+            if path == '/api/dev/run':
+                result = self._store_dev_run(payload)
+            elif path == '/api/dev/session':
                 result = dev_workspace.save_session(DEV_SESSIONS_DIR, str(payload.get('projectId') or ''), payload.get('session'))
             elif path == '/api/dev/workspace':
                 result = dev_workspace.prepare(DEV_WORKSPACE_DIR, session_id, str(payload.get('projectId') or ''),
@@ -3149,6 +3163,37 @@ class StorageHandler(BaseHTTPRequestHandler):
             self._send_json({'error': 'KI-Entwicklung: ' + str(exc)}, status=500)
             return
         self._send_json(result, status=200 if result.get('ok', True) else 422)
+
+    def _store_dev_run(self, payload):
+        session_id = dev_workspace.validate_session_id(payload.get('sessionId'))
+        key = (self._verified_session[0], session_id)
+        if payload.get('finished') is True:
+            with DEV_RUN_LOCK:
+                DEV_RUNS.pop(key, None)
+            return {'ok': True}
+
+        def text(value, limit):
+            return str(value if value is not None else '')[:limit]
+
+        def number(value, low, high):
+            return max(low, min(high, int(value))) if isinstance(value, (int, float)) and not isinstance(value, bool) else low
+
+        steps = [{'title': text(step.get('title'), 160),
+                  'status': step.get('status') if step.get('status') in DEV_RUN_STATUSES else 'pending',
+                  'detail': text(step.get('detail'), 200)}
+                 for step in (payload.get('steps') if isinstance(payload.get('steps'), list) else [])[:25] if isinstance(step, dict)]
+        logs = [{'t': number(entry.get('t'), 0, 2 ** 53 - 1), 'level': text(entry.get('level'), 12), 'msg': text(entry.get('msg'), 300)}
+                for entry in (payload.get('logs') if isinstance(payload.get('logs'), list) else [])[:8] if isinstance(entry, dict)]
+        live = payload.get('live')
+        run = {'sessionId': session_id, 'taskId': text(payload.get('taskId'), 100), 'projectId': text(payload.get('projectId'), 200),
+               'title': text(payload.get('title'), 200), 'kind': 'planning' if payload.get('kind') == 'planning' else 'execution',
+               'status': text(payload.get('status'), 30), 'percent': number(payload.get('percent'), 0, 100),
+               'label': text(payload.get('label'), 300), 'elapsedSeconds': number(payload.get('elapsedSeconds'), 0, 10 ** 7),
+               'branch': text(payload.get('branch'), 200), 'repo': text(payload.get('repo'), 200), 'steps': steps, 'logs': logs,
+               'live': {'purpose': text(live.get('purpose'), 120), 'chars': number(live.get('chars'), 0, 10 ** 8)} if isinstance(live, dict) else None}
+        with DEV_RUN_LOCK:
+            DEV_RUNS[key] = {'run': run, 'seen': time.monotonic()}
+        return {'ok': True}
 
     def _handle_dev_session_delete(self, parsed):
         if not self._require_admin():

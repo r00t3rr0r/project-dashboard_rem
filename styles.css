@@ -8335,3 +8335,28 @@ button.calendar-gitgraph-row:hover .calendar-gitgraph-body { transform: translat
   .ds-plan-lists, .ds-step-grid { grid-template-columns: 1fr; }
   .ds-title-text h2 { max-width: 40vw; }
 }
+
+/* KI-Entwicklung im Dashboard (Projekt-Fortschritt) */
+.dashboard-dev-process { margin-top: .5rem; padding: .5rem .6rem; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--accent-purple) 40%, var(--border-color)); background: color-mix(in srgb, var(--accent-purple) 7%, transparent); font-size: .72rem; color: var(--text-secondary); }
+.dashboard-dev-process.is-idle { border-style: dashed; background: transparent; }
+.dashboard-dev-process-head { display: flex; align-items: center; gap: .35rem; color: var(--text-primary); }
+.dashboard-dev-process-head .material-symbols-rounded { font-size: 16px; color: var(--accent-purple); }
+.dashboard-dev-process-time { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--text-muted); }
+.dashboard-dev-process-track { height: 5px; margin: .4rem 0 .25rem; border-radius: 99px; background: var(--progress-bg); overflow: hidden; }
+.dashboard-dev-process-track span { display: block; height: 100%; background: linear-gradient(90deg, var(--accent-purple), var(--accent-cyan)); transition: width .4s ease; }
+.dashboard-dev-process-live { color: var(--accent-purple); }
+.dashboard-dev-process-hint { margin: .3rem 0 0; color: var(--text-muted); }
+.dashboard-dev-process-hint.is-error { color: var(--accent-red); }
+.dashboard-dev-process-steps { list-style: none; margin: .35rem 0 0; padding: 0; display: grid; gap: .15rem; }
+.dashboard-dev-process-steps li { display: grid; grid-template-columns: 16px 1fr; column-gap: .35rem; align-items: start; }
+.dashboard-dev-process-steps li .material-symbols-rounded { font-size: 14px; color: var(--text-muted); }
+.dashboard-dev-process-steps li.is-done .material-symbols-rounded { color: var(--accent-green); }
+.dashboard-dev-process-steps li.is-running .material-symbols-rounded { color: var(--accent-blue); animation: ds-spin 1.1s linear infinite; }
+.dashboard-dev-process-steps li.is-failed .material-symbols-rounded { color: var(--accent-red); }
+.dashboard-dev-process-steps li.is-running .dashboard-dev-process-step { color: var(--text-primary); font-weight: 600; }
+.dashboard-dev-process-steps small { grid-column: 2; color: var(--text-muted); }
+.dashboard-dev-process-log { list-style: none; margin: .35rem 0 0; padding: .3rem 0 0; border-top: 1px solid var(--border-color); display: grid; gap: .1rem; }
+.dashboard-dev-process-log span { margin-right: .4rem; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.dashboard-dev-process-log .is-error { color: var(--accent-red); }
+.dashboard-dev-process-log .is-warn { color: var(--accent-yellow); }
+@media (prefers-reduced-motion: reduce) { .dashboard-dev-process-steps li.is-running .material-symbols-rounded { animation: none; } }

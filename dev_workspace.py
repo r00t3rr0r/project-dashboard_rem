@@ -189,7 +189,9 @@ def prepare(root_dir, session_id, project_id, owner, repo, base_branch='', work_
             os.makedirs(root_dir, exist_ok=True)
             if not base_branch:
                 _sha, base_branch = repo_search._remote_head(url, '', token)
-            resume = bool(work_branch) and work_branch != base_branch and _remote_branch_exists(url, work_branch, token)
+            # Only resume a remote branch this session recorded itself; a foreign branch with the same name is never adopted.
+            resume = (bool(work_branch) and work_branch != base_branch and bool(meta) and meta.get('workBranch') == work_branch
+                      and _remote_branch_exists(url, work_branch, token))
             clone_branch = work_branch if resume else base_branch
             staging = tempfile.mkdtemp(prefix='.clone-' + session_id + '-', dir=root_dir)
             try:
@@ -267,14 +269,17 @@ def _resolve(path, rel):
     return full
 
 
-def _read_text(full):
+def _read_text(full, strict=False):
     if os.path.getsize(full) > MAX_FILE_BYTES:
         raise DevWorkspaceError('Datei ist groesser als 1 MB.')
     with open(full, 'rb') as handle:
         data = handle.read()
     if b'\0' in data[:8192]:
         raise DevWorkspaceError('Binaerdatei.')
-    return data.decode('utf-8', errors='replace')
+    try:
+        return data.decode('utf-8', errors='strict' if strict else 'replace')
+    except UnicodeDecodeError:
+        raise DevWorkspaceError('Datei ist nicht UTF-8-kodiert und wird nicht bearbeitet, um sie nicht zu beschaedigen.')
 
 
 def read_files(root_dir, session_id, paths, max_chars=40000):
@@ -382,7 +387,7 @@ def apply_edits(root_dir, session_id, edits):
             if rel in pending:
                 current = pending[rel]
             elif os.path.isfile(full):
-                current = _read_text(full)
+                current = _read_text(full, strict=True)
             elif os.path.exists(full):
                 raise DevWorkspaceError('Pfad ist kein normale Datei.')
             else:
@@ -400,6 +405,8 @@ def apply_edits(root_dir, session_id, edits):
                 text = str(edit.get('content') or '')
                 if len(text.encode('utf-8')) > MAX_NEW_CONTENT_BYTES:
                     raise DevWorkspaceError('Neuer Dateiinhalt ist groesser als 512 KB.')
+                if current is not None and edit.get('overwrite') is not True:
+                    raise DevWorkspaceError('Datei existiert bereits; bitte mit SEARCH/REPLACE-Bloecken aendern statt sie neu zu schreiben.')
                 pending[rel], result['mode'] = text, ('overwritten' if current is not None else 'created')
             elif op == 'delete':
                 if current is None:

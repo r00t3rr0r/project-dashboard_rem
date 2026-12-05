@@ -18,7 +18,7 @@ function harness(mode, responses) {
   const window = {AuthManager:{getMode:()=>mode}, CalendarModule:{getProjectColor:()=> 'var(--accent-red)'}, DataLayer:{getProjects:()=>projects,getTasks:()=>[],isTaskLinkedToProject:()=>false}};
   const source = fs.readFileSync(path.join(__dirname,'../modules/dashboard.js'),'utf8').replace(
     '// --- Public API ---',
-    'window.knowledgeTest={knowledgeLineChanges,readTodayKnowledgeChanges,renderDashboardKnowledgeProgress,refreshDashboardKnowledgeRuns,refreshDashboardKnowledgeChanges,dashboardKnowledge};\n  // --- Public API ---'
+    'window.knowledgeTest={knowledgeLineChanges,readTodayKnowledgeChanges,renderDashboardKnowledgeProgress,refreshDashboardKnowledgeRuns,refreshDashboardKnowledgeChanges,dashboardKnowledge,buildDevProcessHtml};\n  // --- Public API ---'
   );
   const fetch = async url => {
     calls.push(url);
@@ -261,4 +261,25 @@ test('switching active projects discards an older pending history response',asyn
   assert.ok(h.calls.includes('/api/project-knowledge/history?dashboard=1&projectId=p2'));
   assert.equal(h.api.dashboardKnowledge.changesError,'');
   assert.equal(h.api.dashboardKnowledge.loading,false);
+});
+
+test('a KI-Entwicklung task shows its live process, or a hint when no process is running',()=>{
+  const h=harness('employee',{});
+  const task={id:'t1',devSessionId:'s1'};
+  assert.match(h.api.buildDevProcessHtml(task,false),/Derzeit kein laufender KI-Prozess/);
+  const failed=h.api.buildDevProcessHtml({id:'t3',devSessionId:'s3',devStatus:'failed',devStatusDetail:'Schritt „<Tests>“: Exit 1'},false);
+  assert.match(failed,/is-error">Fehler – Schritt prüfen.*Schritt „&lt;Tests&gt;“: Exit 1/);
+  assert.equal(h.api.buildDevProcessHtml({id:'t2'},false),'');
+  h.api.dashboardKnowledge.devRuns=[{sessionId:'s1',taskId:'t1',kind:'execution',percent:40,label:'Schritt 2/3 · KI generiert',elapsedSeconds:75,
+    live:{purpose:'Schritt 2/3',chars:120},steps:[{title:'<Login>',status:'done',detail:'abc1234'},{title:'Tests',status:'running',detail:'KI generiert'}],
+    logs:[{t:0,level:'git',msg:'Commit abc1234'}]}];
+  const html=h.api.buildDevProcessHtml(task,false);
+  assert.match(html,/KI-Entwicklung · Umsetzung/);
+  assert.match(html,/1 min 15 s/);
+  assert.match(html,/width:40%/);
+  assert.match(html,/KI schreibt · 120 Zeichen/);
+  assert.match(html,/&lt;Login&gt;.*abc1234/);
+  assert.match(html,/class="is-running">.*Tests/);
+  assert.match(html,/Commit abc1234/);
+  assert.doesNotMatch(h.api.buildDevProcessHtml(task,true),/dashboard-dev-process-steps/);
 });

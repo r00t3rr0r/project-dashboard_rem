@@ -354,6 +354,8 @@ HTTP-Header des jeweiligen Befehls; er wird nie gespeichert. Jede Sitzung (`sess
 | `POST /api/dev/commit` | `{sessionId, message, authorName?, push?}` | Commit im Arbeits-Branch (optional direkt pushen) |
 | `POST /api/dev/push` | `{sessionId}` | `HEAD` nach `refs/heads/<workBranch>` pushen (kein Force-Push) |
 | `POST /api/dev/pull-request` | `{sessionId, title, body}` | Pull Request `workBranch → baseBranch`; existiert schon einer, wird er zurückgegeben |
+| `POST /api/dev/run` | `{sessionId, taskId, projectId, title, kind, status, percent, label, elapsedSeconds, branch, repo, steps[], logs[], live}` bzw. `{sessionId, finished:true}` | Live-Prozessstatus melden (alle 2,5 s während eines Laufs; Einträge verfallen nach 120 s ohne Aktualisierung) |
+| `GET /api/dev/runs` | – | Laufende Entwicklungen für das Dashboard; für alle angemeldeten Rollen |
 | `POST /api/ai/dev-generate` | `{devPrompt, model?, maxTokens?, contextTokens?, temperature?}` | Ollama-Proxy (Remote-/Tailscale-Betrieb) als NDJSON-Stream `{"type":"delta"|"done"|"error"}`; `num_ctx` 4096–131072 (Standard 32768), Ausgabe bis 16384 Tokens |
 
 Änderungen (`edits[]`): `{"op":"replace","path","search","replace"}` ersetzt genau ein Vorkommen (Fallback:
