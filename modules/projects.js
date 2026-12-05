@@ -469,6 +469,67 @@ function safeReadLocalStorage(key){
   }
 }
 
+function safeWriteLocalStorage(key, value) {
+  try {
+    window.localStorage.setItem(key, value);
+    return true;
+  } catch (_err) {
+    return false;
+  }
+}
+
+/**
+ * Erzeugt einen eindeutigen localStorage-Key für Scroll- und Bereichsstatus eines Projekts.
+ * @param {string} projectId
+ * @param {string} sectionName - z.B. "wissen", "aufgaben", "meeting"
+ * @returns {string}
+ */
+function getProjectScrollStateKey(projectId, sectionName) {
+  var pid = String(projectId || '').trim();
+  var section = String(sectionName || '').trim().toLowerCase();
+  if (!pid || !section) return '';
+  return 'projektDashboard.scrollState.' + encodeURIComponent(pid) + '.' + encodeURIComponent(section);
+}
+
+/**
+ * Speichert Scroll-Position und Bereichsauswahl für ein Projekt+Bereich in localStorage.
+ * @param {string} projectId
+ * @param {string} sectionName
+ * @param {object} stateObj - {scrollY: number, activeTab: string}
+ */
+function saveProjectScrollState(projectId, sectionName, stateObj) {
+  var key = getProjectScrollStateKey(projectId, sectionName);
+  if (!key) return false;
+  var state = {
+    scrollY: typeof stateObj.scrollY === 'number' ? stateObj.scrollY : 0,
+    activeTab: typeof stateObj.activeTab === 'string' ? stateObj.activeTab : ''
+  };
+  return safeWriteLocalStorage(key, JSON.stringify(state));
+}
+
+/**
+ * Lädt Scroll-Position und Bereichsauswahl für ein Projekt+Bereich aus localStorage.
+ * @param {string} projectId
+ * @param {string} sectionName
+ * @returns {object|null} {scrollY: number, activeTab: string} oder null
+ */
+function loadProjectScrollState(projectId, sectionName) {
+  var key = getProjectScrollStateKey(projectId, sectionName);
+  if (!key) return null;
+  var raw = safeReadLocalStorage(key);
+  if (!raw) return null;
+  try {
+    var parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      scrollY: typeof parsed.scrollY === 'number' ? parsed.scrollY : 0,
+      activeTab: typeof parsed.activeTab === 'string' ? parsed.activeTab : ''
+    };
+  } catch (_err) {
+    return null;
+  }
+}
+
 function readJsonFromLocalStorage(key,fallback){
   var raw=safeReadLocalStorage(key);
   if(!raw)return fallback;
