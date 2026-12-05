@@ -366,6 +366,116 @@
   /* ============================================================
      INIT — Hauptinitialisierung
      ============================================================ */
+
+  // --- Scroll-Position und Bereichsauswahl Hilfsfunktionen ---
+  // (aus Schritt 1/5, hier Integration für Schritt 4/5)
+  function saveProjectScrollState(projectId, area, scrollY) {
+    try {
+      if (!window.localStorage) return;
+      var key = 'pd_proj_scroll_' + encodeURIComponent(projectId);
+      var state = { area: area, scrollY: scrollY };
+      window.localStorage.setItem(key, JSON.stringify(state));
+    } catch(_err) {}
+  }
+  function loadProjectScrollState(projectId) {
+    try {
+      if (!window.localStorage) return null;
+      var key = 'pd_proj_scroll_' + encodeURIComponent(projectId);
+      var raw = window.localStorage.getItem(key);
+      if (!raw) return null;
+      return JSON.parse(raw);
+    } catch(_err) { return null; }
+  }
+
+  // --- Bereichs- und Scroll-State für Projektseiten speichern ---
+  function setupProjectScrollTracking() {
+    // Prüfe, ob wir auf einer Projektseite sind
+    var projectRoot = document.querySelector('[data-project-id]');
+    if (!projectRoot) return;
+    var projectId = projectRoot.getAttribute('data-project-id');
+    if (!projectId) return;
+
+    // Bereichs-Auswahl (Tab, Section, etc.)
+    var area = '';
+    var areaSelector = projectRoot.querySelector('.project-area.active,[data-area].active');
+    if (areaSelector) {
+      area = areaSelector.getAttribute('data-area') || areaSelector.id || '';
+    }
+
+    // Beim Scrollen speichern
+    var throttled = false;
+    window.addEventListener('scroll', function() {
+      if (throttled) return;
+      throttled = true;
+      setTimeout(function() {
+        var y = window.scrollY || window.pageYOffset || 0;
+        // Bereich ggf. erneut holen (könnte sich geändert haben)
+        var areaElem = projectRoot.querySelector('.project-area.active,[data-area].active');
+        var areaNow = areaElem ? (areaElem.getAttribute('data-area') || areaElem.id || '') : '';
+        saveProjectScrollState(projectId, areaNow, y);
+        throttled = false;
+      }, 150);
+    });
+
+    // Bereichswechsel speichern (z.B. Tab-Klicks)
+    var areaTabs = projectRoot.querySelectorAll('[data-area]');
+    areaTabs.forEach(function(tab) {
+      tab.addEventListener('click', function() {
+        var y = window.scrollY || window.pageYOffset || 0;
+        saveProjectScrollState(projectId, this.getAttribute('data-area') || this.id || '', y);
+      });
+    });
+  }
+
+  // --- Beim Laden Scroll-Position und Bereich wiederherstellen ---
+  function restoreProjectScrollState() {
+    var projectRoot = document.querySelector('[data-project-id]');
+    if (!projectRoot) return;
+    var projectId = projectRoot.getAttribute('data-project-id');
+    if (!projectId) return;
+    var state = loadProjectScrollState(projectId);
+    if (!state) return;
+
+    // Bereich aktivieren (Tab, Section, etc.)
+    if (state.area) {
+      // Versuche, das Element mit data-area oder id zu finden und zu aktivieren
+      var areaElem = projectRoot.querySelector('[data-area="' + state.area + '"]') ||
+                     document.getElementById(state.area);
+      if (areaElem) {
+        // Deaktiviere alle anderen Bereiche
+        var allAreas = projectRoot.querySelectorAll('.project-area.active,[data-area].active');
+        allAreas.forEach(function(el) { el.classList.remove('active'); });
+        areaElem.classList.add('active');
+      }
+    }
+
+    // Nach Rendern scrollen
+    setTimeout(function() {
+      if (typeof state.scrollY === 'number') {
+        window.scrollTo(0, state.scrollY);
+      }
+    }, 50);
+  }
+
+  // --- Integration in Router ---
+  // Wir wollen nach jedem Navigieren zu einer Projektseite die Wiederherstellung initialisieren
+  function initProjectScrollIntegration() {
+    // Prüfe initial, ob wir auf einer Projektseite sind
+    restoreProjectScrollState();
+    setupProjectScrollTracking();
+
+    // Nach jedem Seitenwechsel prüfen
+    var origNavigateTo = navigateTo;
+    window.navigateTo = function(page) {
+      origNavigateTo(page);
+      // Nach kurzem Delay, damit DOM gerendert ist
+      setTimeout(function() {
+        restoreProjectScrollState();
+        setupProjectScrollTracking();
+      }, 100);
+    };
+  }
+
   function init() {
     try {
         // Legacy aliases for modules that still call unqualified function names.
@@ -399,6 +509,9 @@
       setupThemeToggle();
       setupExportImport();
       setupCalendarControls();
+
+      // --- Projekt-Scroll-Integration initialisieren ---
+      initProjectScrollIntegration();
 
       console.log('[' + NAMESPACE + '] App initialisiert.');
     } catch(e) {
