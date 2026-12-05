@@ -7297,45 +7297,85 @@ function knowledgeSaveError(what,result){
 // options.beforeSave(project,item) may change the project in the same server write (e.g. the buildout progress).
 function upsertKnowledgeDocument(projectId,documentId,name,markdown,onPhase,options){
   var opts=options||{};
+  return saveKnowledgeDocuments(projectId,[{documentId:documentId,name:name,markdown:markdown}],
+    onPhase?function(phase,info){onPhase(phase,info.message);}:null,
+    {beforeSave:opts.beforeSave?function(project,items){opts.beforeSave(project,items[0]);}:null}
+  ).then(function(saved){return saved[0];});
+}
+
+// Saves several KI documents efficiently: all history backups (plus options.alongside, e.g. a raw file save) run in
+// parallel, followed by a single project write and a single server confirmation. onPhase(phase,{message,done,total})
+// reports 'history', 'project' and 'save'. options.beforeSave(project,items) may change the project in that write.
+function saveKnowledgeDocuments(projectId,documents,onPhase,options){
+  var opts=options||{};
+  var report=onPhase||function(){};
   var project=window.DataLayer.getProjectById(projectId);
   if(!project)return Promise.reject(new Error('Projekt nicht gefunden.'));
   var hub=ensureProjectInfoHub(project);
-  var existing=documentId?hub.attachments.find(function(item){return item.id===documentId;}):null;
-  var fileName=existing?existing.name:knowledgeSafeFileName(name,'KI-Dokument-'+new Date().toISOString().slice(0,10));
-  if(!/\.md$/i.test(fileName))fileName+='.md';
-  var size=knowledgeBytes(markdown);
-  var withoutExisting=function(attachments,item){return getAttachmentTotalSize(attachments)-(item?item.size||0:0);};
-  if(size>MAX_ATTACHMENT_SIZE||withoutExisting(hub.attachments,existing)+size>MAX_TOTAL_ATTACHMENT_SIZE)
+  var withoutItems=function(attachments,items){
+    return getAttachmentTotalSize(attachments)-items.reduce(function(sum,item){return sum+(item?item.size||0:0);},0);
+  };
+  var prepared;
+  try{
+    prepared=(documents||[]).map(function(doc){
+      var existing=doc.documentId?hub.attachments.find(function(item){return item.id===doc.documentId;}):null;
+      var fileName=existing?existing.name:knowledgeSafeFileName(doc.name,'KI-Dokument-'+new Date().toISOString().slice(0,10));
+      if(!/\.md$/i.test(fileName))fileName+='.md';
+      var size=knowledgeBytes(doc.markdown);
+      if(size>MAX_ATTACHMENT_SIZE)throw new Error('Anhang-Limit pro Projekt erreicht.');
+      var previous=null;
+      if(existing){
+        try{previous=decodeKnowledgeDataUrl(existing.dataUrl);}catch(_errDecode){previous=null;}
+      }
+      return {existing:existing,id:existing?existing.id:window.DataLayer.generateId(),fileName:fileName,size:size,previous:previous,markdown:doc.markdown};
+    });
+  }catch(error){return Promise.reject(error);}
+  var addedSize=prepared.reduce(function(sum,doc){return sum+doc.size;},0);
+  if(withoutItems(hub.attachments,prepared.map(function(doc){return doc.existing;}))+addedSize>MAX_TOTAL_ATTACHMENT_SIZE)
     return Promise.reject(new Error('Anhang-Limit pro Projekt erreicht.'));
-  var previous=null;
-  if(existing){
-    try{previous=decodeKnowledgeDataUrl(existing.dataUrl);}catch(_errDecode){previous=null;}
-  }
-  var id=existing?existing.id:window.DataLayer.generateId();
-  if(onPhase)onPhase('history',(previous!==null?'Vorherige Version und ':'')+'neue Fassung ('+formatBytes(size)+') werden im Server-Verlauf gesichert …');
-  return postBackendJson('/api/project-knowledge/document-history',{
-    projectId:projectId,documentId:id,name:fileName,previousMarkdown:previous,markdown:markdown
-  }).then(function(){
-    if(onPhase)onPhase('project','Dokument wird ins Projekt übernommen …');
+  var total=prepared.length,done=0;
+  var historyMessage=total===1
+    ?(prepared[0].previous!==null?'Vorherige Version und ':'')+'neue Fassung ('+formatBytes(prepared[0].size)+') werden im Server-Verlauf gesichert …'
+    :total+' Dokumente ('+formatBytes(addedSize)+') werden parallel im Server-Verlauf gesichert …';
+  if(total)report('history',{message:historyMessage,done:0,total:total});
+  var backups=prepared.map(function(doc){
+    return postBackendJson('/api/project-knowledge/document-history',{
+      projectId:projectId,documentId:doc.id,name:doc.fileName,previousMarkdown:doc.previous,markdown:doc.markdown
+    }).then(function(){
+      done++;
+      if(total>1)report('history',{message:'Versionen gesichert: '+done+' von '+total+' ('+doc.fileName+')',done:done,total:total});
+    });
+  });
+  if(opts.alongside)backups.push(Promise.resolve(opts.alongside));
+  return Promise.all(backups).then(function(){
+    report('project',{message:total===1?'Dokument wird ins Projekt übernommen …':total+' Dokumente werden ins Projekt übernommen …',done:total,total:total});
     var latest=window.DataLayer.getProjectById(projectId);
     if(!latest)throw new Error('Projekt nicht gefunden.');
     var latestHub=ensureProjectInfoHub(latest);
-    var item=latestHub.attachments.find(function(entry){return entry.id===id;});
-    if(!existing&&item)throw new Error('Die Dokumentkennung ist bereits vergeben.');
-    if(withoutExisting(latestHub.attachments,item)+size>MAX_TOTAL_ATTACHMENT_SIZE)throw new Error('Anhang-Limit pro Projekt erreicht.');
-    if(!item){
-      item={id:id,kind:'ki-dokument',name:fileName,type:'text/markdown'};
-      latestHub.attachments.push(item);
-    }
-    item.size=size;
-    item.uploadedAt=new Date().toISOString();
-    item.dataUrl='data:text/markdown;charset=utf-8,'+encodeURIComponent(markdown);
-    if(opts.beforeSave)opts.beforeSave(latest,item);
+    var items=prepared.map(function(doc){
+      var item=latestHub.attachments.find(function(entry){return entry.id===doc.id;});
+      if(!doc.existing&&item)throw new Error('Die Dokumentkennung ist bereits vergeben.');
+      return item||null;
+    });
+    if(withoutItems(latestHub.attachments,items)+addedSize>MAX_TOTAL_ATTACHMENT_SIZE)throw new Error('Anhang-Limit pro Projekt erreicht.');
+    var now=new Date().toISOString();
+    items=prepared.map(function(doc,index){
+      var item=items[index];
+      if(!item){
+        item={id:doc.id,kind:'ki-dokument',name:doc.fileName,type:'text/markdown'};
+        latestHub.attachments.push(item);
+      }
+      item.size=doc.size;
+      item.uploadedAt=now;
+      item.dataUrl='data:text/markdown;charset=utf-8,'+encodeURIComponent(doc.markdown);
+      return item;
+    });
+    if(opts.beforeSave)opts.beforeSave(latest,items);
     if(!window.DataLayer.updateProject(latest))throw new Error('Projekt konnte nicht aktualisiert werden.');
-    return confirmKnowledgeProjectSave(onPhase?function(message){onPhase('save',message);}:null);
+    return confirmKnowledgeProjectSave(function(message){report('save',{message:message,done:total,total:total});});
   }).then(function(result){
     if(!result.ok)throw knowledgeSaveError('das Speichern des Projekts',result);
-    return {id:id,name:fileName};
+    return prepared.map(function(doc){return {id:doc.id,name:doc.fileName};});
   });
 }
 
@@ -11892,6 +11932,7 @@ window[NAMESPACE]={
   getCentralGitHubToken:getCentralGitHubToken,
   getGitHubApiToken:getGitHubApiToken,
   upsertKnowledgeDocument:upsertKnowledgeDocument,
+  saveKnowledgeDocuments:saveKnowledgeDocuments,
   setCentralGitHubToken:setCentralGitHubToken,
   generateAiKnowledgeForProject:generateAiKnowledgeForProject,
   createProjectFromGitHub:createProjectFromGitHub,
