@@ -495,14 +495,15 @@ function getProjectScrollStateKey(projectId, sectionName) {
  * Speichert Scroll-Position und Bereichsauswahl für ein Projekt+Bereich in localStorage.
  * @param {string} projectId
  * @param {string} sectionName
- * @param {object} stateObj - {scrollY: number, activeTab: string}
+ * @param {object} stateObj - {scrollY: number, activeTab: string, hubKey: string}
  */
 function saveProjectScrollState(projectId, sectionName, stateObj) {
   var key = getProjectScrollStateKey(projectId, sectionName);
   if (!key) return false;
   var state = {
     scrollY: typeof stateObj.scrollY === 'number' ? stateObj.scrollY : 0,
-    activeTab: typeof stateObj.activeTab === 'string' ? stateObj.activeTab : ''
+    activeTab: typeof stateObj.activeTab === 'string' ? stateObj.activeTab : '',
+    hubKey: typeof stateObj.hubKey === 'string' ? stateObj.hubKey : ''
   };
   return safeWriteLocalStorage(key, JSON.stringify(state));
 }
@@ -511,7 +512,7 @@ function saveProjectScrollState(projectId, sectionName, stateObj) {
  * Lädt Scroll-Position und Bereichsauswahl für ein Projekt+Bereich aus localStorage.
  * @param {string} projectId
  * @param {string} sectionName
- * @returns {object|null} {scrollY: number, activeTab: string} oder null
+ * @returns {object|null} {scrollY: number, activeTab: string, hubKey: string} oder null
  */
 function loadProjectScrollState(projectId, sectionName) {
   var key = getProjectScrollStateKey(projectId, sectionName);
@@ -523,11 +524,36 @@ function loadProjectScrollState(projectId, sectionName) {
     if (!parsed || typeof parsed !== 'object') return null;
     return {
       scrollY: typeof parsed.scrollY === 'number' ? parsed.scrollY : 0,
-      activeTab: typeof parsed.activeTab === 'string' ? parsed.activeTab : ''
+      activeTab: typeof parsed.activeTab === 'string' ? parsed.activeTab : '',
+      hubKey: typeof parsed.hubKey === 'string' ? parsed.hubKey : ''
     };
   } catch (_err) {
     return null;
   }
+}
+
+function findProjectScrollStateHub(projectId, hubKey) {
+  var roots = document.querySelectorAll('[data-project-id]');
+  var projectRoot = null;
+  for (var i = 0; i < roots.length; i++) {
+    if (roots[i].getAttribute('data-project-id') === String(projectId)) {
+      projectRoot = roots[i];
+      break;
+    }
+  }
+  if (!projectRoot || !hubKey) return null;
+  var hubs = projectRoot.querySelectorAll('.infohub-shell[data-hub-key]');
+  for (var j = 0; j < hubs.length; j++) {
+    if (hubs[j].getAttribute('data-hub-key') === hubKey) return hubs[j];
+  }
+  return null;
+}
+
+function getProjectScrollStateActiveTab(hub, getActiveTabFn) {
+  if (!hub) return '';
+  if (typeof getActiveTabFn === 'function') return getActiveTabFn(hub) || '';
+  var activeTab = hub.querySelector('.infohub-tab.active[data-tab]');
+  return activeTab ? activeTab.getAttribute('data-tab') || '' : '';
 }
 
 // === Scroll-Position und Bereichsauswahl speichern (Schritt 2/5) ===
@@ -537,7 +563,7 @@ function loadProjectScrollState(projectId, sectionName) {
  * Wird beim Rendern der Projekt-Detailansicht aufgerufen.
  * @param {string} projectId
  * @param {string} sectionName
- * @param {function} [getActiveTabFn] - Funktion, die den aktuellen Tab-Namen zurückgibt
+ * @param {function} [getActiveTabFn] - Funktion, die mit dem InfoHub den aktuellen Tab-Namen zurückgibt
  */
 function setupProjectScrollStateSaving(projectId, sectionName, getActiveTabFn) {
   if (!projectId || !sectionName) return;
@@ -545,18 +571,29 @@ function setupProjectScrollStateSaving(projectId, sectionName, getActiveTabFn) {
   // Debounce für Scroll-Events
   var debounceTimeout = null;
   var lastScrollY = window.scrollY || 0;
-  var lastActiveTab = (typeof getActiveTabFn === 'function') ? getActiveTabFn() : '';
+  var savedState = loadProjectScrollState(projectId, sectionName);
+  var activeHub = savedState && savedState.hubKey
+    ? findProjectScrollStateHub(projectId, savedState.hubKey)
+    : null;
+  var lastActiveTab = activeHub
+    ? getProjectScrollStateActiveTab(activeHub, getActiveTabFn)
+    : (savedState ? savedState.activeTab : '');
+  var lastHubKey = activeHub ? activeHub.getAttribute('data-hub-key') || '' : '';
 
-  function saveStateDebounced() {
+  function saveStateDebounced(hub) {
     var currentY = window.scrollY || 0;
-    var currentTab = (typeof getActiveTabFn === 'function') ? getActiveTabFn() : '';
+    hub = hub || activeHub;
+    var currentTab = getProjectScrollStateActiveTab(hub, getActiveTabFn);
+    var currentHubKey = hub ? hub.getAttribute('data-hub-key') || '' : '';
     // Nur speichern, wenn sich etwas geändert hat
-    if (currentY !== lastScrollY || currentTab !== lastActiveTab) {
+    if (currentY !== lastScrollY || currentTab !== lastActiveTab || currentHubKey !== lastHubKey) {
       lastScrollY = currentY;
       lastActiveTab = currentTab;
+      lastHubKey = currentHubKey;
       saveProjectScrollState(projectId, sectionName, {
         scrollY: currentY,
-        activeTab: currentTab
+        activeTab: currentTab,
+        hubKey: currentHubKey
       });
     }
   }
@@ -568,15 +605,19 @@ function setupProjectScrollStateSaving(projectId, sectionName, getActiveTabFn) {
 
   window.addEventListener('scroll', onScroll, {passive:true});
 
-  // Bereichs-/Tab-Wechsel: z.B. Klick auf Tab, Bereichsauswahl etc.
-  // Annahme: Bereichs-Tabs haben ein gemeinsames Attribut oder Klasse, z.B. data-project-tab
-  // und getActiveTabFn liefert den aktuellen Tab-Namen
-  var tabContainer = document.querySelector('[data-project-tabs]');
-  if (tabContainer) {
-    tabContainer.addEventListener('click', function (e) {
-      // Nach kurzem Delay speichern, damit der Tab-Wechsel im DOM reflektiert ist
-      setTimeout(saveStateDebounced, 50);
+  var projectRoots = document.querySelectorAll('[data-project-id]');
+  for (var i = 0; i < projectRoots.length; i++) {
+    if (projectRoots[i].getAttribute('data-project-id') !== String(projectId)) continue;
+    projectRoots[i].addEventListener('click', function (e) {
+      var target = e.target && e.target.closest ? e.target.closest('[data-action="infohub-tab"][data-tab]') : null;
+      var hub = target && target.closest ? target.closest('.infohub-shell[data-hub-key]') : null;
+      if (!hub || !this.contains(hub)) return;
+      activeHub = hub;
+      setTimeout(function () {
+        saveStateDebounced(hub);
+      }, 50);
     }, true);
+    break;
   }
 
   // Optional: Externen Hook zurückgeben, um bei expliziten Bereichswechseln zu speichern
@@ -601,16 +642,15 @@ function restoreProjectScrollState(projectId, sectionName, activateTabFn, opts) 
   if (!state) return;
 
   // 1. Bereich/Tab aktivieren, falls möglich
-  if (state.activeTab && typeof activateTabFn === 'function') {
+  var hub = state.hubKey ? findProjectScrollStateHub(projectId, state.hubKey) : null;
+  if (state.activeTab && hub) {
+    try {
+      selectInfoHubTab(hub, projectId, state.activeTab, false);
+    } catch (_err) {}
+  } else if (state.activeTab && typeof activateTabFn === 'function') {
     try {
       activateTabFn(state.activeTab);
     } catch (_err) {}
-  } else if (state.activeTab) {
-    // Fallback: Versuche Tab per DOM zu aktivieren
-    var tab = document.querySelector('.project-tab[data-tab-name="'+state.activeTab.replace(/"/g,'&quot;')+'"]');
-    if (tab && typeof tab.click === 'function' && !tab.classList.contains('active')) {
-      tab.click();
-    }
   }
 
   // 2. Scroll-Position wiederherstellen (ggf. mit Retry bei dynamischem Content)
@@ -674,24 +714,11 @@ function restoreProjectScrollState(projectId, sectionName, activateTabFn, opts) 
 /*
 setupProjectScrollStateSaving(
   projectId,
-  sectionName,
-  function() {
-    // Liefert den Namen des aktiven Bereichs/Tabs, z.B. aus DOM oder State
-    var active = document.querySelector('.project-tab.active[data-tab-name]');
-    return active ? active.getAttribute('data-tab-name') : '';
-  }
+  sectionName
 );
 
 // Nach Rendern des Bereichs:
-restoreProjectScrollState(
-  projectId,
-  sectionName,
-  function(tabName) {
-    // Optional: Aktiviere Tab per Code, z.B. Tab-UI
-    var tab = document.querySelector('.project-tab[data-tab-name="'+tabName.replace(/"/g,'&quot;')+'"]');
-    if(tab && typeof tab.click==='function' && !tab.classList.contains('active')) tab.click();
-  }
-);
+restoreProjectScrollState(projectId, sectionName);
 */
 
 function readJsonFromLocalStorage(key,fallback){
