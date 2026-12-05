@@ -194,7 +194,8 @@ test('each development keeps one linked task with subtasks, labels, links, notes
   session.notes='Passwort-Regeln klären';
   api.syncTask(session);
   const task=tasks[0];
-  assert.deepEqual(Array.from(task.subtasks,item=>item.completed),[true,true,false,false]);
+  assert.deepEqual(Array.from(task.subtasks,item=>item.completed),[true,true,false,false,false]);
+  assert.equal(task.subtasks[3].title,'Projektwissen prüfen & aktualisieren');
   assert.match(task.subtasks[1].title,/^Schritt 1: Formular – src\/login\.js · abcdef1$/);
   assert.equal(task.effortHours,1.75);
   assert.deepEqual(Array.from(labels,label=>label.name),['KI-Entwicklung','Feature','Tests']);
@@ -218,4 +219,56 @@ test('each development keeps one linked task with subtasks, labels, links, notes
   const snapshot=api.runSnapshot(session);
   assert.equal(snapshot.taskId,'task1');
   assert.equal(snapshot.steps[0].detail,'abcdef1 · +3/−0');
+});
+
+test('knowledge proposals are matched to documents and applied in the right section',()=>{
+  const {api}=load();
+  const raw={name:'Projektwissen (Rohdatei)',kind:'raw',text:'# Wissen\n\n## API\n- GET /a\n\n## Tests\n- node --test\n'};
+  const area={name:'Architektur.md',kind:'area',documentId:'d1',text:'# Architektur\n\n## Module\n- `src/calc.js`: add\n'};
+  const proposals=api.normalizeKnowledgeProposals({proposals:[
+    {document:'Architektur',section:'Module',action:'update',current:'- `src/calc.js`: add',proposed:'- `src/calc.js`: add, multiply',reason:'Commit abc'},
+    {document:'unbekannt',section:'API',action:'add',proposed:'- GET /b'},
+    {document:'Projektwissen (Rohdatei)',section:'Neu',action:'mention',proposed:'Siehe docs/ki-entwicklung/.'},
+    {document:'Projektwissen (Rohdatei)',section:'Tests',action:'remove',current:'gibt es nicht'},
+    {document:'Architektur.md',section:'Module',action:'update',current:'veraltet',proposed:'- `src/x.js`'}
+  ]},[raw,area]);
+  assert.equal(proposals.length,4);
+  assert.equal(proposals[0].docKey,'doc:d1');
+  assert.equal(proposals[1].docKey,'raw');
+  assert.equal(proposals[3].currentFound,false);
+  assert.equal(api.applyKnowledgeProposal(area.text,proposals[0]),'# Architektur\n\n## Module\n- `src/calc.js`: add, multiply\n');
+  assert.equal(api.applyKnowledgeProposal(raw.text,proposals[1]),'# Wissen\n\n## API\n- GET /a\n- GET /b\n\n## Tests\n- node --test\n');
+  assert.match(api.applyKnowledgeProposal(raw.text,proposals[2]),/- node --test\n\n## Neu\n\nSiehe docs\/ki-entwicklung\/\.\n$/);
+  assert.equal(api.applyKnowledgeProposal(area.text,proposals[3]),'# Architektur\n\n## Module\n- `src/calc.js`: add\n- `src/x.js`\n');
+});
+
+test('accepted knowledge changes are saved to the raw file and area documents, rejected ones are skipped',async()=>{
+  const posts=[],upserts=[];
+  const rawText='# Wissen\n\n## API\n- GET /a\n';
+  const project={id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'},aiKnowledge:{filePath:'data/project-knowledge/p.md',buildout:{steps:{stack:{documentId:'d1'}}}},
+    infoHub:{attachments:[{id:'d1',name:'Architektur.md',dataUrl:'data:text/markdown;charset=utf-8,'+encodeURIComponent('# Architektur\n\n## Module\n- a\n')}]}};
+  const fetch=async(url,init)=>{
+    if(url.startsWith('/api/ai/project-knowledge'))return {ok:true,status:200,text:async()=>rawText};
+    const body=init&&init.body?JSON.parse(init.body):{};
+    if(url==='/api/project-knowledge'){posts.push(body);return {ok:true,status:200,json:async()=>({ok:true,filePath:'data/project-knowledge/p.md',bytes:10})};}
+    return {ok:true,status:200,json:async()=>({ok:true})};
+  };
+  const {api,window}=load({fetch,DataLayer:{getProjectById:()=>project,getTasks:()=>[],updateProject(){}},
+    ProjectsModule:{getGitHubApiToken:()=>'',upsertKnowledgeDocument:async(...args)=>{upserts.push(args);return {id:args[1]};}}});
+  window.confirm=()=>true;
+  const session=api.createSession(project);
+  Object.assign(session,{request:'r',status:'completed'});
+  session.knowledgeReview={status:'pending',proposals:[
+    {id:'a',action:'add',docKey:'raw',docName:'Projektwissen (Rohdatei)',section:'API',proposed:'- GET /b',decision:'accepted'},
+    {id:'b',action:'add',docKey:'doc:d1',docName:'Architektur.md',section:'Module',proposed:'- b',decision:'accepted'},
+    {id:'c',action:'add',docKey:'raw',docName:'Projektwissen (Rohdatei)',section:'API',proposed:'- GET /nein',decision:'rejected'}
+  ]};
+  await api.applyKnowledgeDecisions(session);
+  assert.equal(session.knowledgeReview.status,'applied');
+  assert.equal(posts.length,1);
+  assert.equal(posts[0].markdown,'# Wissen\n\n## API\n- GET /a\n- GET /b\n');
+  assert.equal(posts[0].expectedMarkdown,rawText);
+  assert.equal(upserts.length,1);
+  assert.equal(upserts[0][1],'d1');
+  assert.equal(upserts[0][3],'# Architektur\n\n## Module\n- a\n- b\n');
 });

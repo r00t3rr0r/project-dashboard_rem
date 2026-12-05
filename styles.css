@@ -8360,3 +8360,46 @@ button.calendar-gitgraph-row:hover .calendar-gitgraph-body { transform: translat
 .dashboard-dev-process-log .is-error { color: var(--accent-red); }
 .dashboard-dev-process-log .is-warn { color: var(--accent-yellow); }
 @media (prefers-reduced-motion: reduce) { .dashboard-dev-process-steps li.is-running .material-symbols-rounded { animation: none; } }
+
+/* KI-Entwicklung: Projektwissen-Vorschläge im Abschluss */
+.ds-kp { border-color: color-mix(in srgb, var(--accent-purple) 45%, var(--border-color)); }
+.ds-kp-summary { color: var(--text-secondary); }
+.ds-kp-state { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+.ds-kp-state.is-ok { color: var(--accent-green); }
+.ds-kp-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 10px; }
+.ds-kp-toolbar .btn .material-symbols-rounded, .ds-kp-footer .btn .material-symbols-rounded { margin-right: 4px; font-size: 17px; }
+.ds-kp-counts { display: inline-flex; gap: 6px; margin-right: auto; font-size: 12px; }
+.ds-kp-counts span { padding: 2px 8px; border-radius: 99px; background: var(--progress-bg); }
+.ds-kp-counts .is-accepted { color: var(--accent-green); }
+.ds-kp-counts .is-rejected { color: var(--accent-red); }
+.ds-kp-list { list-style: none; padding: 0 !important; margin: 0; display: flex; flex-direction: column; gap: 10px; }
+.ds-kp-item { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border-color); border-left: 4px solid var(--text-muted); background: var(--bg-primary); transition: border-color .2s, opacity .2s; }
+.ds-kp-item.is-accepted { border-left-color: var(--accent-green); }
+.ds-kp-item.is-rejected { border-left-color: var(--accent-red); opacity: .6; }
+.ds-kp-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ds-kp-badge { padding: 2px 8px; border-radius: 6px; font-size: 11.5px; font-weight: 700; background: color-mix(in srgb, var(--accent-blue) 20%, transparent); color: var(--accent-blue); }
+.ds-kp-badge.is-update { background: color-mix(in srgb, var(--accent-yellow) 22%, transparent); color: var(--accent-yellow); }
+.ds-kp-badge.is-remove { background: color-mix(in srgb, var(--accent-red) 20%, transparent); color: var(--accent-red); }
+.ds-kp-badge.is-mention { background: color-mix(in srgb, var(--accent-purple) 22%, transparent); color: var(--accent-purple); }
+.ds-kp-target { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; min-width: 0; }
+.ds-kp-decide { margin-left: auto; display: inline-flex; gap: 6px; }
+.ds-kp-btn { display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 7px; border: 1px solid var(--border-color); background: transparent; color: var(--text-secondary); font: inherit; font-size: 12px; cursor: pointer; }
+.ds-kp-btn:disabled { opacity: .5; cursor: default; }
+.ds-kp-btn.is-accept:hover:not(:disabled), .ds-kp-btn.is-accept.is-active { border-color: var(--accent-green); color: var(--accent-green); }
+.ds-kp-btn.is-accept.is-active { background: color-mix(in srgb, var(--accent-green) 16%, transparent); }
+.ds-kp-btn.is-reject:hover:not(:disabled), .ds-kp-btn.is-reject.is-active { border-color: var(--accent-red); color: var(--accent-red); }
+.ds-kp-btn.is-reject.is-active { background: color-mix(in srgb, var(--accent-red) 14%, transparent); }
+.ds-kp-reason, .ds-kp-warn { display: flex; gap: 6px; align-items: flex-start; margin: 6px 0 0; font-size: 12.5px; color: var(--text-secondary); }
+.ds-kp-warn { color: var(--accent-yellow); }
+.ds-kp-compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; margin-top: 8px; }
+.ds-kp-old span, .ds-kp-new > span { display: block; font-size: 11.5px; font-weight: 600; color: var(--text-secondary); margin-bottom: 3px; }
+.ds-kp-new em { color: var(--accent-purple); font-style: normal; }
+.ds-kp-old pre { margin: 0; padding: 7px 9px; border-radius: 7px; white-space: pre-wrap; word-break: break-word; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; font-variant-ligatures: none; background: color-mix(in srgb, var(--accent-red) 10%, transparent); color: var(--text-primary); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--accent-red) 60%, transparent); }
+.ds-kp-new textarea { width: 100%; box-sizing: border-box; padding: 7px 9px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--accent-green) 45%, var(--border-color)); background: color-mix(in srgb, var(--accent-green) 8%, var(--bg-primary)); color: var(--text-primary); font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; font-variant-ligatures: none; resize: vertical; }
+.ds-kp-reset { margin-top: 6px; display: inline-flex; align-items: center; gap: 4px; border: 0; background: transparent; color: var(--accent-blue); font: inherit; font-size: 12px; cursor: pointer; padding: 0; }
+.ds-kp-footer { justify-content: flex-end; margin-top: 12px; }
+.ds-kp-done { list-style: none; padding: 0 !important; display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.ds-kp-done li { display: flex; gap: 6px; }
+.ds-kp-done li.is-accepted > .material-symbols-rounded { color: var(--accent-green); }
+.ds-kp-done li.is-rejected { opacity: .6; }
+.ds-kp-done small { display: block; color: var(--text-muted); white-space: pre-wrap; }

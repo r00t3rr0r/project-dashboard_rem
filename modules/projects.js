@@ -11639,6 +11639,7 @@ window[NAMESPACE]={
   syncAllRepositories:syncAllProjectRepositories,
   getCentralGitHubToken:getCentralGitHubToken,
   getGitHubApiToken:getGitHubApiToken,
+  upsertKnowledgeDocument:upsertKnowledgeDocument,
   setCentralGitHubToken:setCentralGitHubToken,
   generateAiKnowledgeForProject:generateAiKnowledgeForProject,
   createProjectFromGitHub:createProjectFromGitHub,

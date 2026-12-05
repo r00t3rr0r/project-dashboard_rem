@@ -224,6 +224,9 @@ function normalizeSession(session){
   if(session.plan)session.plan=normalizePlan(session.plan,true);
   session.live=null;
   if(!runners[session.id]&&(session.status==='planning'))session.status='plan-failed';
+  if(session.knowledgeReview&&session.knowledgeReview.status==='running'&&!runners[session.id]){
+    session.knowledgeReview.status='error';session.knowledgeReview.error='Prüfung wurde unterbrochen.';
+  }
   return session;
 }
 
@@ -481,7 +484,7 @@ async function loadKnowledge(session,project){
     if(!item||!item.documentId)return;
     var attachment=attachments.find(function(entry){return entry.id===item.documentId;});
     var text=attachment?decodeDataUrl(attachment.dataUrl):'';
-    if(text.trim())documents.push({name:attachment.name||item.fileName||key,kind:'area',text:text,summary:String(item.summary||'')});
+    if(text.trim())documents.push({name:attachment.name||item.fileName||key,kind:'area',documentId:attachment.id,text:text,summary:String(item.summary||'')});
   });
   return documents;
 }
@@ -1346,6 +1349,7 @@ async function finalize(session){
       }
     }
   }
+  if(!session.knowledgeReview||session.knowledgeReview.status==='error'||session.knowledgeReview.status==='running')await reviewKnowledge(session);
   exec.finishedAt=nowIso();
 }
 
@@ -1423,7 +1427,7 @@ async function runExecution(session){
       await finalize(session);
       session.status='completed';
       log(session,'success','Umsetzung','Entwicklung abgeschlossen: '+session.execution.commits.length+' Commits auf '+session.settings.workBranch+'.');
-      toast('KI-Entwicklung „'+session.title+'“ abgeschlossen.');
+      toast('KI-Entwicklung „'+session.title+'“ abgeschlossen.'+(session.knowledgeReview&&session.knowledgeReview.status==='pending'?' Bitte die Vorschläge zum Projektwissen im Abschluss prüfen.':''));
     }else if(steps.some(function(step){return step.status==='failed';})){
       session.status='failed';
       toast('KI-Entwicklung: Ein Schritt ist fehlgeschlagen – bitte prüfen.',true);
@@ -1440,6 +1444,203 @@ async function runExecution(session){
     syncTask(session);
     scheduleSave(session,true);
     render();
+  }
+}
+
+/* ---------- knowledge review (Abschluss) ---------- */
+
+// After the implementation the AI compares the changes with the project knowledge and proposes edits per document
+// and section. The user accepts, rejects or edits each proposal; accepted ones are saved through the versioned
+// knowledge paths (raw file endpoint and InfoHub documents).
+var KNOWLEDGE_ACTIONS={add:'Ergänzen',update:'Aktualisieren',remove:'Entfernen',mention:'Erwähnen'};
+var RAW_DOC_KEY='raw';
+
+function knowledgeDocKey(doc){return doc.kind==='raw'?RAW_DOC_KEY:'doc:'+doc.documentId;}
+
+function changeSummaryForKnowledge(session){
+  var plan=session.plan,budget=Math.max(4000,Math.floor((Number(session.settings.contextChars)||60000)*0.35));
+  var lines=['Auftrag: '+session.request,'Plan: '+(plan.title||session.title)+' – '+plan.summary];
+  plan.steps.forEach(function(step,index){
+    if(step.status!=='done')return;
+    lines.push('Schritt '+(index+1)+': '+step.title+(step.summary?' → '+step.summary:'')
+      +(step.diff?' | Dateien: '+step.diff.files.map(function(file){return file.path+' (+'+file.added+'/−'+file.removed+')';}).join(', '):'')
+      +(step.commit?' | Commit '+step.commit.sha.slice(0,7):''));
+  });
+  var text=lines.join('\n'),patches=[];
+  plan.steps.forEach(function(step){if(step.status==='done'&&step.diff&&step.diff.patch)patches.push(step.diff.patch);});
+  var remaining=budget-text.length;
+  if(remaining>1000&&patches.length)text+='\n\nDiffs (gekürzt):\n'+clip(patches.join('\n'),remaining);
+  return text;
+}
+
+function buildKnowledgeReviewPrompt(session,documents){
+  var budget=Math.max(3000,Number(session.settings.knowledgeChars)||14000);
+  var per=Math.floor(budget/Math.max(1,documents.length));
+  var docs=documents.map(function(doc){
+    var digest=digestDocument(doc.text,per);
+    return '### Dokument: '+doc.name+'\nAbschnitte: '+(splitSections(doc.text).map(function(section){return section.heading;}).filter(Boolean).join(' | ')||'keine')+'\n'+digest.text;
+  }).join('\n\n');
+  return [
+    'Du pflegst das Projektwissen eines Software-Projekts. Eine KI-Entwicklung wurde gerade abgeschlossen.',
+    'Prüfe, welche Fakten durch die Änderungen im Projektwissen ergänzt, aktualisiert, entfernt oder erwähnt werden müssen',
+    '(z. B. neue Funktionen, Dateien, Module, Endpunkte, Datenfelder, Konfiguration, Abhängigkeiten, Tests, Befehle, geänderte Abläufe).',
+    '','## Umgesetzte Entwicklung (Repository '+session.repo.owner+'/'+session.repo.repo+', Branch '+session.settings.workBranch+')',changeSummaryForKnowledge(session),
+    '','## Aktuelles Projektwissen',docs||'Es gibt noch kein Projektwissen. Schlage dann Ergänzungen für das Dokument "'+(documents[0]?documents[0].name:'Projektwissen (Rohdatei)')+'" vor.',
+    '','## Aufgabe',
+    'Antworte ausschließlich mit genau einem JSON-Objekt:',
+    '{"summary":"1-2 Sätze, was sich am Wissensstand ändert","proposals":[{"document":"exakter Dokumentname aus der Liste","section":"exakte vorhandene Überschrift oder neue Überschrift","action":"add|update|remove|mention","current":"nur bei update/remove: wörtlich zitierter vorhandener Text (eine bis wenige Zeilen)","proposed":"neuer Markdown-Text (bei remove leer)","reason":"kurze Begründung mit Bezug auf Datei/Commit"}]}',
+    'Regeln:',
+    '- Nur Fakten, die durch die Änderungen belegt sind; nichts erfinden.',
+    '- Höchstens 12 Vorschläge, jeder kurz und konkret; Stil und Struktur der Dokumente beibehalten (Stichpunkte, Pfade in Backticks).',
+    '- update/remove nur, wenn eine vorhandene Aussage durch die Änderungen falsch oder überholt ist; "current" muss exakt aus dem Dokument stammen.',
+    '- mention für kurze Hinweise oder Querverweise (z. B. auf das Entwicklungsprotokoll docs/ki-entwicklung/).',
+    '- Wenn nichts zu ändern ist: "proposals": [].'
+  ].join('\n');
+}
+
+function resolveKnowledgeDocument(documents,name){
+  var wanted=String(name||'').trim().toLowerCase();
+  return documents.find(function(doc){return doc.name.toLowerCase()===wanted;})
+    ||documents.find(function(doc){return wanted&&(doc.name.toLowerCase().indexOf(wanted)!==-1||wanted.indexOf(doc.name.toLowerCase().replace(/\.md$/,''))!==-1);})
+    ||documents.find(function(doc){return doc.kind==='raw';})||documents[0]||null;
+}
+
+function normalizeKnowledgeProposals(raw,documents){
+  return (Array.isArray(raw&&raw.proposals)?raw.proposals:[]).slice(0,12).map(function(item,index){
+    item=item&&typeof item==='object'?item:{};
+    var action=KNOWLEDGE_ACTIONS[item.action]?item.action:'add';
+    var doc=resolveKnowledgeDocument(documents,item.document);
+    var current=String(item.current||'').trim(),proposed=String(item.proposed||'').trim();
+    var proposal={
+      id:'kp-'+index+'-'+Math.random().toString(36).slice(2,8),action:action,
+      docKey:doc?knowledgeDocKey(doc):RAW_DOC_KEY,docName:doc?doc.name:'Projektwissen (Rohdatei)',
+      section:String(item.section||'Weiterentwicklungen').replace(/^#+\s*/,'').trim().slice(0,160)||'Weiterentwicklungen',
+      current:current.slice(0,4000),proposed:proposed.slice(0,6000),original:proposed.slice(0,6000),
+      reason:String(item.reason||'').trim().slice(0,600),decision:'pending'
+    };
+    proposal.currentFound=!current||!!(doc&&doc.text.indexOf(current)!==-1);
+    return proposal;
+  }).filter(function(proposal){return proposal.action==='remove'?proposal.current&&proposal.currentFound:!!proposal.proposed;});
+}
+
+// Inserts text at the end of a section (heading matched case-insensitively), or appends a new "## section".
+function insertIntoSection(text,section,addition){
+  var lines=String(text||'').replace(/\r\n/g,'\n').split('\n');
+  var wanted=section.trim().toLowerCase(),start=-1,level=0;
+  for(var index=0;index<lines.length;index++){
+    var match=lines[index].match(/^(#{1,6})\s+(.*?)\s*#*\s*$/);
+    if(match&&match[2].trim().toLowerCase()===wanted){start=index;level=match[1].length;break;}
+  }
+  if(start===-1)return String(text||'').replace(/\s*$/,'')+'\n\n## '+section+'\n\n'+addition+'\n';
+  var end=lines.length;
+  for(var next=start+1;next<lines.length;next++){
+    var heading=lines[next].match(/^(#{1,6})\s/);
+    if(heading&&heading[1].length<=level){end=next;break;}
+  }
+  var insertAt=end;
+  while(insertAt>start+1&&!lines[insertAt-1].trim())insertAt--;
+  lines.splice(insertAt,0,addition);
+  if(insertAt+1<lines.length&&lines[insertAt+1].trim())lines.splice(insertAt+1,0,'');
+  return lines.join('\n');
+}
+
+function applyKnowledgeProposal(text,proposal){
+  var current=proposal.current,proposed=String(proposal.proposed||'').trim();
+  if((proposal.action==='update'||proposal.action==='remove')&&current&&text.indexOf(current)!==-1){
+    return text.replace(current,proposal.action==='remove'?'':proposed).replace(/\n{3,}/g,'\n\n');
+  }
+  if(proposal.action==='remove')return text;
+  return insertIntoSection(text,proposal.section,proposed);
+}
+
+async function reviewKnowledge(session){
+  var project=getProject(session.projectId);
+  var review=session.knowledgeReview={status:'running',startedAt:nowIso(),proposals:[],summary:''};
+  render();
+  log(session,'info','Projektwissen','Prüfe, ob das Projektwissen ergänzt, aktualisiert oder korrigiert werden muss …');
+  try{
+    var documents=project?await loadKnowledge(session,project):[];
+    log(session,'file','Projektwissen',documents.length?documents.length+' Wissensdokument(e) geprüft: '+documents.map(function(doc){return doc.name+' ('+formatChars(doc.text.length)+')';}).join(', '):'Noch kein Projektwissen – Vorschläge werden für eine neue Rohdatei erstellt.');
+    var result=await aiJson(session,'Projektwissen prüfen',buildKnowledgeReviewPrompt(session,documents),{maxTokens:5000});
+    review.summary=String(result.data&&result.data.summary||'').trim();
+    review.proposals=normalizeKnowledgeProposals(result.data,documents);
+    review.status=review.proposals.length?'pending':'none';
+    review.checkedAt=nowIso();
+    if(review.proposals.length){
+      review.proposals.forEach(function(proposal){
+        log(session,'info','Projektwissen',KNOWLEDGE_ACTIONS[proposal.action]+' in „'+proposal.docName+'“ › '+proposal.section+(proposal.currentFound?'':' (Originalstelle nicht gefunden – wird im Abschnitt ergänzt)')+(proposal.reason?' – '+proposal.reason:''));
+      });
+      log(session,'success','Projektwissen',review.proposals.length+' Vorschläge zur Aktualisierung des Projektwissens – bitte im Abschluss bestätigen, bearbeiten oder ablehnen.');
+      toast('KI-Entwicklung: '+review.proposals.length+' Vorschläge für das Projektwissen warten auf deine Bestätigung.');
+    }else log(session,'success','Projektwissen','Keine Änderungen am Projektwissen nötig.'+(review.summary?' '+review.summary:''));
+  }catch(error){
+    if(isAbort(error)){review.status='error';review.error='Prüfung gestoppt.';throw error;}
+    review.status='error';review.error=error.message;
+    log(session,'error','Projektwissen','Prüfung des Projektwissens fehlgeschlagen: '+error.message);
+  }finally{
+    scheduleSave(session,true);
+    render();
+  }
+}
+
+async function rerunKnowledgeReview(session){
+  if(isRunning(session))return;
+  startRunner(session,'ai');
+  try{await reviewKnowledge(session);}catch(_err){}
+  finally{endRunner(session);syncTask(session);scheduleSave(session,true);render();}
+}
+
+async function saveRawKnowledge(project,markdown,expected){
+  var saved=await api('POST','/api/project-knowledge',{projectId:project.id,projectTitle:projectTitle(project),markdown:markdown,expectedMarkdown:expected});
+  if(!saved||!saved.filePath)throw new Error('Der Server hat die Wissensdatei nicht bestätigt.');
+  var fresh=getProject(project.id);
+  if(fresh){
+    fresh.aiKnowledge=fresh.aiKnowledge&&typeof fresh.aiKnowledge==='object'?fresh.aiKnowledge:{};
+    fresh.aiKnowledge.filePath=saved.filePath;
+    fresh.aiKnowledge.lastKnowledgeSize=Number(saved.bytes)||markdown.length;
+    fresh.aiKnowledge.lastEditedAt=nowIso();
+    window.DataLayer.updateProject(fresh);
+  }
+}
+
+async function applyKnowledgeDecisions(session){
+  var review=session.knowledgeReview;
+  if(!review||review.status!=='pending'||ui.knowledgeApplying)return;
+  var accepted=review.proposals.filter(function(proposal){return proposal.decision==='accepted';});
+  var undecided=review.proposals.filter(function(proposal){return proposal.decision==='pending';}).length;
+  if(undecided&&!window.confirm(undecided+' Vorschlag/Vorschläge sind noch offen und werden als abgelehnt behandelt. Fortfahren?'))return;
+  var project=getProject(session.projectId);
+  if(!project){toast('Projekt nicht gefunden.',true);return;}
+  ui.knowledgeApplying=true;render();
+  try{
+    var documents=await loadKnowledge(session,project);
+    var groups={};
+    accepted.forEach(function(proposal){(groups[proposal.docKey]=groups[proposal.docKey]||[]).push(proposal);});
+    var saved=[];
+    for(var key in groups){
+      var doc=documents.find(function(item){return knowledgeDocKey(item)===key;});
+      var text=doc?doc.text:'# Projektwissen: '+projectTitle(project)+'\n';
+      var updated=groups[key].reduce(applyKnowledgeProposal,text);
+      if(updated===text)continue;
+      if(key===RAW_DOC_KEY)await saveRawKnowledge(project,updated,doc?doc.text:null);
+      else{
+        if(!window.ProjectsModule||typeof window.ProjectsModule.upsertKnowledgeDocument!=='function')throw new Error('Wissensdokumente können nicht gespeichert werden.');
+        await window.ProjectsModule.upsertKnowledgeDocument(project.id,doc.documentId,doc.name,updated);
+      }
+      saved.push((doc?doc.name:'Projektwissen (Rohdatei)')+' ('+groups[key].length+')');
+      log(session,'success','Projektwissen','Gespeichert: '+(doc?doc.name:'neue Rohdatei')+' – '+groups[key].length+' Änderung(en), '+formatChars(text.length)+' → '+formatChars(updated.length)+'.',updated);
+    }
+    review.proposals.forEach(function(proposal){if(proposal.decision==='pending')proposal.decision='rejected';});
+    review.status='applied';review.appliedAt=nowIso();review.savedDocuments=saved;
+    var rejected=review.proposals.filter(function(proposal){return proposal.decision==='rejected';}).length;
+    log(session,'success','Projektwissen','Projektwissen aktualisiert: '+accepted.length+' übernommen, '+rejected+' abgelehnt'+(saved.length?' · '+saved.join(', '):'')+'.');
+    toast(accepted.length?'Projektwissen aktualisiert ('+accepted.length+' Änderungen).':'Vorschläge abgelehnt – Projektwissen unverändert.');
+  }catch(error){
+    log(session,'error','Projektwissen','Projektwissen konnte nicht gespeichert werden: '+error.message);
+    toast('Projektwissen konnte nicht gespeichert werden: '+error.message,true);
+  }finally{
+    ui.knowledgeApplying=false;
+    syncTask(session);scheduleSave(session,true);render();
   }
 }
 
@@ -1463,13 +1664,15 @@ function ensureLabelId(name){
 // Once the implementation started, the task stays active until completion, so paused or failed runs remain visible.
 function taskStatusFor(session){
   if(session.status==='planning'||session.status==='executing'||session.status==='paused'||session.status==='failed')return 'in-progress';
-  if(session.status==='completed')return session.execution&&session.execution.pullRequest&&session.execution.pullRequest.url?'review':'done';
+  var review=session.knowledgeReview;
+  if(session.status==='completed')return (session.execution&&session.execution.pullRequest&&session.execution.pullRequest.url)||(review&&review.status!=='applied'&&review.status!=='none')?'review':'done';
   return 'todo';
 }
 
 function taskStatusDetail(session){
   var failed=session.plan&&session.plan.steps.find(function(step){return step.status==='failed';});
   if(failed)return clip('Schritt „'+failed.title+'“: '+(failed.lastError||'fehlgeschlagen'),240);
+  if(session.knowledgeReview&&session.knowledgeReview.status==='pending')return session.knowledgeReview.proposals.length+' Vorschläge zum Projektwissen warten auf Bestätigung';
   var done=session.plan?session.plan.steps.filter(function(step){return step.status==='done'||step.status==='skipped';}).length:0;
   return session.plan?done+' von '+session.plan.steps.length+' Schritten umgesetzt':'';
 }
@@ -1513,6 +1716,8 @@ function buildTaskSubtasks(session,previous){
     var suffix=step.status==='skipped'?' (übersprungen)':step.status==='failed'?' (fehlgeschlagen)':'';
     list.push(subtask(step.id,'Schritt '+(index+1)+': '+step.title+(files.length?' – '+files.join(', '):'')+(step.commit?' · '+step.commit.sha.slice(0,7):'')+suffix,step.status==='done'||step.status==='skipped'));
   });
+  var review=session.knowledgeReview;
+  if(planned)list.push(subtask('knowledge','Projektwissen prüfen & aktualisieren'+(review&&review.status==='pending'?' – '+review.proposals.length+' Vorschläge warten auf Bestätigung':''),!!review&&(review.status==='applied'||review.status==='none')));
   if(planned)list.push(subtask('finalize','Abschluss: Entwicklungsprotokoll'+(session.settings.createPullRequest?' & Pull Request':'')+' · Review',session.status==='completed'));
   return list;
 }
@@ -1555,6 +1760,14 @@ function buildTaskNotes(session,previous){
   if(exec&&exec.pushPending)add('push-pending','Push ausstehend – Commits liegen noch nicht vollständig auf GitHub.');
   if(exec&&exec.pullRequestError)add('pr-error','Pull Request konnte nicht erstellt werden: '+exec.pullRequestError);
   if(session.status==='completed')add('completed','Entwicklung abgeschlossen: '+(exec&&exec.commits?exec.commits.length:0)+' Commits'+(exec&&exec.pullRequest&&exec.pullRequest.url?', Pull Request '+exec.pullRequest.url:'')+'.');
+  var review=session.knowledgeReview;
+  if(review&&review.status==='pending')add('knowledge','Projektwissen: '+review.proposals.length+' Vorschläge warten auf Bestätigung in der KI-Entwicklung.'+(review.summary?' '+review.summary:''));
+  if(review&&review.status==='none')add('knowledge','Projektwissen geprüft: keine Änderungen nötig.');
+  if(review&&review.status==='applied'){
+    var taken=review.proposals.filter(function(proposal){return proposal.decision==='accepted';});
+    add('knowledge','Projektwissen aktualisiert: '+taken.length+' Änderung(en) übernommen'+(review.savedDocuments&&review.savedDocuments.length?' in '+review.savedDocuments.join(', '):'')+'.'
+      +(taken.length?'\n'+taken.map(function(proposal){return '- '+KNOWLEDGE_ACTIONS[proposal.action]+': '+proposal.docName+' › '+proposal.section;}).join('\n'):''));
+  }
   if(session.notes.trim())add('insights','Erkenntnisse: '+session.notes.trim());
   return notes;
 }
@@ -1713,13 +1926,13 @@ function render(){
 
 function focusKey(element){
   if(element.id)return {id:element.id};
-  if(element.getAttribute('data-ds-field'))return {field:element.getAttribute('data-ds-field'),step:element.getAttribute('data-step-id')||''};
+  if(element.getAttribute('data-ds-field'))return {field:element.getAttribute('data-ds-field'),step:element.getAttribute('data-step-id')||'',kp:element.getAttribute('data-kp-id')||''};
   return null;
 }
 function findByKey(root,key){
   if(!key)return null;
   if(key.id)return document.getElementById(key.id);
-  return root.querySelector('[data-ds-field="'+key.field+'"]'+(key.step?'[data-step-id="'+key.step+'"]':''));
+  return root.querySelector('[data-ds-field="'+key.field+'"]'+(key.step?'[data-step-id="'+key.step+'"]':'')+(key.kp?'[data-kp-id="'+key.kp+'"]':''));
 }
 
 function renderNow(){
@@ -2021,7 +2234,8 @@ function renderDoneStage(session){
   });
   var duration=exec.startedAt&&exec.finishedAt?formatDuration(new Date(exec.finishedAt)-new Date(exec.startedAt)):'–';
   function metric(name,value,label){return '<div class="ds-metric">'+icon(name)+'<strong>'+esc(value)+'</strong><span>'+esc(label)+'</span></div>';}
-  return '<div class="ds-stage-intro is-success">'+icon('verified')+'<div><h3>Entwicklung abgeschlossen</h3><p>'+esc(plan.title||session.title)+' wurde in '+plan.steps.filter(function(step){return step.status==='done';}).length+' von '+plan.steps.length+' Schritten umgesetzt.</p></div></div>'
+  return '<div class="ds-stage-intro is-success">'+icon('verified')+'<div><h3>Entwicklung abgeschlossen'+(session.knowledgeReview&&session.knowledgeReview.status==='pending'?' – Projektwissen prüfen':'')+'</h3><p>'+esc(plan.title||session.title)+' wurde in '+plan.steps.filter(function(step){return step.status==='done';}).length+' von '+plan.steps.length+' Schritten umgesetzt.</p></div></div>'
+    +renderKnowledgeReview(session)
     +'<div class="ds-metrics">'+metric('commit',exec.commits.length,'Commits')+metric('description',Object.keys(files).length,'Dateien')+metric('add','+'+added,'Zeilen hinzugefügt')+metric('remove','−'+removed,'Zeilen entfernt')+metric('timer',duration,'Laufzeit')+'</div>'
     +'<section class="ds-card"><h4>'+icon('link')+'Ergebnisse</h4><ul class="ds-link-list">'
     +'<li>'+icon('fork_right')+'<a href="'+esc(branchUrl(session,session.settings.workBranch))+'" target="_blank" rel="noopener noreferrer">Branch '+esc(session.settings.workBranch)+'</a></li>'
@@ -2037,6 +2251,58 @@ function renderDoneStage(session){
     +'<footer class="ds-actions"><button type="button" class="btn btn-secondary" data-ds-action="download-report">'+icon('download')+'Bericht (Markdown)</button>'
     +'<button type="button" class="btn btn-secondary" data-ds-action="stage" data-stage="execution">'+icon('construction')+'Schritte ansehen</button>'
     +'<button type="button" class="btn btn-primary" data-ds-action="new">'+icon('add')+'Neue Entwicklung</button></footer>';
+}
+
+function renderKnowledgeReview(session){
+  var review=session.knowledgeReview;
+  var running=isRunning(session);
+  var head='<section class="ds-card ds-kp" id="ds-knowledge-review"><h4>'+icon('neurology')+'Projektwissen aktualisieren'
+    +(review&&review.proposals&&review.proposals.length?'<span class="ds-count">'+review.proposals.length+'</span>':'')+'</h4>';
+  var rerun='<button type="button" class="btn btn-secondary" data-ds-action="kp-rerun"'+(running||ui.knowledgeApplying?' disabled':'')+'>'+icon('refresh')+'Neu prüfen</button>';
+  if(!review)return head+'<p class="ds-hint">Noch nicht geprüft.</p><div class="ds-actions-inline">'+rerun+'</div></section>';
+  if(review.status==='running')return head+'<p class="ds-kp-state">'+icon('progress_activity','ds-spin')+'Die KI vergleicht die Änderungen mit dem Projektwissen …</p></section>';
+  if(review.status==='error')return head+'<p class="ds-error">'+icon('error')+esc(review.error||'Prüfung fehlgeschlagen.')+'</p><div class="ds-actions-inline">'+rerun+'</div></section>';
+  if(review.status==='none')return head+'<p class="ds-kp-state is-ok">'+icon('check_circle')+'Keine Änderungen am Projektwissen nötig.</p>'+(review.summary?'<p class="ds-hint">'+esc(review.summary)+'</p>':'')+'<div class="ds-actions-inline">'+rerun+'</div></section>';
+  var counts={accepted:0,rejected:0,pending:0};
+  review.proposals.forEach(function(proposal){counts[proposal.decision]++;});
+  if(review.status==='applied'){
+    return head+'<p class="ds-kp-state is-ok">'+icon('check_circle')+counts.accepted+' Änderung(en) übernommen, '+counts.rejected+' abgelehnt'
+      +(review.appliedAt?' · '+esc(formatDateTime(review.appliedAt)):'')+'.</p>'
+      +(review.savedDocuments&&review.savedDocuments.length?'<p class="ds-hint">Gespeichert in: '+esc(review.savedDocuments.join(', '))+' (mit Versionsverlauf)</p>':'')
+      +'<details data-ds-keep="kp-applied"><summary>Entscheidungen anzeigen</summary><ul class="ds-kp-done">'+review.proposals.map(function(proposal){
+        return '<li class="is-'+proposal.decision+'">'+icon(proposal.decision==='accepted'?'check':'close')+'<span><strong>'+esc(KNOWLEDGE_ACTIONS[proposal.action])+'</strong> '+esc(proposal.docName)+' › '+esc(proposal.section)+'<small>'+esc(clip(proposal.proposed||proposal.current,200))+'</small></span></li>';
+      }).join('')+'</ul></details><div class="ds-actions-inline">'+rerun+'</div></section>';
+  }
+  var busy=ui.knowledgeApplying||running;
+  var items=review.proposals.map(function(proposal){
+    var attr=' data-kp-id="'+esc(proposal.id)+'"';
+    var edited=proposal.proposed!==proposal.original;
+    return '<li class="ds-kp-item is-'+proposal.decision+'">'
+      +'<div class="ds-kp-head"><span class="ds-kp-badge is-'+proposal.action+'">'+esc(KNOWLEDGE_ACTIONS[proposal.action])+'</span>'
+      +'<span class="ds-kp-target">'+icon('description')+esc(proposal.docName)+' <span aria-hidden="true">›</span> '+esc(proposal.section)+'</span>'
+      +'<span class="ds-kp-decide">'
+      +'<button type="button" class="ds-kp-btn is-accept'+(proposal.decision==='accepted'?' is-active':'')+'" data-ds-action="kp-accept"'+attr+(busy?' disabled':'')+' aria-pressed="'+(proposal.decision==='accepted')+'">'+icon('check')+'Übernehmen</button>'
+      +'<button type="button" class="ds-kp-btn is-reject'+(proposal.decision==='rejected'?' is-active':'')+'" data-ds-action="kp-reject"'+attr+(busy?' disabled':'')+' aria-pressed="'+(proposal.decision==='rejected')+'">'+icon('close')+'Ablehnen</button>'
+      +'</span></div>'
+      +(proposal.reason?'<p class="ds-kp-reason">'+icon('info')+esc(proposal.reason)+'</p>':'')
+      +(!proposal.currentFound?'<p class="ds-kp-warn">'+icon('warning')+'Die bisherige Stelle wurde im Dokument nicht gefunden – der neue Text wird im Abschnitt ergänzt.</p>':'')
+      +'<div class="ds-kp-compare">'
+      +(proposal.current?'<div class="ds-kp-old"><span>'+(proposal.action==='remove'?'Wird entfernt':'Bisher')+'</span><pre>'+esc(proposal.current)+'</pre></div>':'')
+      +(proposal.action!=='remove'?'<label class="ds-kp-new"><span>'+(proposal.current?'Neu':'Wird ergänzt')+' <small>(bearbeitbar)</small>'+(edited?' <em>bearbeitet</em>':'')+'</span>'
+        +'<textarea rows="'+Math.min(10,Math.max(2,proposal.proposed.split('\n').length+1))+'" data-ds-field="kp-proposed"'+attr+(busy?' disabled':'')+'>'+esc(proposal.proposed)+'</textarea></label>':'')
+      +'</div>'
+      +(edited?'<button type="button" class="ds-kp-reset" data-ds-action="kp-reset"'+attr+'>'+icon('undo')+'KI-Vorschlag wiederherstellen</button>':'')
+      +'</li>';
+  }).join('');
+  return head
+    +(review.summary?'<p class="ds-kp-summary">'+esc(review.summary)+'</p>':'')
+    +'<div class="ds-kp-toolbar"><span class="ds-kp-counts"><span class="is-accepted">'+counts.accepted+' übernehmen</span><span class="is-rejected">'+counts.rejected+' ablehnen</span><span class="is-pending">'+counts.pending+' offen</span></span>'
+    +'<button type="button" class="btn btn-secondary" data-ds-action="kp-accept-all"'+(busy?' disabled':'')+'>'+icon('done_all')+'Alle übernehmen</button>'
+    +'<button type="button" class="btn btn-secondary" data-ds-action="kp-reject-all"'+(busy?' disabled':'')+'>'+icon('block')+'Alle ablehnen</button></div>'
+    +'<ol class="ds-kp-list">'+items+'</ol>'
+    +'<div class="ds-actions-inline ds-kp-footer">'+rerun
+    +'<button type="button" class="btn btn-primary" data-ds-action="kp-apply"'+(busy?' disabled':'')+'>'+icon(ui.knowledgeApplying?'progress_activity':'save',ui.knowledgeApplying?'ds-spin':'')
+    +(ui.knowledgeApplying?'Wird gespeichert …':'Entscheidungen anwenden ('+counts.accepted+' übernehmen)')+'</button></div></section>';
 }
 
 function renderSide(session){
@@ -2146,6 +2412,10 @@ function download(name,text,type){
   setTimeout(function(){URL.revokeObjectURL(link.href);link.remove();},500);
 }
 
+function findProposal(session,id){
+  return session&&session.knowledgeReview?(session.knowledgeReview.proposals||[]).find(function(item){return item.id===id;}):null;
+}
+
 function findStep(session,stepId){
   return session&&session.plan?session.plan.steps.find(function(step){return step.id===stepId;}):null;
 }
@@ -2252,6 +2522,29 @@ function handleAction(action,target){
     case 'start-execution':runExecution(session);return;
     case 'retry-pr':retryPullRequest(session);return;
     case 'open-task':openTask(session);return;
+    case 'kp-accept':case 'kp-reject':{
+      var proposal=findProposal(session,target.getAttribute('data-kp-id'));
+      if(proposal){
+        var decision=action==='kp-accept'?'accepted':'rejected';
+        proposal.decision=proposal.decision===decision?'pending':decision;
+        log(session,'info','Projektwissen',(proposal.decision==='pending'?'Entscheidung zurückgesetzt':proposal.decision==='accepted'?'Übernehmen':'Ablehnen')+': '+KNOWLEDGE_ACTIONS[proposal.action]+' in „'+proposal.docName+'“ › '+proposal.section);
+        scheduleSave(session);render();
+      }
+      return;
+    }
+    case 'kp-accept-all':case 'kp-reject-all':
+      (session.knowledgeReview&&session.knowledgeReview.proposals||[]).forEach(function(item){item.decision=action==='kp-accept-all'?'accepted':'rejected';});
+      log(session,'info','Projektwissen',action==='kp-accept-all'?'Alle Vorschläge zum Übernehmen markiert.':'Alle Vorschläge abgelehnt.');
+      scheduleSave(session);render();return;
+    case 'kp-reset':{
+      var reset=findProposal(session,target.getAttribute('data-kp-id'));
+      if(reset){reset.proposed=reset.original;scheduleSave(session);render();}
+      return;
+    }
+    case 'kp-apply':applyKnowledgeDecisions(session);return;
+    case 'kp-rerun':
+      if(session.knowledgeReview&&session.knowledgeReview.status==='pending'&&!window.confirm('Neu prüfen verwirft die aktuellen Vorschläge und Entscheidungen. Fortfahren?'))return;
+      rerunKnowledgeReview(session);return;
     case 'retry-step':{
       var retry=findStep(session,stepId);
       if(retry){retry.status='pending';retry.lastError='';log(session,'info','Steuerung','Schritt „'+retry.title+'“ wird wiederholt.');}
@@ -2324,6 +2617,15 @@ function handleField(target){
       if(isFinite(number)&&number>=0)session.settings[key]=Math.round(number);
     }else session.settings[key]=typeof DEFAULT_SETTINGS[key]==='boolean'?!!value:String(value).trim();
     if(key==='workBranch')session.settings.workBranchManual=true;
+  }else if(field==='kp-proposed'){
+    var proposal=findProposal(session,target.getAttribute('data-kp-id'));
+    if(!proposal)return;
+    proposal.proposed=String(value);
+    if(proposal.decision==='pending')proposal.decision='accepted';
+    var item=target.closest('.ds-kp-item');
+    if(item&&!item.classList.contains('is-accepted')){render();}
+    scheduleSave(session);
+    return;
   }else if(field==='notes'){
     session.notes=String(value);
   }else if(field.indexOf('plan-')===0&&session.plan){
@@ -2417,7 +2719,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();
