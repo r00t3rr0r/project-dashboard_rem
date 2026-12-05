@@ -19,9 +19,13 @@ var MEETING_ACTIVE_PROJECT_KEY='meeting_active_project';
 var MEETING_PROTOCOL_DEFAULT_STATUS='open';
 var PROJECT_PAGE_DRAFT_KEY='projektDashboard.projectPageDraft';
 var PROJECT_PAGE_STATE_KEY='projektDashboard.projectPageState';
+var PROJECT_SCROLL_ACTIVE_CONTEXT_KEY='projektDashboard.scrollState.active';
 var PROJECT_PAGE_STATE_SAVE_DELAY_MS=500;
 var projectPageStateSaveTimer=null;
 var lastSavedProjectPageState=null;
+var activeProjectScrollContext=null;
+var projectScrollTrackingBound=false;
+var projectScrollRestoreRequested=false;
 var SECRET_VIEW_STATE={};
 var HOSTING_CHECKS={};
 var HOSTING_CHECKS_ERROR='';
@@ -504,7 +508,9 @@ function saveProjectScrollState(projectId, sectionName, stateObj) {
     scrollY: typeof stateObj.scrollY === 'number' ? stateObj.scrollY : 0,
     activeTab: typeof stateObj.activeTab === 'string' ? stateObj.activeTab : ''
   };
-  return safeWriteLocalStorage(key, JSON.stringify(state));
+  var serialized = JSON.stringify(state);
+  if (safeReadLocalStorage(key) === serialized) return true;
+  return safeWriteLocalStorage(key, serialized);
 }
 
 /**
@@ -530,61 +536,6 @@ function loadProjectScrollState(projectId, sectionName) {
   }
 }
 
-// === Scroll-Position und Bereichsauswahl speichern (Schritt 2/5) ===
-
-/**
- * Initialisiert das Speichern der Scroll-Position und Bereichsauswahl für Projektseiten.
- * Wird beim Rendern der Projekt-Detailansicht aufgerufen.
- * @param {string} projectId
- * @param {string} sectionName
- * @param {function} [getActiveTabFn] - Funktion, die den aktuellen Tab-Namen zurückgibt
- */
-function setupProjectScrollStateSaving(projectId, sectionName, getActiveTabFn) {
-  if (!projectId || !sectionName) return;
-
-  // Debounce für Scroll-Events
-  var debounceTimeout = null;
-  var lastScrollY = window.scrollY || 0;
-  var lastActiveTab = (typeof getActiveTabFn === 'function') ? getActiveTabFn() : '';
-
-  function saveStateDebounced() {
-    var currentY = window.scrollY || 0;
-    var currentTab = (typeof getActiveTabFn === 'function') ? getActiveTabFn() : '';
-    // Nur speichern, wenn sich etwas geändert hat
-    if (currentY !== lastScrollY || currentTab !== lastActiveTab) {
-      lastScrollY = currentY;
-      lastActiveTab = currentTab;
-      saveProjectScrollState(projectId, sectionName, {
-        scrollY: currentY,
-        activeTab: currentTab
-      });
-    }
-  }
-
-  function onScroll() {
-    if (debounceTimeout) clearTimeout(debounceTimeout);
-    debounceTimeout = setTimeout(saveStateDebounced, 120);
-  }
-
-  window.addEventListener('scroll', onScroll, {passive:true});
-
-  // Bereichs-/Tab-Wechsel: z.B. Klick auf Tab, Bereichsauswahl etc.
-  // Annahme: Bereichs-Tabs haben ein gemeinsames Attribut oder Klasse, z.B. data-project-tab
-  // und getActiveTabFn liefert den aktuellen Tab-Namen
-  var tabContainer = document.querySelector('[data-project-tabs]');
-  if (tabContainer) {
-    tabContainer.addEventListener('click', function (e) {
-      // Nach kurzem Delay speichern, damit der Tab-Wechsel im DOM reflektiert ist
-      setTimeout(saveStateDebounced, 50);
-    }, true);
-  }
-
-  // Optional: Externen Hook zurückgeben, um bei expliziten Bereichswechseln zu speichern
-  return {
-    saveNow: saveStateDebounced
-  };
-}
-
 /**
  * Stellt nach Seiten-Reload die Scroll-Position und Bereichsauswahl für ein Projekt+Bereich wieder her.
  * Sollte direkt nach dem Rendern des Bereichs aufgerufen werden.
@@ -605,12 +556,6 @@ function restoreProjectScrollState(projectId, sectionName, activateTabFn, opts) 
     try {
       activateTabFn(state.activeTab);
     } catch (_err) {}
-  } else if (state.activeTab) {
-    // Fallback: Versuche Tab per DOM zu aktivieren
-    var tab = document.querySelector('.project-tab[data-tab-name="'+state.activeTab.replace(/"/g,'&quot;')+'"]');
-    if (tab && typeof tab.click === 'function' && !tab.classList.contains('active')) {
-      tab.click();
-    }
   }
 
   // 2. Scroll-Position wiederherstellen (ggf. mit Retry bei dynamischem Content)
@@ -669,30 +614,104 @@ function restoreProjectScrollState(projectId, sectionName, activateTabFn, opts) 
   }
 }
 
-// === Integration: Automatisches Setup beim Rendern eines Projekts ===
-// Beispiel für Verwendung im Render-Code eines Bereichs:
-/*
-setupProjectScrollStateSaving(
-  projectId,
-  sectionName,
-  function() {
-    // Liefert den Namen des aktiven Bereichs/Tabs, z.B. aus DOM oder State
-    var active = document.querySelector('.project-tab.active[data-tab-name]');
-    return active ? active.getAttribute('data-tab-name') : '';
-  }
-);
+function getProjectScrollSection(hub){
+  if(!hub)return '';
+  if(hub.classList.contains('project-infohub'))return 'wissen';
+  if(hub.classList.contains('project-hosting-hub'))return 'hosting';
+  if(hub.classList.contains('project-details-hub'))return 'details';
+  return '';
+}
 
-// Nach Rendern des Bereichs:
-restoreProjectScrollState(
-  projectId,
-  sectionName,
-  function(tabName) {
-    // Optional: Aktiviere Tab per Code, z.B. Tab-UI
-    var tab = document.querySelector('.project-tab[data-tab-name="'+tabName.replace(/"/g,'&quot;')+'"]');
-    if(tab && typeof tab.click==='function' && !tab.classList.contains('active')) tab.click();
+function getProjectScrollContext(){
+  if(activeProjectScrollContext)return activeProjectScrollContext;
+  activeProjectScrollContext=readJsonFromLocalStorage(PROJECT_SCROLL_ACTIVE_CONTEXT_KEY,null);
+  return activeProjectScrollContext;
+}
+
+function setProjectScrollContext(projectId,section){
+  if(!projectId||!section)return;
+  activeProjectScrollContext={projectId:String(projectId),section:String(section)};
+  safeWriteLocalStorage(PROJECT_SCROLL_ACTIVE_CONTEXT_KEY,JSON.stringify(activeProjectScrollContext));
+}
+
+function saveActiveProjectScrollState(force){
+  var context=getProjectScrollContext();
+  var page=byId('projects');
+  if(!context||!page||(!force&&!page.classList.contains('active')))return;
+  var projectList=byId('project-list');
+  if(!projectList)return;
+  var card=null;
+  projectList.querySelectorAll('.project-card[data-project-id]').forEach(function(candidate){
+    if(candidate.getAttribute('data-project-id')===context.projectId)card=candidate;
+  });
+  if(!card)return;
+  var hub=null;
+  card.querySelectorAll('.infohub-shell').forEach(function(candidate){
+    if(getProjectScrollSection(candidate)===context.section)hub=candidate;
+  });
+  if(!hub)return;
+  var activeTab=hub.querySelector('.infohub-tab.active');
+  saveProjectScrollState(context.projectId,context.section,{
+    scrollY:window.scrollY||window.pageYOffset||0,
+    activeTab:activeTab?activeTab.getAttribute('data-tab')||'':''
+  });
+}
+
+function setupProjectScrollTracking(){
+  if(projectScrollTrackingBound)return;
+  projectScrollTrackingBound=true;
+  var projectList=byId('project-list');
+  if(projectList){
+    projectList.addEventListener('click',function(evt){
+      var target=evt.target;
+      var hub=target&&target.closest?target.closest('.infohub-shell'):null;
+      var card=hub&&hub.closest?hub.closest('.project-card[data-project-id]'):null;
+      var section=getProjectScrollSection(hub);
+      if(card&&section)setProjectScrollContext(card.getAttribute('data-project-id'),section);
+    },true);
   }
-);
-*/
+  var scrollTimer=null;
+  window.addEventListener('scroll',function(){
+    if(scrollTimer)window.clearTimeout(scrollTimer);
+    scrollTimer=window.setTimeout(function(){
+      scrollTimer=null;
+      saveActiveProjectScrollState();
+    },500);
+  },{passive:true});
+}
+
+function restoreProjectSectionStates(){
+  var projectList=byId('project-list');
+  if(!projectList)return;
+  projectList.querySelectorAll('.project-card[data-project-id]').forEach(function(card){
+    var projectId=card.getAttribute('data-project-id');
+    card.querySelectorAll('.infohub-shell').forEach(function(hub){
+      var state=loadProjectScrollState(projectId,getProjectScrollSection(hub));
+      if(state&&state.activeTab)selectInfoHubTab(hub,projectId,state.activeTab,false,false);
+    });
+  });
+  var context=getProjectScrollContext();
+  if(!context)return;
+  var activeHub=null;
+  projectList.querySelectorAll('.project-card[data-project-id]').forEach(function(card){
+    if(card.getAttribute('data-project-id')!==context.projectId)return;
+    card.querySelectorAll('.infohub-shell').forEach(function(hub){
+      if(getProjectScrollSection(hub)===context.section)activeHub=hub;
+    });
+  });
+  if(!activeHub)return;
+  restoreProjectScrollState(context.projectId,context.section,function(tab){
+    selectInfoHubTab(activeHub,context.projectId,tab,false,false);
+  },{maxWaitMs:2600});
+}
+
+function onProjectPageActivated(page){
+  if(page==='projects'){
+    projectScrollRestoreRequested=true;
+  }else{
+    saveActiveProjectScrollState(true);
+  }
+}
 
 function readJsonFromLocalStorage(key,fallback){
   var raw=safeReadLocalStorage(key);
@@ -3829,8 +3848,12 @@ function infohubTilesHtml(tabs,projectId){
   }).join('')+'</div>';
 }
 
-function infohubActiveTab(tabs,key){
+function infohubActiveTab(tabs,key,projectId,section){
   var active=INFOHUB_TAB_STATE[key];
+  if(!active&&projectId){
+    var state=loadProjectScrollState(projectId,section);
+    active=state&&state.activeTab;
+  }
   return tabs.some(function(tab){return tab.id===active;})?active:'overview';
 }
 
@@ -3864,7 +3887,7 @@ function renderInfoHub(project,flow){
   ];
   if(isAdmin)tabs.push({id:'ai',icon:'auto_awesome',label:'KI-Wissen',status:aiStatus,
     summary:aiState.lastGeneratedAt?'Letzter Lauf: '+formatDateTime(aiState.lastGeneratedAt):(aiState.filePath?'Wissensdatei vorhanden':'Noch nicht erzeugt')});
-  var active=infohubActiveTab(tabs,project.id);
+  var active=infohubActiveTab(tabs,project.id,project.id,'wissen');
   function panel(tabId,content){return infohubPanelHtml(tabId,active,project.id,'infohub',content);}
 
   var stats=[
@@ -4292,7 +4315,7 @@ function renderHostingHub(project,canEdit){
       summary:deadlines.length?deadlines[0].label+': '+formatDate(deadlines[0].value):'Keine Termine hinterlegt'},
     {id:'edit',icon:canEdit?'edit':'description',label:canEdit?'Bearbeiten':'Alle Angaben',attrs:' data-hosting-edit'}
   ];
-  var active=infohubActiveTab(tabs,key);
+  var active=infohubActiveTab(tabs,key,project.id,'hosting');
   function panel(tabId,content,attrs){return infohubPanelHtml(tabId,active,project.id,'hosting',content,attrs);}
 
   var quickLinks=(liveUrl||adminUrl)?'<div class="infohub-actions hosting-quick-links">'
@@ -4370,7 +4393,7 @@ function renderProjectDetailsHub(project,blocks,info){
     {id:'meeting',icon:'groups',label:'Meeting',status:info.meetingClosed?{cls:'unknown',text:'Closed'}:{cls:'ok',text:'Open'},
       summary:info.meetingEntries+' Einträge'}
   ];
-  var active=infohubActiveTab(tabs,key);
+  var active=infohubActiveTab(tabs,key,project.id,'details');
   function panel(tabId,icon,title,description,content){
     return infohubPanelHtml(tabId,active,project.id,'details',infohubPanelHead(icon,title,description,'')+content);
   }
@@ -4788,13 +4811,17 @@ function render(){
   if(!config.fromDashboard&&typeof window.dispatchEvent==='function'&&typeof CustomEvent==='function'){
     window.dispatchEvent(new CustomEvent('projects:rendered'));
   }
-  var shouldRestoreState=projectsPageIsActive&&!projectPageWasActive&&config.restoreState!==false;
+  var shouldRestoreState=projectsPageIsActive&&(!projectPageWasActive||projectScrollRestoreRequested)&&config.restoreState!==false;
   projectPageWasActive=projectsPageIsActive;
 
   if(!shouldRestoreState)return;
+  projectScrollRestoreRequested=false;
 
   window.setTimeout(function(){
-    if(projectsPage.classList.contains('active'))restoreProjectPageState();
+    if(projectsPage.classList.contains('active')){
+      restoreProjectPageState();
+      restoreProjectSectionStates();
+    }
   },0);
 }
 
@@ -11366,8 +11393,13 @@ function commitProjectWorkflow(projectId,workflowId,dispatch){
 function updateProjectWorkflow(projectId,workflowId){
   return commitProjectWorkflow(projectId,workflowId,true);
 }
-function selectInfoHubTab(hubElement,projectId,tab,focusTab){
+function selectInfoHubTab(hubElement,projectId,tab,focusTab,persist){
   if(!hubElement||!tab)return;
+  var matchingTab=false;
+  hubElement.querySelectorAll('.infohub-tab').forEach(function(button){
+    if(button.getAttribute('data-tab')===tab)matchingTab=true;
+  });
+  if(!matchingTab)return;
   INFOHUB_TAB_STATE[hubElement.getAttribute('data-hub-key')||projectId]=tab;
   hubElement.querySelectorAll('[data-infohub-panel]').forEach(function(panel){
     panel.hidden=panel.getAttribute('data-infohub-panel')!==tab;
@@ -11378,6 +11410,14 @@ function selectInfoHubTab(hubElement,projectId,tab,focusTab){
     button.setAttribute('aria-selected',String(on));
     if(on&&focusTab)button.focus();
   });
+  var section=getProjectScrollSection(hubElement);
+  if(persist!==false&&projectId&&section){
+    setProjectScrollContext(projectId,section);
+    saveProjectScrollState(projectId,section,{
+      scrollY:window.scrollY||window.pageYOffset||0,
+      activeTab:tab
+    });
+  }
 }
 
 // Infohub actions are shared by the projects page and the dashboard mirror; form fields are read relative to the clicked infohub.
@@ -11812,6 +11852,7 @@ function init(){
 
     bindForm();
     bindListActions();
+    setupProjectScrollTracking();
     bindRepoAdmin();
     var contextButton=byId('project-context-btn');
     if(contextButton){
@@ -11851,6 +11892,7 @@ if(window.addEventListener)window.addEventListener('aiProviderChanged',function(
 window[NAMESPACE]={
   bindInfoHubActions:bindInfoHubActions,
   render:render,
+  onPageActivated:onProjectPageActivated,
   renderDashboardHostingStatus:function(project){return renderHostingStatus(project,true);},
   renderDashboardHostingServer:function(project){return renderHostingServerSummary(project,true);},
   renderDashboardHostingCertificate:function(project){return renderHostingCertificateSummary(project,true);},

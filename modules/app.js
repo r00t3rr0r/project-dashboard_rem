@@ -139,6 +139,9 @@ function navigateTo(page){
 
   updatePageMeta(page);
   saveActivePage(page);
+  if(window.ProjectsModule&&typeof window.ProjectsModule.onPageActivated==='function'){
+    window.ProjectsModule.onPageActivated(page);
+  }
 
   var sidebar=document.querySelector('.sidebar');
   if(sidebar&&window.innerWidth<=1024){
