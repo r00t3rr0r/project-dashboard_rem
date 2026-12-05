@@ -585,8 +585,91 @@ function setupProjectScrollStateSaving(projectId, sectionName, getActiveTabFn) {
   };
 }
 
+/**
+ * Stellt nach Seiten-Reload die Scroll-Position und Bereichsauswahl für ein Projekt+Bereich wieder her.
+ * Sollte direkt nach dem Rendern des Bereichs aufgerufen werden.
+ * @param {string} projectId
+ * @param {string} sectionName
+ * @param {function} [activateTabFn] - Funktion, die einen Tab-Namen aktiviert (z.B. Tab-UI), erhält activeTab als Argument
+ * @param {object} [opts] - {maxWaitMs: number, scrollContainer: HTMLElement}
+ */
+function restoreProjectScrollState(projectId, sectionName, activateTabFn, opts) {
+  opts = opts || {};
+  var maxWaitMs = typeof opts.maxWaitMs === 'number' ? opts.maxWaitMs : 2200;
+  var scrollContainer = opts.scrollContainer || window;
+  var state = loadProjectScrollState(projectId, sectionName);
+  if (!state) return;
+
+  // 1. Bereich/Tab aktivieren, falls möglich
+  if (state.activeTab && typeof activateTabFn === 'function') {
+    try {
+      activateTabFn(state.activeTab);
+    } catch (_err) {}
+  } else if (state.activeTab) {
+    // Fallback: Versuche Tab per DOM zu aktivieren
+    var tab = document.querySelector('.project-tab[data-tab-name="'+state.activeTab.replace(/"/g,'&quot;')+'"]');
+    if (tab && typeof tab.click === 'function' && !tab.classList.contains('active')) {
+      tab.click();
+    }
+  }
+
+  // 2. Scroll-Position wiederherstellen (ggf. mit Retry bei dynamischem Content)
+  var targetY = typeof state.scrollY === 'number' ? state.scrollY : 0;
+  var start = Date.now();
+  var lastScroll = -1;
+  var tryScroll = function() {
+    // Wenn ein scrollContainer gesetzt ist, scrolle dort, sonst window
+    var scroller = scrollContainer;
+    var canScroll = (scroller === window)
+      ? (document.body && document.body.scrollHeight > 0)
+      : (scroller && scroller.scrollHeight > scroller.clientHeight);
+    if (!canScroll) {
+      if (Date.now() - start < maxWaitMs) {
+        setTimeout(tryScroll, 80);
+      }
+      return;
+    }
+    // Prüfe, ob Scrollhöhe groß genug ist
+    var maxY = (scroller === window)
+      ? Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)
+      : scroller.scrollHeight;
+    if (maxY < targetY + 10 && Date.now() - start < maxWaitMs) {
+      setTimeout(tryScroll, 120);
+      return;
+    }
+    // Scrollen
+    if (scroller === window) {
+      window.scrollTo({top: targetY, behavior: 'auto'});
+    } else {
+      scroller.scrollTop = targetY;
+    }
+    // Prüfe, ob Scrollen erfolgreich war, ansonsten noch einmal versuchen (z.B. bei nachgeladenem Content)
+    if ((scroller === window ? window.scrollY : scroller.scrollTop) < targetY - 5 && Date.now() - start < maxWaitMs) {
+      setTimeout(tryScroll, 120);
+    }
+  };
+
+  // Versuche initial nach kurzer Zeit, damit DOM fertig ist
+  setTimeout(tryScroll, 60);
+
+  // Optional: Bei dynamisch nachgeladenen Inhalten nachsteuern (MutationObserver)
+  if (typeof MutationObserver === 'function') {
+    var observer = new MutationObserver(function() {
+      tryScroll();
+    });
+    var observeTarget = (scrollContainer === window)
+      ? document.body
+      : scrollContainer;
+    if (observeTarget) {
+      observer.observe(observeTarget, {childList: true, subtree: true});
+      setTimeout(function() {
+        try { observer.disconnect(); } catch(_e){}
+      }, maxWaitMs);
+    }
+  }
+}
+
 // === Integration: Automatisches Setup beim Rendern eines Projekts ===
-// (Diese Integration wird im nächsten Schritt weiter ausgebaut.)
 // Beispiel für Verwendung im Render-Code eines Bereichs:
 /*
 setupProjectScrollStateSaving(
@@ -596,6 +679,17 @@ setupProjectScrollStateSaving(
     // Liefert den Namen des aktiven Bereichs/Tabs, z.B. aus DOM oder State
     var active = document.querySelector('.project-tab.active[data-tab-name]');
     return active ? active.getAttribute('data-tab-name') : '';
+  }
+);
+
+// Nach Rendern des Bereichs:
+restoreProjectScrollState(
+  projectId,
+  sectionName,
+  function(tabName) {
+    // Optional: Aktiviere Tab per Code, z.B. Tab-UI
+    var tab = document.querySelector('.project-tab[data-tab-name="'+tabName.replace(/"/g,'&quot;')+'"]');
+    if(tab && typeof tab.click==='function' && !tab.classList.contains('active')) tab.click();
   }
 );
 */
