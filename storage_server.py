@@ -11,6 +11,7 @@ from contextlib import contextmanager
 import queue
 import sqlite3
 import shutil
+import signal
 import socket
 import sys
 import threading
@@ -23,6 +24,8 @@ import urllib.request
 import hosting_monitor
 import repo_search
 import dev_workspace
+import dev_runtime
+import dev_browser
 import screenshot_capture
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -3089,18 +3092,29 @@ class StorageHandler(BaseHTTPRequestHandler):
 
         try:
             if parsed.path == '/api/dev/capabilities':
-                result = {'ok': True, 'checksEnabled': DEV_CHECKS_ENABLED, 'maxEdits': dev_workspace.MAX_EDITS}
+                result = {'ok': True, 'checksEnabled': DEV_CHECKS_ENABLED, 'maxEdits': dev_workspace.MAX_EDITS,
+                          'runtimeEnabled': DEV_CHECKS_ENABLED, 'browserAvailable': DEV_CHECKS_ENABLED and dev_browser.available()}
             elif parsed.path == '/api/dev/sessions':
                 result = {'ok': True, 'sessions': dev_workspace.list_sessions(DEV_SESSIONS_DIR, param('projectId'))}
             elif parsed.path == '/api/dev/session':
                 result = {'ok': True, 'session': dev_workspace.load_session(DEV_SESSIONS_DIR, param('projectId'), param('sessionId'))}
             elif parsed.path == '/api/dev/status':
                 result = dev_workspace.status(DEV_WORKSPACE_DIR, param('sessionId'))
+            elif parsed.path == '/api/dev/runtime':
+                session_id = dev_workspace.validate_session_id(param('sessionId'))
+                result = dev_runtime.status(session_id, int(param('since') or 0))
+            elif parsed.path == '/api/dev/browser':
+                session_id = dev_workspace.validate_session_id(param('sessionId'))
+                dev_runtime.touch(session_id)
+                result = dev_browser.snapshot(session_id, int(param('sinceFrame') or -1))
             else:
                 self._send_json({'error': 'Nicht gefunden.'}, status=404)
                 return
-        except dev_workspace.DevWorkspaceError as exc:
+        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError) as exc:
             self._send_json({'error': str(exc)}, status=exc.status)
+            return
+        except ValueError:
+            self._send_json({'error': 'Ungueltige Parameter.'}, status=400)
             return
         except (OSError, subprocess.SubprocessError) as exc:
             self._send_json({'error': 'KI-Entwicklung: ' + str(exc)}, status=500)
@@ -3150,12 +3164,16 @@ class StorageHandler(BaseHTTPRequestHandler):
                     result['push'] = dev_workspace.push(DEV_WORKSPACE_DIR, session_id, token)
             elif path == '/api/dev/push':
                 result = dev_workspace.push(DEV_WORKSPACE_DIR, session_id, token)
+            elif path.startswith('/api/dev/runtime/') or path.startswith('/api/dev/browser/'):
+                result = self._handle_dev_verification(path, payload)
+                if result is None:
+                    return
             elif path == '/api/dev/pull-request':
                 result = dev_workspace.create_pull_request(DEV_WORKSPACE_DIR, session_id, payload.get('title'), payload.get('body'), token)
             else:
                 self._send_json({'error': 'Nicht gefunden.'}, status=404)
                 return
-        except dev_workspace.DevWorkspaceError as exc:
+        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError) as exc:
             self._send_json({'error': str(exc)}, status=exc.status)
             return
         except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
@@ -3195,11 +3213,30 @@ class StorageHandler(BaseHTTPRequestHandler):
             DEV_RUNS[key] = {'run': run, 'seen': time.monotonic()}
         return {'ok': True}
 
+    def _handle_dev_verification(self, path, payload):
+        session_id = dev_workspace.validate_session_id(payload.get('sessionId'))
+        if path.endswith('/stop'):
+            return dev_runtime.stop(session_id) if path.startswith('/api/dev/runtime/') else dev_browser.stop(session_id)
+        if not DEV_CHECKS_ENABLED:
+            self._send_json({'error': 'Das Ausfuehren von Projektcode ist deaktiviert. Setze PROJECT_DASHBOARD_DEV_CHECKS=1 nach eigener Pruefung.'}, status=403)
+            return None
+        if path == '/api/dev/runtime/start':
+            workspace, _meta = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)
+            return dev_runtime.start(session_id, workspace, payload.get('startCommand'), payload.get('installCommand') or '',
+                                     payload.get('readyPath') or '/')
+        if path == '/api/dev/runtime/request':
+            return dev_runtime.request(session_id, payload.get('method'), payload.get('path'), payload.get('headers'),
+                                       payload.get('body'), payload.get('timeout') or 20)
+        if path == '/api/dev/browser/run':
+            return dev_browser.start(session_id, dev_runtime.base_url(session_id), payload.get('steps'), payload.get('slowMo', 350))
+        raise dev_workspace.DevWorkspaceError('Nicht gefunden.', status=404)
+
     def _handle_dev_session_delete(self, parsed):
         if not self._require_admin():
             return
         params = parse_qs(parsed.query or '')
         try:
+            dev_runtime.stop(str((params.get('sessionId') or [''])[0]).strip())
             result = dev_workspace.delete_session(DEV_SESSIONS_DIR, DEV_WORKSPACE_DIR,
                                                   str((params.get('projectId') or [''])[0]).strip(),
                                                   str((params.get('sessionId') or [''])[0]).strip())
@@ -3922,4 +3959,9 @@ if __name__ == '__main__':
     httpd = DashboardHTTPServer((HOST, PORT), StorageHandler)
     threading.Thread(target=run_hosting_monitor, daemon=True, name='hosting-monitor').start()
     print(f'Storage server listening on http://{HOST}:{PORT}')
-    httpd.serve_forever()
+    # SIGTERM (e.g. systemd stop) otherwise skips atexit, which stops the isolated verification servers.
+    signal.signal(signal.SIGTERM, lambda *_args: sys.exit(0))
+    try:
+        httpd.serve_forever()
+    finally:
+        dev_runtime.stop_all()

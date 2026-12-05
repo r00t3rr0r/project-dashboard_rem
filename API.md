@@ -338,7 +338,7 @@ HTTP-Header des jeweiligen Befehls; er wird nie gespeichert. Jede Sitzung (`sess
 
 | Methode & Pfad | Body / Query | Zweck |
 |---|---|---|
-| `GET /api/dev/capabilities` | – | `{"checksEnabled":bool,"maxEdits":60}` |
+| `GET /api/dev/capabilities` | – | `{"checksEnabled":bool,"maxEdits":60,"runtimeEnabled":bool,"browserAvailable":bool}` |
 | `GET /api/dev/sessions?projectId=` | – | Gespeicherte Sitzungen (Zusammenfassungen, neueste zuerst) |
 | `GET /api/dev/session?projectId=&sessionId=` | – | Vollständige Sitzung |
 | `POST /api/dev/session` | `{projectId, session}` | Sitzung speichern (max. 8 MB, `data/dev-sessions/`) |
@@ -356,6 +356,13 @@ HTTP-Header des jeweiligen Befehls; er wird nie gespeichert. Jede Sitzung (`sess
 | `POST /api/dev/pull-request` | `{sessionId, title, body}` | Pull Request `workBranch → baseBranch`; existiert schon einer, wird er zurückgegeben |
 | `POST /api/dev/run` | `{sessionId, taskId, projectId, title, kind, status, percent, label, elapsedSeconds, branch, repo, steps[], logs[], live}` bzw. `{sessionId, finished:true}` | Live-Prozessstatus melden (alle 2,5 s während eines Laufs; Einträge verfallen nach 120 s ohne Aktualisierung) |
 | `GET /api/dev/runs` | – | Laufende Entwicklungen für das Dashboard; für alle angemeldeten Rollen |
+| `POST /api/dev/runtime/start` | `{sessionId, startCommand, installCommand?, readyPath?}` | Anwendung isoliert starten (`$PORT`, Host 127.0.0.1, Umgebung ohne Secrets; max. 3 gleichzeitig, Leerlauf-Stopp 30 min) |
+| `GET /api/dev/runtime?sessionId=&since=` | – | Status (`installing`/`starting`/`running`/`failed`/`stopped`), Port, Fehler und neue Logzeilen |
+| `POST /api/dev/runtime/request` | `{sessionId, method, path, headers?, body?}` | HTTP-Anfrage nur an den isolierten Server (relativer Pfad, keine Weiterleitungen); Antwort mit Status, Headern, Body (gekürzt, Secrets maskiert), Dauer |
+| `POST /api/dev/runtime/stop` | `{sessionId}` | Prüfserver stoppen |
+| `POST /api/dev/browser/run` | `{sessionId, steps[], slowMo?}` | Browser-Szenario in Headless-Chromium starten; Aktionen `goto`, `click`, `fill`, `press`, `select`, `check`, `waitFor`, `expectText`, `expectVisible`, `expectHidden`, `expectUrl`, `wait` |
+| `GET /api/dev/browser?sessionId=&sinceFrame=` | – | Live-Stand: Schritte mit Status/Fehler, aktueller Screenshot (JPEG, nur wenn neu), Konsole, JavaScript- und Netzwerkfehler |
+| `POST /api/dev/browser/stop` | `{sessionId}` | Szenario abbrechen |
 | `POST /api/ai/dev-generate` | `{devPrompt, model?, maxTokens?, contextTokens?, temperature?}` | Ollama-Proxy (Remote-/Tailscale-Betrieb) als NDJSON-Stream `{"type":"delta"|"done"|"error"}`; `num_ctx` 4096–131072 (Standard 32768), Ausgabe bis 16384 Tokens |
 
 Änderungen (`edits[]`): `{"op":"replace","path","search","replace"}` ersetzt genau ein Vorkommen (Fallback:

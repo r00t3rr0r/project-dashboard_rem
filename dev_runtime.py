@@ -1,0 +1,301 @@
+"""Isolated runtime of a project under development (KI-Entwicklung › Prüfung).
+
+Starts the project's app from a session working copy as its own process group on a free 127.0.0.1 port, with an
+environment stripped of dashboard settings and secrets. HTTP requests from the verification step are only sent to
+that port and never follow redirects, so tests cannot reach other hosts. Runtimes stop on request, when idle for
+IDLE_SECONDS, or when the dashboard server exits. Running project code is only allowed when the server enables it
+(PROJECT_DASHBOARD_DEV_CHECKS=1, checked by the caller).
+"""
+
+import atexit
+import collections
+import http.client
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import threading
+import time
+
+import repo_search
+
+MAX_RUNTIMES = 3
+IDLE_SECONDS = 30 * 60
+READY_TIMEOUT_SECONDS = 120
+INSTALL_TIMEOUT_SECONDS = 900
+MAX_LOG_LINES = 600
+MAX_BODY_CHARS = 30000
+MAX_REQUEST_BODY = 200 * 1024
+METHODS = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS')
+_SECRET_ENV = re.compile(r'(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE|CREDENTIAL|AUTH)', re.IGNORECASE)
+_DROPPED_ENV_PREFIXES = ('PROJECT_DASHBOARD_', 'OLLAMA_', 'GITHUB_', 'GH_', 'AWS_', 'AZURE_', 'GOOGLE_', 'OPENAI_', 'ANTHROPIC_')
+
+_runtimes = {}
+_lock = threading.RLock()
+
+
+class RuntimeError_(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def _now():
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def isolated_env(port):
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(_DROPPED_ENV_PREFIXES) and not _SECRET_ENV.search(key)}
+    env.update(PORT=str(port), HOST='127.0.0.1', HOSTNAME='127.0.0.1', BIND='127.0.0.1', NODE_ENV='development',
+               CI='1', BROWSER='none', GIT_TERMINAL_PROMPT='0', PYTHONUNBUFFERED='1')
+    return env
+
+
+class _Runtime(object):
+    def __init__(self, session_id, path, start_command, install_command, ready_path):
+        self.session_id = session_id
+        self.path = path
+        self.start_command = start_command
+        self.install_command = install_command
+        self.ready_path = ready_path
+        self.port = _free_port()
+        self.state = 'installing' if install_command else 'starting'
+        self.logs = collections.deque(maxlen=MAX_LOG_LINES)
+        self.log_seq = 0
+        self.process = None
+        self.exit_code = None
+        self.error = ''
+        self.started_at = _now()
+        self.ready_at = ''
+        self.last_used = time.monotonic()
+        self.stopping = False
+
+    def log(self, line, source='app'):
+        text = repo_search.mask_secrets(str(line).rstrip('\n'))[:2000]
+        with _lock:
+            self.log_seq += 1
+            self.logs.append({'seq': self.log_seq, 'source': source, 'text': text})
+
+    def snapshot(self, since=0):
+        with _lock:
+            logs = [entry for entry in self.logs if entry['seq'] > since]
+            return {'ok': True, 'state': self.state, 'port': self.port, 'baseUrl': 'http://127.0.0.1:' + str(self.port),
+                    'startCommand': self.start_command, 'installCommand': self.install_command, 'readyPath': self.ready_path,
+                    'startedAt': self.started_at, 'readyAt': self.ready_at, 'exitCode': self.exit_code, 'error': self.error,
+                    'logs': logs[-300:], 'logSeq': self.log_seq}
+
+
+def _pump(runtime, stream, source):
+    for raw in iter(stream.readline, b''):
+        runtime.log(raw.decode('utf-8', errors='replace'), source)
+    stream.close()
+
+
+def _kill(process):
+    if not process or process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def _probe(port, path):
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+    try:
+        connection.request('GET', path or '/')
+        return connection.getresponse().status
+    finally:
+        connection.close()
+
+
+def _boot(runtime):
+    env = isolated_env(runtime.port)
+    if runtime.install_command:
+        runtime.log('$ ' + runtime.install_command, 'system')
+        try:
+            install = subprocess.Popen(['/bin/bash', '-c', runtime.install_command], cwd=runtime.path, env=env,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+            runtime.process = install
+            reader = threading.Thread(target=_pump, args=(runtime, install.stdout, 'install'), daemon=True)
+            reader.start()
+            code = install.wait(timeout=INSTALL_TIMEOUT_SECONDS)
+            reader.join(timeout=2)
+        except subprocess.TimeoutExpired:
+            _kill(runtime.process)
+            code = -1
+            runtime.log('Installation nach ' + str(INSTALL_TIMEOUT_SECONDS) + ' s abgebrochen.', 'system')
+        if runtime.stopping:
+            return
+        if code != 0:
+            with _lock:
+                runtime.state, runtime.exit_code = 'failed', code
+                runtime.error = 'Installation fehlgeschlagen (Exit ' + str(code) + ').'
+            return
+        with _lock:
+            runtime.state = 'starting'
+    runtime.log('$ ' + runtime.start_command + '   (PORT=' + str(runtime.port) + ')', 'system')
+    process = subprocess.Popen(['/bin/bash', '-c', runtime.start_command], cwd=runtime.path, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    runtime.process = process
+    threading.Thread(target=_pump, args=(runtime, process.stdout, 'app'), daemon=True).start()
+    deadline = time.monotonic() + READY_TIMEOUT_SECONDS
+    while time.monotonic() < deadline and not runtime.stopping:
+        if process.poll() is not None:
+            with _lock:
+                runtime.state, runtime.exit_code = 'failed', process.returncode
+                runtime.error = 'Der Server hat sich beendet (Exit ' + str(process.returncode) + '), bevor er erreichbar war.'
+            return
+        try:
+            status = _probe(runtime.port, runtime.ready_path)
+            with _lock:
+                runtime.state, runtime.ready_at = 'running', _now()
+            runtime.log('Erreichbar auf Port ' + str(runtime.port) + ' (HTTP ' + str(status) + ' auf ' + runtime.ready_path + ').', 'system')
+            threading.Thread(target=_watch_exit, args=(runtime,), daemon=True).start()
+            return
+        except OSError:
+            time.sleep(0.5)
+    if not runtime.stopping:
+        _kill(process)
+        with _lock:
+            runtime.state = 'failed'
+            runtime.error = ('Der Server war nach ' + str(READY_TIMEOUT_SECONDS) + ' s nicht auf Port ' + str(runtime.port)
+                             + ' erreichbar. Lauscht er auf $PORT und 127.0.0.1?')
+
+
+def _watch_exit(runtime):
+    code = runtime.process.wait()
+    with _lock:
+        if runtime.state == 'running' and not runtime.stopping:
+            runtime.state, runtime.exit_code = 'failed', code
+            runtime.error = 'Der Server hat sich unerwartet beendet (Exit ' + str(code) + ').'
+    runtime.log('Prozess beendet (Exit ' + str(code) + ').', 'system')
+
+
+def start(session_id, path, start_command, install_command='', ready_path='/'):
+    start_command = str(start_command or '').strip()
+    install_command = str(install_command or '').strip()
+    ready_path = str(ready_path or '/').strip() or '/'
+    if not start_command or len(start_command) > 2000 or len(install_command) > 2000:
+        raise RuntimeError_('Startbefehl fehlt oder ist zu lang.')
+    if not ready_path.startswith('/') or len(ready_path) > 500:
+        raise RuntimeError_('Der Bereitschaftspfad muss mit / beginnen.')
+    if not os.path.isdir(path):
+        raise RuntimeError_('Arbeitskopie nicht gefunden.', status=404)
+    stop(session_id)
+    with _lock:
+        active = [item for item in _runtimes.values() if item.state in ('installing', 'starting', 'running')]
+        if len(active) >= MAX_RUNTIMES:
+            raise RuntimeError_('Es laufen bereits ' + str(MAX_RUNTIMES) + ' Prüfserver. Bitte einen davon stoppen.', status=409)
+        runtime = _Runtime(session_id, path, start_command, install_command, ready_path)
+        _runtimes[session_id] = runtime
+    threading.Thread(target=_boot, args=(runtime,), daemon=True).start()
+    return runtime.snapshot()
+
+
+def stop(session_id):
+    with _lock:
+        runtime = _runtimes.pop(session_id, None)
+    if not runtime:
+        return {'ok': True, 'state': 'stopped'}
+    runtime.stopping = True
+    _kill(runtime.process)
+    runtime.state = 'stopped'
+    return {'ok': True, 'state': 'stopped'}
+
+
+def status(session_id, since=0):
+    with _lock:
+        runtime = _runtimes.get(session_id)
+    if not runtime:
+        return {'ok': True, 'state': 'stopped', 'logs': [], 'logSeq': 0}
+    return runtime.snapshot(since)
+
+
+def base_url(session_id):
+    with _lock:
+        runtime = _runtimes.get(session_id)
+        if not runtime or runtime.state != 'running':
+            raise RuntimeError_('Der Prüfserver läuft nicht.', status=409)
+        runtime.last_used = time.monotonic()
+        return 'http://127.0.0.1:' + str(runtime.port)
+
+
+def request(session_id, method, path, headers=None, body=None, timeout=20):
+    method = str(method or 'GET').upper()
+    path = str(path or '/')
+    if method not in METHODS:
+        raise RuntimeError_('Nicht unterstützte HTTP-Methode.')
+    if not path.startswith('/') or path.startswith('//') or len(path) > 2000 or re.search(r'[\s\x00-\x1f]', path):
+        raise RuntimeError_('Der Pfad muss relativ sein und mit / beginnen.')
+    port = int(base_url(session_id).rsplit(':', 1)[1])
+    clean_headers = {}
+    for key, value in (headers or {}).items() if isinstance(headers, dict) else []:
+        key, value = str(key).strip(), str(value)
+        if re.fullmatch(r'[A-Za-z0-9-]{1,100}', key) and key.lower() not in ('host', 'content-length') and '\n' not in value:
+            clean_headers[key] = value[:2000]
+    payload = None
+    if body is not None and body != '':
+        payload = (body if isinstance(body, str) else json.dumps(body)).encode('utf-8')
+        if len(payload) > MAX_REQUEST_BODY:
+            raise RuntimeError_('Anfrage-Body ist zu groß.')
+        if not any(key.lower() == 'content-type' for key in clean_headers):
+            clean_headers['Content-Type'] = 'application/json' if not isinstance(body, str) or body.lstrip()[:1] in '{[' else 'text/plain'
+    started = time.monotonic()
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=max(1, min(60, int(timeout or 20))))
+    try:
+        connection.request(method, path, body=payload, headers=clean_headers)
+        response = connection.getresponse()
+        raw = response.read(MAX_BODY_CHARS * 4 + 1)
+        text = raw.decode('utf-8', errors='replace')
+        result = {'ok': True, 'status': response.status, 'reason': response.reason,
+                  'headers': {key: value[:500] for key, value in list(response.getheaders())[:40]},
+                  'body': '\n'.join(repo_search.mask_secrets(line) for line in text[:MAX_BODY_CHARS].split('\n')),
+                  'truncated': len(text) > MAX_BODY_CHARS}
+    except (OSError, http.client.HTTPException) as exc:
+        result = {'ok': True, 'status': 0, 'error': 'Keine Antwort: ' + str(exc), 'headers': {}, 'body': ''}
+    finally:
+        connection.close()
+    result['durationMs'] = int((time.monotonic() - started) * 1000)
+    return result
+
+
+def _idle_watchdog():
+    while True:
+        time.sleep(60)
+        with _lock:
+            idle = [key for key, item in _runtimes.items() if time.monotonic() - item.last_used > IDLE_SECONDS]
+        for key in idle:
+            stop(key)
+
+
+def touch(session_id):
+    with _lock:
+        runtime = _runtimes.get(session_id)
+        if runtime:
+            runtime.last_used = time.monotonic()
+
+
+def stop_all():
+    for key in list(_runtimes):
+        stop(key)
+
+
+threading.Thread(target=_idle_watchdog, daemon=True).start()
+atexit.register(stop_all)

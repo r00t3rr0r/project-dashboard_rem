@@ -265,7 +265,14 @@ test('accepted knowledge changes are saved to the raw file and area documents, r
     return {ok:true,status:200,json:async()=>({ok:true})};
   };
   const {api,window}=load({fetch,DataLayer:{getProjectById:()=>project,getTasks:()=>[],updateProject(){}},
-    ProjectsModule:{getGitHubApiToken:()=>'',upsertKnowledgeDocument:async(...args)=>{upserts.push(args);return {id:args[1]};}}});
+    ProjectsModule:{getGitHubApiToken:()=>'',saveKnowledgeDocuments:async(projectId,docs,onPhase,options)=>{
+      upserts.push(...docs.map(doc=>[projectId,doc.documentId,doc.name,doc.markdown]));
+      onPhase('history',{message:'gesichert',done:docs.length,total:docs.length});
+      await options.alongside;
+      options.beforeSave(project,[]);
+      onPhase('save',{message:'bestätigt'});
+      return docs.map(doc=>({id:doc.documentId,name:doc.name}));
+    }}});
   window.confirm=()=>true;
   const session=api.createSession(project);
   Object.assign(session,{request:'r',status:'completed'});
@@ -282,4 +289,95 @@ test('accepted knowledge changes are saved to the raw file and area documents, r
   assert.equal(upserts.length,1);
   assert.equal(upserts[0][1],'d1');
   assert.equal(upserts[0][3],'# Architektur\n\n## Module\n- a\n- b\n');
+  assert.equal(project.aiKnowledge.filePath,'data/project-knowledge/p.md');
+  assert.equal(api.ui.knowledgeProgress,null);
+  assert.equal(api.ui.knowledgeApplying,false);
+  assert.ok(session.log.some(entry=>/Versionen sichern abgeschlossen/.test(entry.msg)));
+});
+
+test('verification evaluates HTTP expectations, parses findings with fixes and normalizes test plans',()=>{
+  const {api}=load();
+  const test={expect:{status:[200,201],bodyContains:['ok'],bodyNotContains:['Error'],json:{'data.items[0].id':3,count:'2'}}};
+  assert.deepEqual(Array.from(api.evaluateExpectations(test,{status:201,body:'{"ok":1,"count":2,"data":{"items":[{"id":3}]}}'})),[]);
+  const failures=Array.from(api.evaluateExpectations(test,{status:500,body:'Error'}));
+  assert.equal(failures[0],'Status 500 statt 200 oder 201');
+  assert.ok(failures.includes('Antwort enthält „ok“ nicht'));
+  assert.ok(failures.includes('Antwort ist kein gültiges JSON'));
+  assert.deepEqual(Array.from(api.evaluateExpectations({expect:{}},{status:0,error:'Keine Antwort: refused'})),['Keine Antwort: refused']);
+  const parsed=api.parseFindings([
+    'ZUSAMMENFASSUNG: Division durch 0 stürzt ab.',
+    'BEFUND: Division durch 0','SCHWERE: hoch','BESCHREIBUNG: divide(1,0) wirft','statt 400 zu liefern.','BELEG: Test „Division durch 0“ → HTTP 500',
+    'KORREKTUR:','DATEI: src/calc.js','<<<<<<< SEARCH','return a / b;','=======','if (b === 0) throw new RangeError("b");\nreturn a / b;','>>>>>>> REPLACE','ENDE',
+    '**BEFUND:** Test erwartet falschen Text','SCHWERE: niedrig','BESCHREIBUNG: Test fehlerhaft','ENDE'
+  ].join('\n'));
+  assert.equal(parsed.summary,'Division durch 0 stürzt ab.');
+  assert.equal(parsed.findings.length,2);
+  assert.equal(parsed.findings[0].severity,'hoch');
+  assert.equal(parsed.findings[0].description,'divide(1,0) wirft\nstatt 400 zu liefern.');
+  assert.equal(parsed.findings[0].evidence,'Test „Division durch 0“ → HTTP 500');
+  assert.equal(parsed.findings[0].edits[0].search,'return a / b;');
+  assert.equal(parsed.findings[1].edits.length,0);
+  assert.equal(api.parseFindings('KEINE BEFUNDE').none,true);
+  const plan=api.normalizeTestPlan({runtime:{startCommand:'npm start'},apiTests:[{method:'post',path:'http://localhost:3000/api/x',expect:{status:201}},{path:'api/y'}],browser:{steps:[]}});
+  assert.equal(plan.tests[0].method,'POST');
+  assert.equal(plan.tests[0].path,'/api/x');
+  assert.equal(plan.tests[1].path,'/api/y');
+  assert.equal(plan.browser,null);
+  assert.equal(plan.runtime.readyPath,'/');
+  const copied=api.normalizeTestPlan({apiTests:[{path:'/a',expect:{status:200,bodyContains:['Text','ok'],json:{'feld.unterfeld':'Wert',result:2}}}]});
+  assert.deepEqual(JSON.parse(JSON.stringify(copied.tests[0].expect)),{status:200,bodyContains:['ok'],json:{result:2}});
+  const cut=api.parseFindings('BEFUND: A\nSCHWERE: hoch\nKORREKTUR:\nDATEI: a.js\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE\nENDE\nBEFUND: B\nSCHWERE: mittel\nKORREKTUR:\nDATEI: b.js\n<<<<<<< SEARCH\nx');
+  assert.deepEqual(Array.from(cut.findings,finding=>finding.complete),[true,false]);
+});
+
+test('a verification round runs AI tests on the isolated server and approved fixes are committed',async()=>{
+  const calls=[];
+  let runtimeStarted=false;
+  const fetch=async(url,init)=>{
+    const body=init&&init.body?JSON.parse(init.body):{};
+    calls.push({url,body});
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true,browserAvailable:false,checksEnabled:false});
+    if(url==='/api/dev/files')return reply({files:body.paths.map(path=>({path,exists:true,lines:1,chars:10,content:'return a / b;'}))});
+    if(url==='/api/dev/runtime/start'){runtimeStarted=true;return reply({ok:true,state:'starting'});}
+    if(url.startsWith('/api/dev/runtime?'))return reply({state:runtimeStarted?'running':'stopped',port:4321,logs:[{seq:1,source:'system',text:'Erreichbar auf Port 4321'}],logSeq:1});
+    if(url==='/api/dev/runtime/request')return reply(body.path==='/div?a=1&b=0'?{status:500,body:'Error: Infinity',durationMs:3}:{status:200,body:'{"result":2}',durationMs:2});
+    if(url==='/api/dev/apply')return reply({ok:true,files:[{path:'src/calc.js',added:1,removed:0}],patch:'+if'});
+    if(url==='/api/dev/commit')return reply({ok:true,sha:'f'.repeat(40),branch:'ki/x'});
+    return reply({ok:true});
+  };
+  const answers=[
+    JSON.stringify({runtime:{startCommand:'node server.js',readyPath:'/'},apiTests:[
+      {name:'Division',method:'GET',path:'/div?a=4&b=2',expect:{status:200,json:{result:2}}},
+      {name:'Division durch 0',method:'GET',path:'/div?a=1&b=0',expect:{status:400}}],browser:null}),
+    'ZUSAMMENFASSUNG: Fehlerfall fehlt.\nBEFUND: Division durch 0 liefert 500\nSCHWERE: hoch\nBESCHREIBUNG: Kein Fehlerfall\nBELEG: Test Division durch 0\nKORREKTUR:\nDATEI: src/calc.js\n<<<<<<< SEARCH\nreturn a / b;\n=======\nif (b === 0) throw new RangeError();\nreturn a / b;\n>>>>>>> REPLACE\nENDE'
+  ];
+  let aiCalls=0;
+  const {api}=load({fetch,LocalOllama:{generate:async()=>({text:answers[aiCalls++],model:'m'})}});
+  const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'Division',title:'Division',status:'verifying'});
+  Object.assign(session.settings,{workBranch:'ki/x',autoPush:false});
+  session.analysis={tree:['src/calc.js','package.json']};
+  session.plan=api.normalizePlan({steps:[{title:'divide',files:['src/calc.js']}]});
+  session.plan.steps[0].status='done';
+  session.execution={commits:[]};
+  api.ensureVerification(session).options.autoRecheck=false;
+  await api.runVerificationRound(session);
+  const round=session.verification.rounds[0];
+  assert.equal(round.status,'done');
+  assert.equal(session.verification.runtime.startCommand,'node server.js');
+  assert.deepEqual(Array.from(round.tests,test=>test.passed),[true,false]);
+  assert.equal(round.tests[1].failures[0],'Status 500 statt 400');
+  assert.equal(round.findings.length,1);
+  assert.equal(round.findings[0].decision,'accepted');
+  assert.equal(session.status,'verifying');
+  await api.applyFindings(session);
+  assert.equal(round.findings[0].applied,true);
+  assert.equal(round.fixCommit.sha,'f'.repeat(40));
+  const commit=calls.find(call=>call.url==='/api/dev/commit');
+  assert.match(commit.body.message,/^fix: division durch 0 liefert 500\n\n- Division durch 0 liefert 500/);
+  assert.equal(calls.find(call=>call.url==='/api/dev/apply').body.edits[0].replace,'if (b === 0) throw new RangeError();\nreturn a / b;');
+  assert.ok(calls.some(call=>call.url==='/api/dev/runtime/stop'));
+  assert.equal(session.execution.commits.length,1);
 });

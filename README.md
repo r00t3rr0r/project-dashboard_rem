@@ -391,13 +391,24 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
 4. **Umsetzung** – je Schritt: Kontext laden, Code mit KI erzeugen (SEARCH/REPLACE-Blöcke), atomar anwenden,
    optional prüfen, committen und pushen. Nicht anwendbare Änderungen, fehlgeschlagene Prüfungen und abgeschnittene
    Antworten werden automatisch korrigiert (einstellbare Versuche). Pausieren, Stoppen, Wiederholen, Überspringen.
-5. **Abschluss** – Kennzahlen, Commits, Branch-Vergleich, Pull Request und Entwicklungsprotokoll
+5. **Prüfung** – Die Anwendung startet isoliert aus der Arbeitskopie (eigene Prozessgruppe, freier Port auf
+   127.0.0.1, Umgebung ohne Secrets und Dashboard-Variablen, Stopp bei Leerlauf oder Serverende). Die KI erstellt
+   einen Prüfplan: HTTP-Funktionstests mit Erwartungen an Status, Inhalt und JSON-Felder sowie ein Browser-Szenario.
+   Das Szenario läuft in einem Headless-Chromium (Playwright) auf dem Server; Screenshots, Schritte, Konsolen- und
+   Netzwerkfehler erscheinen live im Prüfbereich. Ein optionaler Prüfauftrag lenkt die KI, eine Anfrage-Konsole
+   erlaubt eigene Requests. Die KI wertet Fehler aus und schlägt Befunde mit Korrekturen vor (Schwere, Beleg,
+   bearbeitbarer Code). Freigegebene Korrekturen werden committet und gepusht, der Prüfserver startet neu und eine
+   neue Runde prüft erneut. „Prüfung abschließen“ führt zum Abschluss. Erfordert `PROJECT_DASHBOARD_DEV_CHECKS=1`;
+   der Live-Browser zusätzlich `pip install playwright && playwright install chromium`.
+6. **Abschluss** – Kennzahlen, Commits, Branch-Vergleich, Pull Request und Entwicklungsprotokoll
    (`docs/ki-entwicklung/<datum>-<titel>.md` im Branch). Zusätzlich vergleicht die KI die umgesetzten Änderungen
    mit dem Projektwissen (Rohdatei und Wissensbereiche) und schlägt je Dokument und Abschnitt vor, Fakten zu
    ergänzen, zu aktualisieren, zu entfernen oder zu erwähnen. Jeder Vorschlag zeigt Begründung, bisherigen und neuen
    Text; der neue Text ist bearbeitbar. Vorschläge werden einzeln oder gesammelt übernommen bzw. abgelehnt und mit
-   „Entscheidungen anwenden“ gespeichert – über die bestehenden Speicherwege mit Versionsverlauf. „Neu prüfen“
-   wiederholt die Prüfung.
+   „Entscheidungen anwenden“ gespeichert – über die bestehenden Speicherwege mit Versionsverlauf. Geladen werden
+   nur betroffene Dokumente; Rohdatei und Versionssicherungen laufen parallel, danach folgt ein einziger
+   Projekt-Speichervorgang mit Server-Bestätigung. Eine Fortschrittsanzeige zeigt Phase, Zähler und Laufzeit und
+   weist nach 5 Sekunden darauf hin, dass das Speichern länger dauert. „Neu prüfen“ wiederholt die Prüfung.
 
 Zu jeder Entwicklung wird automatisch eine Aufgabe im Projekt angelegt und laufend aktualisiert: Analyse,
 jeder Planschritt (mit wichtigen Dateien und Commit) und der Abschluss sind Teilaufgaben; dazu kommen Labels
@@ -498,6 +509,8 @@ projekt-dashboard/
 |- THEME-TOKENS-DARK.md
 |- storage_server.py
 |- dev_workspace.py
+|- dev_runtime.py
+|- dev_browser.py
 |- modules/
 |  |- app.js
 |  |- analytics.js

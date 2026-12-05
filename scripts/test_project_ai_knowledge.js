@@ -1813,3 +1813,39 @@ test('Wissensaufbau speichert Index und Fortschritt gemeinsam und zeigt Wiederho
   assert.match(failed,/kw-phase is-error[^]*?Fortschritt speichern[^]*?kw-phase-log[^]*?Erneuter Versuch 2 von 3[^]*?Zeitüberschreitung nach 118 s/);
   assert.match(dialog.querySelector('[data-buildout-status]').textContent,/fehlgeschlagen bei „Fortschritt speichern“: .*Zeitüberschreitung nach 118 s/);
 });
+
+test('mehrere KI-Dokumente werden parallel gesichert und mit einem Projekt-Schreibvorgang bestätigt',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.infoHub={attachments:[{id:'d1',kind:'ki-dokument',name:'Architektur.md',size:10,dataUrl:'data:text/markdown;charset=utf-8,'+encodeURIComponent('# Alt')}]};
+  let writes=0,confirms=0,release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const history=[];
+  h.window.testOverrides.postBackendJson=async(url,payload)=>{history.push(payload);await gate;return {ok:true};};
+  h.window.DataLayer.updateProject=()=>{writes+=1;return true;};
+  h.window.DataLayer.confirmProjectSave=async({onProgress})=>{confirms+=1;onProgress('12 KB werden übertragen …');return {ok:true,error:''};};
+  h.window.DataLayer.generateId=()=> 'd2';
+  let alongsideDone=false;
+  const phases=[];
+  const pending=h.window.ProjectsModule.saveKnowledgeDocuments('p1',[
+    {documentId:'d1',name:'Architektur.md',markdown:'# Neu'},{documentId:'',name:'Tests',markdown:'# Tests'}
+  ],(phase,info)=>phases.push(phase+':'+info.done+'/'+info.total+':'+info.message),{
+    alongside:new Promise(resolve=>setTimeout(()=>{alongsideDone=true;resolve();},5)),
+    beforeSave:(project,items)=>{project.aiKnowledge={filePath:'x'};assert.equal(items.length,2);}
+  });
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(history.length,2);
+  assert.equal(history[0].previousMarkdown,'# Alt');
+  release();
+  const saved=await pending;
+  assert.ok(alongsideDone);
+  assert.deepEqual(saved.map(item=>item.name),['Architektur.md','Tests.md']);
+  assert.equal(writes,1);
+  assert.equal(confirms,1);
+  assert.equal(h.project.infoHub.attachments.length,2);
+  assert.match(decodeURIComponent(h.project.infoHub.attachments[0].dataUrl.split(',')[1]),/# Neu/);
+  assert.equal(h.project.aiKnowledge.filePath,'x');
+  assert.match(phases[0],/^history:0\/2:2 Dokumente .* parallel/);
+  assert.ok(phases.some(entry=>/^history:2\/2:Versionen gesichert: 2 von 2/.test(entry)));
+  assert.ok(phases.some(entry=>/^project:/.test(entry)));
+  assert.ok(phases.some(entry=>/^save:.*12 KB/.test(entry)));
+});

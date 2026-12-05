@@ -1358,12 +1358,13 @@
     });
     var html = '<div class="dashboard-dev-process' + (run ? ' is-running' : ' is-idle') + '">';
     html += '<div class="dashboard-dev-process-head"><span class="material-symbols-rounded" aria-hidden="true">smart_toy</span>';
-    html += '<strong>KI-Entwicklung · ' + (run ? (run.kind === 'planning' ? 'Analyse & Planung' : 'Umsetzung') : 'Prozess') + '</strong>';
+    html += '<strong>KI-Entwicklung · ' + (run ? ({ planning: 'Analyse & Planung', verify: 'Prüfung' }[run.kind] || 'Umsetzung') : 'Prozess') + '</strong>';
     if (!run) {
       var idle = {
         paused: 'Pausiert – in der KI-Entwicklung fortsetzen.',
         failed: 'Fehler – Schritt prüfen und in der KI-Entwicklung wiederholen.',
         planned: 'Plan wartet auf Prüfung und Freigabe.',
+        verifying: 'Prüfung – Prüfrunde starten oder Korrekturvorschläge freigeben.',
         'plan-failed': 'Planung fehlgeschlagen – in der KI-Entwicklung erneut planen.',
         executing: 'Unterbrochen (Browser geschlossen) – in der KI-Entwicklung fortsetzen.',
         planning: 'Unterbrochen (Browser geschlossen) – in der KI-Entwicklung neu planen.'

@@ -1,0 +1,100 @@
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import dev_browser  # noqa: E402
+import dev_runtime  # noqa: E402
+
+APP = '''
+import http.server, json, os
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/env':
+            body = json.dumps({'secret': os.environ.get('MY_API_TOKEN'), 'port': os.environ.get('PORT')}).encode()
+            self.send_response(200); self.send_header('Content-Type', 'application/json')
+        elif self.path == '/away':
+            body = b''; self.send_response(302); self.send_header('Location', 'http://example.com/')
+        else:
+            body = b'<html><body><h1>Rechner</h1><button id="go" onclick="document.querySelector(\\'h1\\').textContent=\\'Ergebnis 6\\'">Rechnen</button></body></html>'
+            self.send_response(200); self.send_header('Content-Type', 'text/html')
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
+'''
+
+
+def wait_for(predicate, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.2)
+    raise AssertionError('Zeitüberschreitung')
+
+
+class RuntimeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        with open(os.path.join(self.tmp.name, 'app.py'), 'w') as handle:
+            handle.write(APP)
+
+    def tearDown(self):
+        dev_runtime.stop_all()
+        self.tmp.cleanup()
+
+    def start(self):
+        with mock.patch.dict(os.environ, {'MY_API_TOKEN': 'geheim', 'PROJECT_DASHBOARD_DEV_CHECKS': '1'}):
+            dev_runtime.start('session-0001', self.tmp.name, sys.executable + ' app.py')
+        return wait_for(lambda: dev_runtime.status('session-0001')['state'] in ('running', 'failed')
+                        and dev_runtime.status('session-0001'))
+
+    def test_runs_isolated_on_its_own_port_without_secrets_and_never_follows_redirects(self):
+        state = self.start()
+        self.assertEqual(state['state'], 'running', state.get('error'))
+        env = dev_runtime.request('session-0001', 'GET', '/env')
+        self.assertEqual(env['status'], 200)
+        self.assertIn('"secret": null', env['body'])
+        self.assertIn('"port": "' + str(state['port']) + '"', env['body'])
+        away = dev_runtime.request('session-0001', 'GET', '/away')
+        self.assertEqual((away['status'], away['headers'].get('Location')), (302, 'http://example.com/'))
+        for path in ('http://example.com/', '//example.com/', '/a b'):
+            with self.assertRaises(dev_runtime.RuntimeError_):
+                dev_runtime.request('session-0001', 'GET', path)
+        dev_runtime.stop('session-0001')
+        self.assertEqual(dev_runtime.status('session-0001')['state'], 'stopped')
+        with self.assertRaises(dev_runtime.RuntimeError_):
+            dev_runtime.request('session-0001', 'GET', '/')
+
+    def test_failing_start_command_reports_the_exit(self):
+        dev_runtime.start('session-0002', self.tmp.name, 'exit 3')
+        state = wait_for(lambda: dev_runtime.status('session-0002')['state'] == 'failed' and dev_runtime.status('session-0002'))
+        self.assertEqual(state['exitCode'], 3)
+
+    @unittest.skipUnless(dev_browser.available(), 'Playwright nicht installiert')
+    def test_browser_scenario_streams_frames_and_reports_failed_expectations(self):
+        self.assertEqual(self.start()['state'], 'running')
+        dev_browser.start('session-0001', dev_runtime.base_url('session-0001'), [
+            {'action': 'goto', 'path': '/'},
+            {'action': 'click', 'selector': '#go'},
+            {'action': 'expectText', 'text': 'Ergebnis 6'},
+            {'action': 'expectText', 'text': 'Ergebnis 7'},
+            {'action': 'goto', 'path': 'http://example.com/'},
+        ], slow_mo=0)
+        result = wait_for(lambda: dev_browser.snapshot('session-0001')['state'] != 'running' and dev_browser.snapshot('session-0001'), 60)
+        self.assertEqual(result['state'], 'done', result.get('error'))
+        self.assertEqual([step['status'] for step in result['steps']], ['passed', 'passed', 'passed', 'failed'])
+        self.assertIn('Ergebnis 7', result['steps'][3]['error'])
+        self.assertTrue(result['steps'][3]['frame'])
+        self.assertTrue(result['frame'])
+        self.assertNotIn('frame', dev_browser.snapshot('session-0001', result['frameSeq']))
+
+
+if __name__ == '__main__':
+    unittest.main()
