@@ -162,6 +162,19 @@
     return '#6b7280';
   }
 
+  function getCalendarColor(type) {
+    // Farben aus calendar.js übernehmen (z.B. 'calendar-event', 'calendar-status')
+    var colorMap = {
+      'calendar-event': '#3b82f6',      // Blue (Standard)
+      'calendar-status': '#10b981',   // Green (Status)
+      'calendar-pending': '#f59e0b',  // Orange (Pending)
+      'calendar-closed': '#6b7280',   // Gray (Closed)
+      'calendar-urgent': '#ef4444',   // Red (Urgent)
+      'calendar-archived': '#9ca3af'  // Slate (Archived)
+    };
+    return colorMap[type] || '#6b7280';
+  }
+
   function getProjectProgressPercent(project) {
     var tasks = (window.DataLayer && typeof window.DataLayer.getTasks === 'function' ? window.DataLayer.getTasks() : []).filter(function(task) {
       return task && window.DataLayer.isTaskLinkedToProject(task, project.id);
