@@ -4,9 +4,14 @@ import gzip
 import os
 import re
 import hmac
+import hashlib
+import secrets
+from http.cookies import SimpleCookie
+from contextlib import contextmanager
 import queue
 import sqlite3
 import shutil
+import signal
 import socket
 import sys
 import threading
@@ -16,7 +21,15 @@ import subprocess
 import tempfile
 import time
 import urllib.request
-from datetime import date, datetime, timezone
+import hosting_monitor
+import repo_search
+import dev_workspace
+import dev_runtime
+import dev_browser
+import dev_copilot
+import screenshot_capture
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse, quote
 
@@ -28,26 +41,61 @@ BACKUP_STAMP_PATH = os.path.join(ROOT, 'data', 'projekt-dashboard.backup.stamp')
 KV_SNAPSHOT_PATH = os.path.join(ROOT, 'data', '.projekt-dashboard.snapshot.json')
 KV_SNAPSHOT_GZIP_PATH = KV_SNAPSHOT_PATH + '.gz'
 KNOWLEDGE_DIR = os.path.join(ROOT, 'data', 'project-knowledge')
+REPO_CACHE_DIR = os.path.join(ROOT, 'data', 'repo-cache')
+KNOWLEDGE_DRAFT_DIR = os.path.join(ROOT, 'data', 'project-knowledge-drafts')
 MEETINGS_DIR = os.path.join(ROOT, 'data', 'meetings')
+TASK_ATTACHMENT_DIR = os.path.join(ROOT, 'data', 'task-attachments')
+DEV_WORKSPACE_DIR = os.path.join(ROOT, 'data', 'dev-workspaces')
+DEV_SESSIONS_DIR = os.path.join(ROOT, 'data', 'dev-sessions')
 HOST = os.environ.get('PROJECT_DASHBOARD_STORAGE_HOST', '0.0.0.0')
 PORT = int(os.environ.get('PROJECT_DASHBOARD_STORAGE_PORT', '8766'))
-ADMIN_PIN = str(os.environ.get('PROJECT_DASHBOARD_ADMIN_PIN', '1337'))
+AUTH_COOKIE = 'pd_session'
+AUTH_ATTEMPTS = {}
+AUTH_LOCK = threading.RLock()
+KNOWLEDGE_RUN_LOCK = threading.Lock()
+KNOWLEDGE_RUNS = {}
+KNOWLEDGE_RUN_TTL = 120
+DEV_RUN_LOCK = threading.Lock()
+DEV_RUNS = {}
+DEV_RUN_STATUSES = ('pending', 'running', 'active', 'done', 'skipped', 'failed', 'error')
 OLLAMA_BASE_URL = os.environ.get('OLLAMA_BASE_URL', 'http://127.0.0.1:11434').rstrip('/')
 OLLAMA_BASE_URLS = tuple(
     url.strip().rstrip('/')
     for url in str(os.environ.get('OLLAMA_BASE_URLS', OLLAMA_BASE_URL) or '').split(',')
     if url.strip()
 ) or (OLLAMA_BASE_URL,)
+def _parse_ollama_urls(value):
+    return tuple(url.strip().rstrip('/') for url in str(value or '').split(',') if url.strip())
+
+
+OLLAMA_TAILSCALE_URLS = _parse_ollama_urls(os.environ.get('OLLAMA_TAILSCALE_URLS', 'http://100.68.192.31:11434'))
+OLLAMA_TAILSCALE_2_URLS = _parse_ollama_urls(os.environ.get('OLLAMA_TAILSCALE_2_URLS', 'http://100.95.253.36:11434'))
+OLLAMA_INSTANCE_HEADER = 'X-Ollama-Instance'
+OLLAMA_INSTANCE_IDS = ('local', 'tailscale', 'tailscale-2')
+# Counts AI requests this server is currently proxying per instance; Ollama itself exposes no in-flight request count.
+OLLAMA_ACTIVE_REQUESTS = {instance: 0 for instance in OLLAMA_INSTANCE_IDS}
+OLLAMA_ACTIVE_LOCK = threading.Lock()
+
+
+def ollama_instance_urls(instance):
+    if instance == 'tailscale':
+        return OLLAMA_TAILSCALE_URLS
+    if instance == 'tailscale-2':
+        return OLLAMA_TAILSCALE_2_URLS
+    return OLLAMA_BASE_URLS
 OLLAMA_DEFAULT_MODEL = os.environ.get('OLLAMA_MODEL', 'hf.co/HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4_K_M')
 OLLAMA_AUTOSTART = str(os.environ.get('PROJECT_DASHBOARD_OLLAMA_AUTOSTART', '1')).strip().lower() not in ('0', 'false', 'no')
 ROUTINE_EXECUTION_ENABLED = str(os.environ.get('PROJECT_DASHBOARD_ROUTINE_EXECUTION', '0')).strip().lower() in ('1', 'true', 'yes')
+DEV_CHECKS_ENABLED = str(os.environ.get('PROJECT_DASHBOARD_DEV_CHECKS', '0')).strip().lower() in ('1', 'true', 'yes')
 GITHUB_API_BASE = 'https://api.github.com'
+GITHUB_COMMIT_PATCH_LIMIT = 60000
 TRUSTED_ORIGINS_ENV = str(os.environ.get('PROJECT_DASHBOARD_TRUSTED_ORIGINS', '') or '').strip()
 BOOTSTRAP_STATUS = {
     'dbRestore': {'restored': False, 'source': 'unknown', 'rows': 0},
     'ollama': {'status': 'unknown', 'autostart': OLLAMA_AUTOSTART, 'detail': ''}
 }
 STORAGE_LOCK = threading.RLock()
+SCREENSHOT_LOCK = threading.Lock()
 BACKUP_SCHEDULE_LOCK = threading.Lock()
 BACKUP_RUN_LOCK = threading.Lock()
 BACKUP_TIMER = None
@@ -62,10 +110,34 @@ def utc_now_iso_z():
     return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
 
 
+# SQLite 3.51.x can deadlock inside its unix VFS when one thread opens a connection while another closes one (ABBA
+# between the global unixBigLock and the per-file mutex, seen as all requests hanging in sqlite3BtreeOpen and one in
+# sqlite3WalClose). Opening and closing connections is therefore serialized process-wide; queries stay concurrent.
+SQLITE_OPEN_CLOSE_LOCK = threading.RLock()
+
+
+class _SerializedConnection(sqlite3.Connection):
+    def close(self):
+        with SQLITE_OPEN_CLOSE_LOCK:
+            super().close()
+
+    def __del__(self):
+        # Connections dropped without close() would otherwise be closed unserialized by the garbage collector.
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def connect_sqlite(path, timeout=10):
+    with SQLITE_OPEN_CLOSE_LOCK:
+        return sqlite3.connect(path, timeout=timeout, factory=_SerializedConnection)
+
+
 def open_db_connection(path=None):
     if path is None:
         path = DB_PATH
-    conn = sqlite3.connect(path, timeout=10)
+    conn = connect_sqlite(path, timeout=10)
     conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('PRAGMA busy_timeout=10000')
     conn.execute('PRAGMA synchronous=FULL')
@@ -247,66 +319,75 @@ def ensure_ollama_runtime():
 
 
 def ensure_daily_backup(force=False):
-    with BACKUP_RUN_LOCK:
-        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-        if not os.path.exists(DB_PATH):
-            return False
+    if not BACKUP_RUN_LOCK.acquire(blocking=force):
+        return False
+    try:
+        return _ensure_daily_backup_locked(force)
+    finally:
+        BACKUP_RUN_LOCK.release()
 
-        today = date.today().isoformat()
-        last_backup_day = ''
-        if os.path.exists(BACKUP_STAMP_PATH):
-            try:
-                with open(BACKUP_STAMP_PATH, 'r', encoding='utf-8') as handle:
-                    last_backup_day = handle.read().strip()
-            except Exception:
-                last_backup_day = ''
 
-        if not force and last_backup_day == today and os.path.exists(BACKUP_PATH) and os.path.exists(BACKUP_JSON_PATH):
-            return False
+def _ensure_daily_backup_locked(force):
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    if not os.path.exists(DB_PATH):
+        return False
 
-        backup_descriptor, backup_temp_path = tempfile.mkstemp(
-            prefix='.projekt-dashboard.backup.', suffix='.sqlite.tmp', dir=os.path.dirname(BACKUP_PATH)
-        )
-        os.close(backup_descriptor)
+    today = date.today().isoformat()
+    last_backup_day = ''
+    if os.path.exists(BACKUP_STAMP_PATH):
         try:
-            source_conn = open_db_connection(DB_PATH)
-            backup_conn = sqlite3.connect(backup_temp_path, timeout=10)
-            backup_conn.execute('PRAGMA journal_mode=DELETE')
-            backup_conn.execute('PRAGMA synchronous=FULL')
-            try:
-                source_conn.backup(backup_conn)
-                backup_conn.commit()
-            finally:
-                backup_conn.close()
-                source_conn.close()
-            _fsync_file(backup_temp_path)
-            os.replace(backup_temp_path, BACKUP_PATH)
-            _fsync_directory(os.path.dirname(BACKUP_PATH))
+            with open(BACKUP_STAMP_PATH, 'r', encoding='utf-8') as handle:
+                last_backup_day = handle.read().strip()
         except Exception:
-            try:
-                os.unlink(backup_temp_path)
-            except OSError:
-                pass
-            raise
+            last_backup_day = ''
 
-        snapshot_conn = open_db_connection(DB_PATH)
+    if not force and last_backup_day == today and os.path.exists(BACKUP_PATH) and os.path.exists(BACKUP_JSON_PATH):
+        return False
+
+    backup_descriptor, backup_temp_path = tempfile.mkstemp(
+        prefix='.projekt-dashboard.backup.', suffix='.sqlite.tmp', dir=os.path.dirname(BACKUP_PATH)
+    )
+    os.close(backup_descriptor)
+    try:
+        source_conn = open_db_connection(DB_PATH)
+        backup_conn = connect_sqlite(backup_temp_path, timeout=10)
+        backup_conn.execute('PRAGMA journal_mode=DELETE')
+        backup_conn.execute('PRAGMA synchronous=FULL')
         try:
-            rows = snapshot_conn.execute('SELECT key, value FROM kv_store ORDER BY key').fetchall()
-            payload = {
-                'exportedAt': utc_now_iso_z(),
-                'data': {key: value for key, value in rows}
-            }
-            _atomic_write_text(BACKUP_JSON_PATH, json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
+            source_conn.backup(backup_conn)
+            backup_conn.commit()
         finally:
-            snapshot_conn.close()
+            backup_conn.close()
+            source_conn.close()
+        _fsync_file(backup_temp_path)
+        os.replace(backup_temp_path, BACKUP_PATH)
+        _fsync_directory(os.path.dirname(BACKUP_PATH))
+    except Exception:
+        try:
+            os.unlink(backup_temp_path)
+        except OSError:
+            pass
+        raise
 
-        _atomic_write_text(BACKUP_STAMP_PATH, today)
-        return True
+    snapshot_conn = open_db_connection(DB_PATH)
+    try:
+        rows = snapshot_conn.execute('SELECT key, value FROM kv_store ORDER BY key').fetchall()
+        payload = {
+            'exportedAt': utc_now_iso_z(),
+            'data': {key: value for key, value in rows}
+        }
+        _atomic_write_text(BACKUP_JSON_PATH, json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
+    finally:
+        snapshot_conn.close()
+
+    _atomic_write_text(BACKUP_STAMP_PATH, today)
+    return True
 
 
 def init_db():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     os.makedirs(KNOWLEDGE_DIR, exist_ok=True)
+    os.makedirs(KNOWLEDGE_DRAFT_DIR, exist_ok=True)
     os.makedirs(MEETINGS_DIR, exist_ok=True)
     with STORAGE_LOCK:
         conn = open_db_connection(DB_PATH)
@@ -383,23 +464,213 @@ def _unregister_kv_stream_subscriber(subscriber):
         KV_STREAM_SUBSCRIBERS.discard(subscriber)
 
 
+UPDATE_LOCK = threading.Lock()
+UPDATE_STATE = {'lastCheck': None, 'lastUpdate': None}
+UPDATE_PROGRESS_LOCK = threading.Lock()
+UPDATE_PROGRESS = {'runId': '', 'status': 'idle', 'percent': 0, 'logs': []}
+UPDATE_REMOTE = os.environ.get('PROJECT_DASHBOARD_UPDATE_REMOTE', 'origin')
+UPDATE_BRANCH = os.environ.get('PROJECT_DASHBOARD_UPDATE_BRANCH', 'main')
+STARTED_AT = utc_now_iso_z()
+
+
+def _update_progress(status, percent, message, run_id=None):
+    with UPDATE_PROGRESS_LOCK:
+        if run_id is not None:
+            UPDATE_PROGRESS.update(runId=run_id, logs=[])
+        UPDATE_PROGRESS['status'] = status
+        UPDATE_PROGRESS['percent'] = percent
+        if message:
+            safe_message = re.sub(r'(https?://)[^/@\s]+@', r'\1[redacted]@', str(message))
+            UPDATE_PROGRESS['logs'].append(safe_message[-4000:])
+            UPDATE_PROGRESS['logs'] = UPDATE_PROGRESS['logs'][-50:]
+
+
+def _update_progress_snapshot():
+    with UPDATE_PROGRESS_LOCK:
+        return {**UPDATE_PROGRESS, 'logs': list(UPDATE_PROGRESS['logs'])}
+
+
+def _git(*args, timeout=60):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+    result = subprocess.run(['git', '-C', ROOT] + list(args), capture_output=True, text=True, timeout=timeout, env=env)
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr or result.stdout or 'git ' + ' '.join(args) + ' fehlgeschlagen').strip())
+    return result.stdout.strip()
+
+
+def get_today_dashboard_commits():
+    today = date.today()
+    start = datetime.combine(today, datetime_time.min).astimezone()
+    end = datetime.combine(today + timedelta(days=1), datetime_time.min).astimezone()
+    output = _git('log', '--no-merges', '--since-as-filter=' + start.isoformat(),
+                  '--format=%ct%x1f%H%x1f%s', 'HEAD')
+    commits = []
+    for line in output.splitlines():
+        timestamp, sha, subject = line.split('\x1f', 2)
+        if start.timestamp() <= int(timestamp) < end.timestamp():
+            if not re.fullmatch(r'[0-9a-f]{40,64}', sha):
+                raise ValueError('Ungueltige Commit-Kennung.')
+            body = _git('show', '-s', '--format=%B', sha)
+            files = _git('show', '--format=', '--name-only', '--no-renames',
+                         '--no-ext-diff', '--no-textconv', sha, '--').splitlines()
+            patch = _git('show', '--format=', '--no-renames', '--no-ext-diff',
+                         '--no-textconv', '--no-color', sha, '--')
+            commits.append({'sha': sha, 'subject': subject, 'message': body,
+                            'files': files, 'patch': patch})
+    return {'date': today.isoformat(), 'commits': commits}
+
+
+def _changelog_version():
+    try:
+        with open(os.path.join(ROOT, 'Changelog.md'), encoding='utf-8') as handle:
+            match = re.search(r'^## \[(\d[^\]]*)\](?:\s*-\s*(\S+))?', handle.read(), re.M)
+        return {'version': match.group(1), 'date': match.group(2) or ''} if match else {'version': '', 'date': ''}
+    except OSError:
+        return {'version': '', 'date': ''}
+
+
+def get_version_info():
+    info = {'startedAt': STARTED_AT, 'remote': UPDATE_REMOTE, 'branch': UPDATE_BRANCH,
+            'python': sys.version.split()[0], 'db': DB_PATH, 'gitAvailable': True}
+    info.update(_changelog_version())
+    try:
+        info['commit'] = _git('rev-parse', 'HEAD')
+        info['shortCommit'] = info['commit'][:7]
+        info['currentBranch'] = _git('rev-parse', '--abbrev-ref', 'HEAD')
+        info['commitDate'], info['commitAuthor'], info['commitSubject'] = _git('log', '-1', '--format=%cI%x1f%an%x1f%s').split('\x1f')
+        info['dirty'] = bool(_git('status', '--porcelain', '--untracked-files=no'))
+        try:
+            info['describe'] = _git('describe', '--tags', '--always')
+            info['remoteUrl'] = re.sub(r'//[^/@]+@', '//', _git('remote', 'get-url', UPDATE_REMOTE))
+        except RuntimeError:
+            info.setdefault('describe', info['shortCommit'])
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        info['gitAvailable'] = False
+        info['error'] = str(exc)
+    try:
+        info['dbSizeBytes'] = os.path.getsize(DB_PATH)
+    except OSError:
+        info['dbSizeBytes'] = None
+    info['lastCheck'] = UPDATE_STATE['lastCheck']
+    info['lastUpdate'] = UPDATE_STATE['lastUpdate']
+    return info
+
+
+def check_for_update():
+    _git('fetch', '--quiet', UPDATE_REMOTE, UPDATE_BRANCH, timeout=120)
+    remote_ref = 'FETCH_HEAD'
+    remote_commit = _git('rev-parse', remote_ref)
+    head = _git('rev-parse', 'HEAD')
+    behind = int(_git('rev-list', '--count', 'HEAD..' + remote_ref))
+    ahead = int(_git('rev-list', '--count', remote_ref + '..HEAD'))
+    commits = []
+    if behind:
+        for line in _git('log', '--max-count=30', '--format=%h%x1f%an%x1f%cI%x1f%s', 'HEAD..' + remote_ref).splitlines():
+            sha, author, when, subject = line.split('\x1f', 3)
+            commits.append({'sha': sha, 'author': author, 'date': when, 'subject': subject})
+    result = {'checkedAt': utc_now_iso_z(), 'remoteCommit': remote_commit, 'remoteShortCommit': remote_commit[:7],
+              'behind': behind, 'ahead': ahead, 'updateAvailable': behind > 0 and ahead == 0,
+              'diverged': behind > 0 and ahead > 0, 'upToDate': remote_commit == head, 'commits': commits}
+    UPDATE_STATE['lastCheck'] = result
+    return result
+
+
+def apply_update():
+    """Validate and fast-forward to the remote branch. Returns (result, restart_needed)."""
+    started = utc_now_iso_z()
+    result = {'startedAt': started, 'from': '', 'to': '', 'ok': False, 'rolledBack': False, 'message': ''}
+    try:
+        _update_progress('running', 5, 'Git: Arbeitsverzeichnis und aktuellen Commit pruefen.')
+        previous = _git('rev-parse', 'HEAD')
+        result['from'] = previous[:7]
+        if _git('status', '--porcelain', '--untracked-files=no'):
+            raise RuntimeError('Lokale Aenderungen an versionierten Dateien vorhanden - Update abgebrochen.')
+        _update_progress('running', 15, 'Git: Update-Quelle abrufen und Commit-Historie vergleichen.')
+        check = check_for_update()
+        _update_progress('running', 35, 'Git: Vergleich abgeschlossen; ' + str(check['behind']) + ' neue Commit(s).')
+        if check['ahead']:
+            raise RuntimeError('Lokale Commits weichen vom Repository ab - automatisches Update nicht moeglich.')
+        if not check['behind']:
+            result.update(ok=True, to=previous[:7], finishedAt=utc_now_iso_z(), message='Bereits auf dem neuesten Stand.')
+            UPDATE_STATE['lastUpdate'] = result
+            _update_progress('complete', 100, result['message'])
+            return result, False
+        remote_commit = check['remoteCommit']
+        _update_progress('running', 40, 'Serverdatei des Ziel-Commits auf Syntax pruefen.')
+        source = subprocess.run(
+            ['git', '-C', ROOT, 'show', remote_commit + ':storage_server.py'],
+            capture_output=True, timeout=60, env=dict(os.environ, GIT_TERMINAL_PROMPT='0')
+        )
+        if source.returncode:
+            raise RuntimeError('Serverdatei im Update konnte nicht gelesen werden: ' + source.stderr.decode('utf-8', 'replace').strip())
+        try:
+            compile(source.stdout, 'storage_server.py', 'exec')
+        except (SyntaxError, ValueError) as exc:
+            raise RuntimeError('Syntaxpruefung des neuen Servers fehlgeschlagen: ' + str(exc)) from exc
+        _update_progress('running', 55, 'Syntaxpruefung erfolgreich. Datenbank-Backup erstellen.')
+        try:
+            if not ensure_daily_backup(force=True):
+                raise RuntimeError('Kein Datenbank-Backup erstellt.')
+        except Exception as exc:
+            raise RuntimeError('Datenbank-Backup vor dem Update fehlgeschlagen: ' + str(exc))
+        _update_progress('running', 70, 'Datenbank-Backup erstellt. Git-Fast-Forward ausfuehren.')
+        merge_output = _git('merge', '--ff-only', remote_commit, timeout=120)
+        if merge_output:
+            _update_progress('running', 85, merge_output)
+        result.update(ok=True, to=remote_commit[:7], commits=check['behind'], finishedAt=utc_now_iso_z(),
+                      message='Update installiert. Server wird neu gestartet.')
+        UPDATE_STATE['lastUpdate'] = result
+        _update_progress('restarting', 90, result['message'])
+        return result, True
+    except Exception as exc:
+        result['message'] = str(exc)
+        result['finishedAt'] = utc_now_iso_z()
+        UPDATE_STATE['lastUpdate'] = result
+        _update_progress('error', _update_progress_snapshot()['percent'], 'Fehler: ' + result['message'])
+        return result, False
+
+
+def _restart_server_later():
+    def restart():
+        time.sleep(1.0)
+        try:
+            os.execv(sys.executable, [sys.executable] + sys.argv)
+        except OSError:
+            os._exit(3)
+    threading.Thread(target=restart, daemon=True).start()
+
+
 class StorageHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         ensure_daily_backup()
         parsed = urlparse(self.path)
+        if parsed.path == '/api/auth/users':
+            with self._auth_connection() as connection:
+                users = []
+                for employee in self._auth_employees(connection):
+                    login = employee.get('auth', {}).get('login', {})
+                    if login.get('enabled') and login.get('passwordHash') and login.get('username'):
+                        users.append({'username': login['username'], 'name': str(employee.get('name') or login['username'])})
+            users.sort(key=lambda user: (user['name'].casefold(), user['username']))
+            self._send_json({'users': users})
+            return
         if parsed.path == '/api/kv/stream':
-            if not self._require_admin_pin_for_request(parsed.path, parsed=parsed):
+            if not self._require_session(parsed.path):
                 return
             self._handle_kv_stream()
             return
-        if not self._require_admin_pin_for_request(parsed.path):
+        if not self._require_session(parsed.path):
+            return
+        if parsed.path.startswith('/api/task-attachments/'):
+            self._handle_task_attachment_get(parsed.path)
             return
         meeting_project_id = self._extract_meeting_project_id(parsed.path)
         if meeting_project_id:
             self._handle_meetings_get(meeting_project_id)
             return
-        if parsed.path == '/api/auth/validate':
-            self._send_json({'ok': True})
+        if parsed.path == '/api/auth/session':
+            session = self._verified_session
+            self._send_json({'ok': True, 'employeeId': session[0], 'remember': session[1]})
             return
         if parsed.path == '/api/kv':
             if 'key' in parse_qs(parsed.query or '', keep_blank_values=True):
@@ -413,8 +684,78 @@ class StorageHandler(BaseHTTPRequestHandler):
         if parsed.path == '/api/github/commits':
             self._handle_github_commits_get(parsed)
             return
+        if parsed.path == '/api/github/commit':
+            self._handle_github_commit_get(parsed)
+            return
+        if parsed.path == '/api/github/branches':
+            self._handle_github_branches_get(parsed)
+            return
+        if parsed.path == '/api/system/version':
+            if self._require_admin():
+                self._send_json(get_version_info())
+            return
+        if parsed.path == '/api/system/daily-commits':
+            if self._require_admin():
+                try:
+                    self._send_json(get_today_dashboard_commits())
+                except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                    self._send_json({'error': 'Commits konnten nicht geladen werden: ' + str(exc)}, status=502)
+            return
+        if parsed.path == '/api/dashboard/updates':
+            self._send_dashboard_updates()
+            return
+        if parsed.path == '/api/system/update/progress':
+            if self._require_admin():
+                self._send_json(_update_progress_snapshot())
+            return
         if parsed.path == '/api/ai/health':
             self._send_json(self._check_ai_health())
+            return
+        if parsed.path == '/api/project-knowledge/runs':
+            include_details = parse_qs(parsed.query).get('details') == ['1']
+            with KNOWLEDGE_RUN_LOCK:
+                now = time.monotonic()
+                expired = [key for key, value in KNOWLEDGE_RUNS.items() if now - value['seen'] > KNOWLEDGE_RUN_TTL]
+                for key in expired:
+                    del KNOWLEDGE_RUNS[key]
+                runs = [dict(value['run']) for value in KNOWLEDGE_RUNS.values()]
+            if not include_details:
+                for run in runs:
+                    run.pop('preview', None)
+                    run.pop('logs', None)
+            self._send_json({'runs': runs})
+            return
+        if parsed.path == '/api/ai/instances':
+            self._send_json(self._ollama_instances_status())
+            return
+        if parsed.path == '/api/ai/project-knowledge':
+            self._handle_project_knowledge_get(parsed)
+            return
+        if parsed.path == '/api/project-knowledge/history':
+            self._handle_project_knowledge_history(parsed)
+            return
+        if parsed.path == '/api/project-knowledge/document-history':
+            self._handle_knowledge_document_history_get(parsed)
+            return
+        if parsed.path == '/api/project-knowledge/draft':
+            self._handle_project_knowledge_draft_get(parsed)
+            return
+        if parsed.path.startswith('/api/dev/'):
+            self._handle_dev_get(parsed)
+            return
+        if parsed.path == '/api/hosting/checks':
+            try:
+                conn = open_db_connection()
+                try:
+                    checks = hosting_monitor.read_checks(conn)
+                finally:
+                    conn.close()
+                self._send_json({'checks': checks})
+            except (sqlite3.Error, ValueError, json.JSONDecodeError) as exc:
+                self._send_json({'error': 'Hosting-Prüfungen konnten nicht geladen werden: ' + str(exc)}, status=500)
+            return
+        if parsed.path == '/api/hosting/screenshot':
+            self._handle_hosting_screenshot_get(parsed)
             return
         if parsed.path == '/api/health':
             self._send_json({
@@ -432,17 +773,56 @@ class StorageHandler(BaseHTTPRequestHandler):
             self._send_json({'error': 'Origin not allowed.'}, status=403)
             return
         parsed = urlparse(self.path)
-        if not self._require_admin_pin_for_request(parsed.path):
+        if parsed.path == '/api/auth/login':
+            self._handle_login()
+            return
+        if parsed.path == '/api/auth/logout':
+            with self._auth_connection() as connection:
+                connection.execute('DELETE FROM auth_sessions WHERE token = ?', (self._session_token(),))
+            self._auth_cookie = AUTH_COOKIE + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'
+            self._send_json({'ok': True})
+            return
+        if not self._require_session(parsed.path):
+            return
+        if parsed.path == '/api/task-attachments':
+            self._handle_task_attachment_post()
             return
         meeting_project_id = self._extract_meeting_project_id(parsed.path)
         if meeting_project_id:
             self._handle_meetings_post(meeting_project_id)
             return
+        if parsed.path in ('/api/system/update/check', '/api/system/update/apply'):
+            self._handle_system_update(parsed.path.endswith('/apply'))
+            return
+        if parsed.path == '/api/dashboard/updates':
+            self._save_dashboard_updates()
+            return
+        if parsed.path == '/api/ai/dashboard-updates':
+            self._generate_dashboard_updates()
+            return
         if parsed.path == '/api/kv':
             self._handle_kv_post()
             return
+        if parsed.path == '/api/hosting/screenshot':
+            self._handle_hosting_screenshot_post()
+            return
         if parsed.path == '/api/ai/project-knowledge':
             self._handle_project_knowledge_post()
+            return
+        if parsed.path == '/api/project-knowledge/runs':
+            self._handle_knowledge_run_status()
+            return
+        if parsed.path == '/api/project-knowledge':
+            self._handle_project_knowledge_save()
+            return
+        if parsed.path == '/api/project-knowledge/document-history':
+            self._handle_knowledge_document_history_save()
+            return
+        if parsed.path == '/api/project-knowledge/draft':
+            self._handle_project_knowledge_draft_post()
+            return
+        if parsed.path == '/api/ai/project-context':
+            self._handle_project_context_post()
             return
         if parsed.path == '/api/ai/meeting-to-concept':
             self._handle_meeting_to_concept_post()
@@ -462,11 +842,209 @@ class StorageHandler(BaseHTTPRequestHandler):
         if parsed.path == '/api/github/e2e-workflow':
             self._handle_github_e2e_workflow_post()
             return
+        if parsed.path == '/api/github/repo-search':
+            self._handle_github_repo_search_post()
+            return
         if parsed.path == '/api/routines/execute':
             self._handle_routine_execute_post()
             return
+        if parsed.path == '/api/ai/dev-generate':
+            self._handle_dev_generate_post()
+            return
+        if parsed.path.startswith('/api/dev/'):
+            self._handle_dev_post(parsed.path)
+            return
         self.send_response(404)
         self.end_headers()
+
+    def _hosting_screenshot_project(self, connection, project_id):
+        project = next((item for item in hosting_monitor.get_projects(connection)
+                        if isinstance(item, dict) and str(item.get('id', '')) == project_id), None)
+        hosting = project.get('hosting') if project else None
+        url = hosting.get('url', '') if isinstance(hosting, dict) else ''
+        if not isinstance(url, str) or not url:
+            raise ValueError('Projekt oder Live-URL nicht gefunden.')
+        screenshot_capture.parse_target(url)
+        return url
+
+    def _hosting_screenshot_table(self, connection):
+        connection.execute('CREATE TABLE IF NOT EXISTS hosting_screenshots '
+                           '(project_id TEXT PRIMARY KEY, url TEXT NOT NULL, created_at TEXT NOT NULL, image BLOB NOT NULL)')
+        connection.commit()
+
+    def _handle_hosting_screenshot_get(self, parsed):
+        project_id = (parse_qs(parsed.query).get('projectId') or [''])[0]
+        try:
+            connection = open_db_connection()
+            try:
+                self._hosting_screenshot_table(connection)
+                url = self._hosting_screenshot_project(connection, project_id)
+                row = connection.execute('SELECT created_at, image FROM hosting_screenshots '
+                                         'WHERE project_id = ? AND url = ?', (project_id, url)).fetchone()
+            finally:
+                connection.close()
+            if not row:
+                self._send_json({'error': 'Noch kein Screenshot vorhanden.'}, status=404)
+                return
+            if parse_qs(parsed.query).get('meta') == ['1']:
+                self._send_json({'createdAt': row[0]})
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/png')
+            self.send_header('Content-Length', str(len(row[1])))
+            self.send_header('Cache-Control', 'no-store')
+            self._apply_security_headers()
+            self.end_headers()
+            self.wfile.write(row[1])
+        except ValueError as exc:
+            self._send_json({'error': str(exc)}, status=404)
+        except (sqlite3.Error, OSError) as exc:
+            self._send_json({'error': 'Screenshot konnte nicht geladen werden: ' + str(exc)}, status=500)
+
+    def _handle_hosting_screenshot_post(self):
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if length <= 0 or length > 8192:
+                raise ValueError('Ungültige Anfragegröße.')
+            payload = json.loads(self.rfile.read(length))
+            if not isinstance(payload, dict) or not isinstance(payload.get('projectId'), str):
+                raise ValueError('Projektkennung fehlt.')
+            project_id = payload['projectId']
+            connection = open_db_connection()
+            try:
+                url = self._hosting_screenshot_project(connection, project_id)
+            finally:
+                connection.close()
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._send_json({'error': str(exc)}, status=400)
+            return
+        except sqlite3.Error as exc:
+            self._send_json({'error': 'Projekt konnte nicht geladen werden: ' + str(exc)}, status=500)
+            return
+        if not SCREENSHOT_LOCK.acquire(blocking=False):
+            self._send_json({'error': 'Eine Screenshot-Erstellung läuft bereits. Bitte erneut versuchen.'}, status=409)
+            return
+        try:
+            image = screenshot_capture.capture(url)
+            created_at = utc_now_iso_z()
+            connection = open_db_connection()
+            try:
+                self._hosting_screenshot_table(connection)
+                if self._hosting_screenshot_project(connection, project_id) != url:
+                    self._send_json({'error': 'Die Live-URL wurde während der Aufnahme geändert.'}, status=409)
+                    return
+                connection.execute('INSERT OR REPLACE INTO hosting_screenshots VALUES (?, ?, ?, ?)',
+                                   (project_id, url, created_at, image))
+                connection.commit()
+            finally:
+                connection.close()
+            schedule_full_backup()
+            self._send_json({'createdAt': created_at})
+        except (RuntimeError, ValueError, sqlite3.Error, OSError, subprocess.SubprocessError) as exc:
+            self._send_json({'error': 'Screenshot-Erstellung fehlgeschlagen: ' + str(exc)}, status=502)
+        finally:
+            SCREENSHOT_LOCK.release()
+
+    def _handle_task_attachment_post(self):
+        try:
+            length = int(self.headers.get('Content-Length', ''))
+            if length < 0:
+                raise ValueError('Invalid content length')
+        except ValueError:
+            self._send_json({'error': 'Content-Length erforderlich.'}, status=400)
+            return
+
+        temporary_path = None
+        try:
+            os.makedirs(TASK_ATTACHMENT_DIR, exist_ok=True)
+            descriptor, temporary_path = tempfile.mkstemp(prefix='.upload-', dir=TASK_ATTACHMENT_DIR)
+            with os.fdopen(descriptor, 'wb') as output:
+                remaining = length
+                while remaining:
+                    chunk = self.rfile.read(min(remaining, KV_STREAM_CHUNK_SIZE))
+                    if not chunk:
+                        raise OSError('Upload unvollstaendig.')
+                    output.write(chunk)
+                    remaining -= len(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+            attachment_id = uuid.uuid4().hex
+            os.replace(temporary_path, os.path.join(TASK_ATTACHMENT_DIR, attachment_id))
+            temporary_path = None
+            _fsync_directory(TASK_ATTACHMENT_DIR)
+        except OSError as exc:
+            self._send_json({'error': 'Datei konnte nicht gespeichert werden: ' + str(exc)}, status=500)
+            return
+        finally:
+            if temporary_path:
+                try:
+                    os.unlink(temporary_path)
+                except OSError:
+                    pass
+        self._send_json({'url': '/api/task-attachments/' + attachment_id})
+
+    def _handle_project_knowledge_get(self, parsed):
+        if not self._require_admin():
+            return
+        project_id = (parse_qs(parsed.query).get('projectId') or [''])[0]
+        try:
+            conn = open_db_connection()
+            try:
+                project = next((item for item in hosting_monitor.get_projects(conn)
+                                if isinstance(item, dict) and str(item.get('id', '')) == project_id), None)
+            finally:
+                conn.close()
+            knowledge = project.get('aiKnowledge') if project else None
+            path = knowledge.get('filePath', '') if isinstance(knowledge, dict) else ''
+            if project and not path:
+                path = 'data/project-knowledge/projekt-' + hashlib.sha256(project_id.encode('utf-8')).hexdigest() + '-roh.md'
+            if not isinstance(path, str) or not re.fullmatch(r'/?data/project-knowledge/[A-Za-z0-9._-]+\.md', path):
+                self._send_json({'error': 'Keine gueltige Wissensdatei im Projekt hinterlegt.'}, status=404)
+                return
+            root = os.path.realpath(KNOWLEDGE_DIR)
+            filename = os.path.realpath(os.path.join(root, os.path.basename(path)))
+            if os.path.commonpath([root, filename]) != root:
+                self._send_json({'error': 'Ungültige Wissensdatei.'}, status=400)
+                return
+            with open(filename, 'rb') as handle:
+                content = handle.read()
+        except FileNotFoundError:
+            self._send_json({'error': 'Die hinterlegte Wissensdatei wurde auf dem Server nicht gefunden. Bitte aus einer Sicherung wiederherstellen.'}, status=404)
+            return
+        except (OSError, sqlite3.Error, ValueError, json.JSONDecodeError) as exc:
+            self._send_json({'error': 'Wissensdatei konnte nicht geladen werden: ' + str(exc)}, status=500)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/plain; charset=utf-8')
+        self.send_header('Content-Length', str(len(content)))
+        self.send_header('Cache-Control', 'no-store')
+        self._apply_security_headers()
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _handle_task_attachment_get(self, path):
+        attachment_id = path.rsplit('/', 1)[-1]
+        if not re.fullmatch(r'[0-9a-f]{32}', attachment_id):
+            self._send_json({'error': 'Datei nicht gefunden.'}, status=404)
+            return
+        try:
+            attachment = open(os.path.join(TASK_ATTACHMENT_DIR, attachment_id), 'rb')
+        except OSError:
+            self._send_json({'error': 'Datei nicht gefunden.'}, status=404)
+            return
+        with attachment:
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Disposition', 'attachment')
+            self.send_header('Content-Length', str(os.fstat(attachment.fileno()).st_size))
+            self.send_header('Cache-Control', 'no-store')
+            self._apply_cors_headers()
+            self._apply_security_headers()
+            self.end_headers()
+            try:
+                shutil.copyfileobj(attachment, self.wfile, KV_STREAM_CHUNK_SIZE)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     def _handle_kv_post(self):
         length = int(self.headers.get('Content-Length', '0'))
@@ -502,6 +1080,95 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         _next_kv_stream_event('delete' if value is None else 'set', key)
         self._send_json({'ok': True, 'key': key})
+
+    def _send_dashboard_updates(self):
+        try:
+            conn = open_db_connection()
+            try:
+                row = conn.execute('SELECT value FROM kv_store WHERE key = ?', ('dashboard_updates',)).fetchone()
+            finally:
+                conn.close()
+            self._send_json({'update': json.loads(row[0]) if row else None})
+        except (sqlite3.Error, ValueError) as exc:
+            self._send_json({'error': 'Neuerungen konnten nicht geladen werden: ' + str(exc)}, status=500)
+
+    def _save_dashboard_updates(self):
+        if not self._require_admin():
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        features = payload.get('features')
+        day = payload.get('date')
+        if (not isinstance(day, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day)
+                or not isinstance(features, list) or not features
+                or any(not isinstance(item, dict)
+                       or not isinstance(item.get('title'), str) or not 1 <= len(item['title'].strip()) <= 120
+                       or not isinstance(item.get('description'), str) or not 1 <= len(item['description'].strip()) <= 1800
+                       or not isinstance(item.get('sources', []), list)
+                       or any(not isinstance(source, dict)
+                              or not isinstance(source.get('sha'), str)
+                              or not re.fullmatch(r'[0-9a-f]{40,64}', source['sha'])
+                              or not isinstance(source.get('subject', ''), str)
+                              or len(source.get('subject', '')) > 500
+                              for source in item.get('sources', []))
+                       or item.get('sourceDetail', 'none') not in ('none', 'short', 'full')
+                       for item in features)):
+            self._send_json({'error': 'Ungueltige Zusammenfassung.'}, status=400)
+            return
+        try:
+            date.fromisoformat(day)
+        except ValueError:
+            self._send_json({'error': 'Ungueltiges Datum.'}, status=400)
+            return
+        update = {'date': day, 'generatedAt': utc_now_iso_z(),
+                  'features': [{'title': item['title'].strip(), 'description': item['description'].strip(),
+                                **({'sourceDetail': item['sourceDetail'], 'sources': item['sources']}
+                                   if item.get('sourceDetail', 'none') != 'none' else {})}
+                               for item in features]}
+        try:
+            self._write_value('dashboard_updates', json.dumps(update, ensure_ascii=False))
+        except (sqlite3.Error, OSError) as exc:
+            self._send_json({'error': 'Neuerungen konnten nicht gespeichert werden: ' + str(exc)}, status=500)
+            return
+        _next_kv_stream_event('set', 'dashboard_updates')
+        self._send_json({'update': update})
+
+    def _delete_dashboard_updates(self):
+        if not self._require_admin():
+            return
+        try:
+            self._write_value('dashboard_updates', None)
+        except (sqlite3.Error, OSError) as exc:
+            self._send_json({'error': 'Neuerungen konnten nicht entfernt werden: ' + str(exc)}, status=500)
+            return
+        _next_kv_stream_event('delete', 'dashboard_updates')
+        self._send_json({'update': None})
+
+    def _generate_dashboard_updates(self):
+        if not self._require_admin():
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        config = payload.get('promptConfig') if isinstance(payload.get('promptConfig'), dict) else {}
+        prompt = config.get('prompt')
+        if not isinstance(prompt, str) or not prompt.strip():
+            self._send_json({'error': 'KI-Auftrag fehlt.'}, status=400)
+            return
+        model = str(config.get('model') or payload.get('model') or OLLAMA_DEFAULT_MODEL).strip()
+        try:
+            text, _ = self._call_ollama(model, prompt, temperature=self._read_temperature(config),
+                                        max_tokens=self._read_max_tokens(config), response_format='json')
+            parsed = self._extract_json_object(text)
+            if not isinstance(parsed, dict) or not isinstance(parsed.get('features'), list):
+                raise ValueError('Die KI hat keine gueltige Featureliste geliefert.')
+        except (RuntimeError, ValueError) as exc:
+            self._send_json({'error': str(exc)}, status=502)
+            return
+        self._send_json(parsed)
 
     def _handle_kv_stream(self):
         subscriber = queue.Queue(maxsize=256)
@@ -544,6 +1211,8 @@ class StorageHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _handle_project_knowledge_post(self):
+        if not self._require_admin():
+            return
         length = int(self.headers.get('Content-Length', '0'))
         body = self.rfile.read(length).decode('utf-8') if length else '{}'
         try:
@@ -563,14 +1232,57 @@ class StorageHandler(BaseHTTPRequestHandler):
         model = str(payload.get('model') or OLLAMA_DEFAULT_MODEL).strip() or OLLAMA_DEFAULT_MODEL
 
         prompt = self._build_project_prompt(project_title, github, snapshot)
+        knowledge_tokens = 4096
+        if payload.get('analysisOnly') is True:
+            prompt = str(payload.get('knowledgePrompt') or '').strip()
+            config = payload.get('promptConfig') if isinstance(payload.get('promptConfig'), dict) else {}
+            knowledge_tokens = self._read_max_tokens({'maxTokens': config.get('maxTokens', 4096)})
+            if not prompt or len(prompt.encode('utf-8')) + knowledge_tokens + 1024 > 8192:
+                self._send_json({'error': 'Projektwissen-Chunk ueberschreitet das Kontextbudget.',
+                                 'code': 'AI_CONTEXT_LIMIT'}, status=400)
+                return
+        if payload.get('analysisOnly') is True and payload.get('stream') is True:
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.send_header('Connection', 'close')
+            self._apply_security_headers()
+            self.end_headers()
+            self.close_connection = True
+
+            def send_chunk(item):
+                self.wfile.write((json.dumps(item, ensure_ascii=False) + '\n').encode('utf-8'))
+                self.wfile.flush()
+
+            try:
+                self._call_ollama(model, prompt, max_tokens=knowledge_tokens, require_complete=True,
+                                  on_chunk=lambda text: send_chunk({'type': 'delta', 'text': text}))
+                send_chunk({'type': 'done', 'model': model})
+            except RuntimeError as exc:
+                message = str(exc)
+                code = ('AI_OUTPUT_TRUNCATED' if 'abgeschnitten' in message else
+                        'AI_CONTEXT_LIMIT' if re.search(r'context.{0,30}(?:length|window|limit)|maximum context|prompt.{0,20}too long', message, re.I) else '')
+                send_chunk({'type': 'error', 'error': message, 'code': code})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         try:
-            ai_text, _ai_chunks = self._call_ollama(model, prompt)
+            ai_text, _ai_chunks = self._call_ollama(model, prompt, max_tokens=knowledge_tokens, require_complete=True) if payload.get('analysisOnly') is True else self._call_ollama(model, prompt)
         except RuntimeError as exc:
-            self._send_json({'error': str(exc)}, status=502)
+            result = {'error': str(exc)}
+            if 'abgeschnitten' in str(exc):
+                result['code'] = 'AI_OUTPUT_TRUNCATED'
+            elif re.search(r'context.{0,30}(?:length|window|limit)|maximum context|prompt.{0,20}too long', str(exc), re.I):
+                result['code'] = 'AI_CONTEXT_LIMIT'
+            self._send_json(result, status=502)
             return
 
         generated_at = utc_now_iso_z()
-        file_name = self._safe_file_name(project_id + '-' + project_title) + '-ki-wissen.md'
+        if payload.get('analysisOnly') is True:
+            self._send_json({'ok': True, 'model': model, 'generatedAt': generated_at, 'markdown': ai_text})
+            return
+        file_name = self._safe_file_name(project_id + '-' + project_title) + '-' + uuid.uuid4().hex + '-ki-wissen.md'
         relative_path = os.path.join('data', 'project-knowledge', file_name).replace('\\', '/')
         full_path = os.path.join(ROOT, relative_path)
 
@@ -591,6 +1303,467 @@ class StorageHandler(BaseHTTPRequestHandler):
             'model': model,
             'generatedAt': generated_at,
             'filePath': '/' + relative_path,
+            'bytes': len(document.encode('utf-8'))
+        })
+
+    def _knowledge_draft_path(self, project_id):
+        name = hashlib.sha256(project_id.encode('utf-8')).hexdigest()[:32] + '.json'
+        return os.path.join(KNOWLEDGE_DRAFT_DIR, name)
+
+    def _handle_project_knowledge_draft_get(self, parsed):
+        if not self._require_admin():
+            return
+        project_id = ((parse_qs(parsed.query).get('projectId') or [''])[0]).strip()
+        scope = (parse_qs(parsed.query).get('scope') or [''])[0]
+        if not project_id:
+            self._send_json({'error': 'projectId is required.'}, status=400)
+            return
+        draft = {'scope': scope, 'items': {}}
+        try:
+            with open(self._knowledge_draft_path(project_id), 'r', encoding='utf-8') as handle:
+                stored = json.load(handle)
+            if isinstance(stored, dict) and stored.get('scope') == scope and isinstance(stored.get('items'), dict):
+                draft = stored
+        except (OSError, ValueError):
+            pass
+        self._send_json({'ok': True, 'scope': draft['scope'], 'items': draft['items']})
+
+    def _handle_project_knowledge_draft_post(self):
+        if not self._require_admin():
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        project_id = str(payload.get('projectId') or '').strip()
+        if not project_id:
+            self._send_json({'error': 'projectId is required.'}, status=400)
+            return
+        path = self._knowledge_draft_path(project_id)
+        try:
+            with STORAGE_LOCK:
+                if payload.get('clear'):
+                    try:
+                        os.remove(path)
+                    except FileNotFoundError:
+                        pass
+                    self._send_json({'ok': True, 'count': 0})
+                    return
+                scope = str(payload.get('scope') or '')
+                items = payload.get('items')
+                if not scope or not isinstance(items, dict):
+                    self._send_json({'error': 'scope and items are required.'}, status=400)
+                    return
+                merged = {}
+                if payload.get('replace') is not True:
+                    try:
+                        with open(path, 'r', encoding='utf-8') as handle:
+                            stored = json.load(handle)
+                        if isinstance(stored, dict) and stored.get('scope') == scope and isinstance(stored.get('items'), dict):
+                            merged = stored['items']
+                    except (OSError, ValueError):
+                        pass
+                for key, item in items.items():
+                    if isinstance(key, str) and isinstance(item, dict) and isinstance(item.get('text'), str) and item['text'].strip():
+                        merged[key] = {'text': item['text'], 'model': str(item.get('model') or '')}
+                document = json.dumps({'scope': scope, 'updatedAt': utc_now_iso_z(), 'items': merged}, ensure_ascii=False)
+                if len(document.encode('utf-8')) > 20 * 1024 * 1024:
+                    self._send_json({'error': 'Zwischenstand ist groesser als 20 MB.'}, status=400)
+                    return
+                _atomic_write_text(path, document)
+        except OSError as exc:
+            self._send_json({'error': 'Zwischenstand konnte nicht gespeichert werden: ' + str(exc)}, status=500)
+            return
+        self._send_json({'ok': True, 'count': len(merged)})
+
+    def _handle_knowledge_run_status(self):
+        if not self._require_admin():
+            return
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            length = -1
+        if length < 0 or length > 64 * 1024 * 1024:
+            self._send_json({'error': 'Ungueltige Groesse des Prozessstatus.'}, status=400)
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        run_id = payload.get('runId')
+        project_id = payload.get('projectId')
+        if (not isinstance(run_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', run_id)
+                or not isinstance(project_id, str) or not project_id.strip() or len(project_id) > 200):
+            self._send_json({'error': 'Ungueltige Lauf- oder Projektkennung.'}, status=400)
+            return
+        key = (self._verified_session[0], run_id)
+        if payload.get('finished') is True:
+            with KNOWLEDGE_RUN_LOCK:
+                KNOWLEDGE_RUNS.pop(key, None)
+            self._send_json({'ok': True})
+            return
+        steps = payload.get('steps')
+        percent = payload.get('percent')
+        message = payload.get('message')
+        kind = payload.get('kind', 'generation')
+
+        def valid_seconds(value):
+            return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2**53 - 1
+
+        def valid_step(step):
+            if (not isinstance(step, dict) or step.get('status') not in ('pending', 'active', 'done', 'skipped', 'error')
+                    or not isinstance(step.get('title'), str) or len(step['title']) > 100
+                    or ('icon' in step and (not isinstance(step['icon'], str) or not re.fullmatch(r'[a-z0-9_]{1,50}', step['icon'])))
+                    or any(key in step and (not isinstance(step[key], str) or len(step[key]) > 500) for key in ('detail', 'hint'))
+                    or any(key in step and not valid_seconds(step[key]) for key in ('elapsedSeconds', 'logCount'))):
+                return False
+            entries = step.get('log', [])
+            return (isinstance(entries, list) and len(entries) <= 8
+                    and all(isinstance(entry, dict) and valid_seconds(entry.get('elapsedSeconds'))
+                            and isinstance(entry.get('text'), str) and len(entry['text']) <= 500 for entry in entries))
+
+        if (kind not in ('generation', 'buildout') or not isinstance(steps, list)
+                or len(steps) != (10 if kind == 'buildout' else 7)
+                or any(not valid_step(step) for step in steps)
+                or not isinstance(percent, (int, float)) or isinstance(percent, bool) or not 0 <= percent <= 100
+                or not isinstance(message, str) or len(message) > 500):
+            self._send_json({'error': 'Ungueltiger Fortschritt.'}, status=400)
+            return
+        preview = payload.get('preview', '')
+        logs = payload.get('logs', '')
+        progress_label = payload.get('progressLabel', '')
+        percent_basis = payload.get('percentBasis', 'steps')
+        elapsed = payload.get('elapsedSeconds', 0)
+        preview_truncated = payload.get('previewTruncated', False)
+        logs_truncated = payload.get('logsTruncated', False)
+        try:
+            valid_text = (isinstance(preview, str) and len(preview.encode('utf-8')) <= 10 * 1024 * 1024
+                          and isinstance(logs, str) and len(logs.encode('utf-8')) <= 256 * 1024)
+        except UnicodeEncodeError:
+            valid_text = False
+        if (not valid_text or not isinstance(progress_label, str) or len(progress_label) > 200
+                or percent_basis not in ('steps', 'sections')
+                or not isinstance(elapsed, int) or isinstance(elapsed, bool) or not 0 <= elapsed <= 2**53 - 1
+                or not isinstance(preview_truncated, bool) or not isinstance(logs_truncated, bool)):
+            self._send_json({'error': 'Ungueltige Prozessdetails.'}, status=400)
+            return
+        display_id = hashlib.sha256((str(self._verified_session[0]) + '\0' + run_id).encode('utf-8')).hexdigest()
+        run = {'runId': run_id, 'displayId': display_id, 'projectId': project_id, 'kind': kind, 'percent': percent, 'message': message,
+               'progressLabel': progress_label, 'percentBasis': percent_basis, 'elapsedSeconds': elapsed,
+               'preview': preview, 'logs': logs, 'previewTruncated': preview_truncated, 'logsTruncated': logs_truncated,
+               'steps': [{key: ([{'elapsedSeconds': item['elapsedSeconds'], 'text': item['text']} for item in step[key]]
+                                if key == 'log' else step[key])
+                          for key in ('title', 'status', 'icon', 'detail', 'hint', 'elapsedSeconds', 'logCount', 'log') if key in step}
+                         for step in steps]}
+        with KNOWLEDGE_RUN_LOCK:
+            KNOWLEDGE_RUNS[key] = {'run': run, 'seen': time.monotonic()}
+        self._send_json({'ok': True})
+
+    def _handle_project_knowledge_save(self):
+        if not self._require_admin():
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        project_id, project_title, error = self._read_project_identity(payload)
+        markdown = payload.get('markdown')
+        if error or not isinstance(markdown, str) or not markdown.strip():
+            self._send_json({'error': error or 'Projektwissen darf nicht leer sein.'}, status=400)
+            return
+        content = markdown.encode('utf-8')
+        if len(content) > 10 * 1024 * 1024:
+            self._send_json({'error': 'Projektwissen ist groesser als 10 MB.'}, status=400)
+            return
+        try:
+            with STORAGE_LOCK:
+                conn = open_db_connection()
+                try:
+                    projects = hosting_monitor.get_projects(conn)
+                finally:
+                    conn.close()
+                project = next((item for item in projects if isinstance(item, dict)
+                                and str(item.get('id', '')) == project_id), None)
+                knowledge = project.get('aiKnowledge') if project else None
+                stored_path = knowledge.get('filePath', '') if isinstance(knowledge, dict) else ''
+                if stored_path and (not isinstance(stored_path, str) or
+                                    not re.fullmatch(r'/?data/project-knowledge/[A-Za-z0-9._-]+\.md', stored_path)):
+                    raise ValueError('Die bestehende Dateiverknuepfung ist ungueltig.')
+                file_name = (os.path.basename(stored_path) if stored_path else
+                             'projekt-' + hashlib.sha256(project_id.encode('utf-8')).hexdigest() + '-roh.md')
+                for other in projects:
+                    other_knowledge = other.get('aiKnowledge') if isinstance(other, dict) else None
+                    if (isinstance(other, dict) and str(other.get('id', '')) != project_id and isinstance(other_knowledge, dict)
+                            and str(other_knowledge.get('filePath', '')).lstrip('/') == 'data/project-knowledge/' + file_name):
+                        raise ValueError('Die Wissensdatei ist mit einem anderen Projekt verknuepft.')
+                root = os.path.realpath(KNOWLEDGE_DIR)
+                path = os.path.realpath(os.path.join(root, file_name))
+                if os.path.commonpath([root, path]) != root:
+                    raise ValueError('Ungueltige Wissensdatei.')
+                try:
+                    with open(path, 'r', encoding='utf-8', newline='') as handle:
+                        previous = handle.read()
+                except FileNotFoundError:
+                    previous = None
+                if stored_path and previous is None:
+                    revision = payload.get('restoreRevision')
+                    if (not isinstance(revision, str)
+                            or not re.fullmatch(r'\d{8}T\d{12}Z-[a-f0-9]{32}\.md', revision)):
+                        self._send_json({'error': 'Die Rohdatei fehlt. Bitte einen Stand aus der Historie wiederherstellen.'}, status=409)
+                        return
+                    if not os.path.isfile(os.path.join(self._knowledge_history_dir(project_id), revision)):
+                        self._send_json({'error': 'Die gewaehlte Version wurde nicht gefunden.'}, status=404)
+                        return
+                if 'expectedMarkdown' in payload and payload['expectedMarkdown'] != previous:
+                    self._send_json({'error': 'Die Rohdatei wurde zwischenzeitlich geaendert. Bitte neu laden.'}, status=409)
+                    return
+                self._write_knowledge_revisions(project_id, '', (previous, markdown))
+                _atomic_write_text(path, markdown)
+        except (OSError, sqlite3.Error, ValueError, UnicodeError, json.JSONDecodeError) as exc:
+            self._send_json({'error': 'Projektwissen konnte nicht gespeichert werden: ' + str(exc)}, status=500)
+            return
+        self._send_json({'ok': True, 'filePath': 'data/project-knowledge/' + file_name, 'bytes': len(content)})
+
+    def _knowledge_history_dir(self, project_id, document_id=''):
+        directory = os.path.join(KNOWLEDGE_DIR, 'history', hashlib.sha256(project_id.encode('utf-8')).hexdigest())
+        if document_id:
+            directory = os.path.join(directory, 'documents', hashlib.sha256(document_id.encode('utf-8')).hexdigest())
+        return directory
+
+    def _write_knowledge_revisions(self, project_id, document_id, versions):
+        directory = self._knowledge_history_dir(project_id, document_id)
+        for version in versions:
+            if version is None:
+                continue
+            revision = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '-' + uuid.uuid4().hex + '.md'
+            _atomic_write_text(os.path.join(directory, revision), version)
+
+    def _handle_knowledge_document_history_save(self):
+        if not self._require_admin():
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        project_id = payload.get('projectId')
+        document_id = payload.get('documentId')
+        name = payload.get('name')
+        previous = payload.get('previousMarkdown')
+        markdown = payload.get('markdown')
+        if (not isinstance(project_id, str) or not project_id.strip()
+                or not isinstance(document_id, str) or not document_id.strip()
+                or not isinstance(name, str) or not name.strip() or len(name) > 255
+                or (previous is not None and not isinstance(previous, str))
+                or not isinstance(markdown, str) or not markdown.strip()
+                or len(markdown.encode('utf-8')) > 10 * 1024 * 1024
+                or (previous is not None and len(previous.encode('utf-8')) > 10 * 1024 * 1024)):
+            self._send_json({'error': 'Ungueltige Dokumentversion.'}, status=400)
+            return
+        try:
+            with STORAGE_LOCK:
+                self._write_knowledge_revisions(project_id, document_id, (previous, markdown))
+                _atomic_write_text(os.path.join(self._knowledge_history_dir(project_id, document_id), 'document.json'),
+                                   json.dumps({'id': document_id, 'name': name}, ensure_ascii=False))
+        except OSError as exc:
+            self._send_json({'error': 'Dokumentversion konnte nicht gesichert werden: ' + str(exc)}, status=500)
+            return
+        self._send_json({'ok': True})
+
+    def _require_knowledge_history_access(self, parsed):
+        query = parse_qs(parsed.query)
+        if query.get('dashboard') == ['1']:
+            project_id = (query.get('projectId') or [''])[0].strip()
+            with KNOWLEDGE_RUN_LOCK:
+                active = any(value['run']['projectId'] == project_id
+                             and time.monotonic() - value['seen'] <= KNOWLEDGE_RUN_TTL
+                             for value in KNOWLEDGE_RUNS.values())
+            if active:
+                return True
+            self._send_json({'error': 'Keine laufende Projektwissen-Erzeugung fuer dieses Projekt.'}, status=403)
+            return False
+        return self._require_admin()
+
+    def _handle_knowledge_document_history_get(self, parsed):
+        if not self._require_knowledge_history_access(parsed):
+            return
+        project_id = (parse_qs(parsed.query).get('projectId') or [''])[0].strip()
+        if not project_id:
+            self._send_json({'error': 'Projektkennung fehlt.'}, status=400)
+            return
+        directory = os.path.join(self._knowledge_history_dir(project_id), 'documents')
+        documents = []
+        try:
+            with STORAGE_LOCK:
+                try:
+                    names = os.listdir(directory)
+                except FileNotFoundError:
+                    names = []
+                for name in sorted(names):
+                    if not re.fullmatch(r'[a-f0-9]{64}', name):
+                        continue
+                    with open(os.path.join(directory, name, 'document.json'), 'r', encoding='utf-8') as handle:
+                        document = json.load(handle)
+                    if (not isinstance(document, dict) or not isinstance(document.get('id'), str)
+                            or not isinstance(document.get('name'), str)
+                            or hashlib.sha256(document['id'].encode('utf-8')).hexdigest() != name):
+                        raise ValueError('Ungueltige Dokumentmetadaten.')
+                    documents.append(document)
+        except (OSError, ValueError, UnicodeError) as exc:
+            self._send_json({'error': 'Gesicherte Dokumente konnten nicht geladen werden: ' + str(exc)}, status=500)
+            return
+        self._send_json({'documents': documents})
+
+    def _handle_project_knowledge_history(self, parsed):
+        if not self._require_knowledge_history_access(parsed):
+            return
+        query = parse_qs(parsed.query)
+        project_id = (query.get('projectId') or [''])[0].strip()
+        document_id = (query.get('documentId') or [''])[0]
+        revision = (query.get('revision') or [''])[0]
+        if not project_id or (revision and not re.fullmatch(r'\d{8}T\d{12}Z-[a-f0-9]{32}\.md', revision)):
+            self._send_json({'error': 'Ungueltige Projekt- oder Versionskennung.'}, status=400)
+            return
+        directory = self._knowledge_history_dir(project_id, document_id)
+        try:
+            with STORAGE_LOCK:
+                if revision:
+                    with open(os.path.join(directory, revision), 'r', encoding='utf-8', newline='') as handle:
+                        markdown = handle.read()
+                    self._send_json({'revision': revision, 'markdown': markdown})
+                    return
+                try:
+                    names = os.listdir(directory)
+                except FileNotFoundError:
+                    names = []
+                versions = [{'id': name, 'createdAt': datetime.strptime(name[:22], '%Y%m%dT%H%M%S%fZ').replace(tzinfo=timezone.utc).isoformat()}
+                            for name in sorted(names, reverse=True)
+                            if re.fullmatch(r'\d{8}T\d{12}Z-[a-f0-9]{32}\.md', name)]
+        except FileNotFoundError:
+            self._send_json({'error': 'Version nicht gefunden.'}, status=404)
+            return
+        except (OSError, UnicodeError, ValueError) as exc:
+            self._send_json({'error': 'Historie konnte nicht geladen werden: ' + str(exc)}, status=500)
+            return
+        self._send_json({'versions': versions})
+
+    def _handle_project_context_post(self):
+        if not self._require_admin():
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+
+        projects = payload.get('projects') if isinstance(payload.get('projects'), list) else []
+        if not projects:
+            self._send_json({'error': 'projects must contain at least one project.'}, status=400)
+            return
+
+        generated_at = utc_now_iso_z()
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')
+        file_name = 'ki-projektkontext-' + stamp + '.md'
+        relative_path = os.path.join('data', 'project-knowledge', file_name).replace('\\', '/')
+        full_path = os.path.join(ROOT, relative_path)
+
+        lines = [
+            '# KI-Projektkontext',
+            '',
+            '- Generiert am: ' + generated_at,
+            '- Projekte: ' + str(len(projects)),
+            '- Zweck: Kompakte Übergabe des Projektportfolios an eine KI',
+            '',
+            '> Keine Aufgaben oder Secret-Werte enthalten.',
+            ''
+        ]
+
+        def value(data, key, fallback='Nicht angegeben'):
+            current = data.get(key)
+            if current is None or current == '':
+                return fallback
+            return str(current)
+
+        def compact(text, limit=320):
+            clean = ' '.join(str(text or '').split())
+            if len(clean) <= limit:
+                return clean
+            return clean[:limit - 1].rstrip() + '…'
+
+        def bullet_list(items, formatter):
+            result = []
+            for item in items if isinstance(items, list) else []:
+                text = formatter(item)
+                if text:
+                    result.append('- ' + text)
+            return result or ['- Keine Angaben']
+
+        for index, project in enumerate(projects, start=1):
+            if not isinstance(project, dict):
+                continue
+            project_data = project.get('project') if isinstance(project.get('project'), dict) else {}
+            title = str(project_data.get('title') or project_data.get('id') or 'Unbenanntes Projekt')
+            github = project.get('github') if isinstance(project.get('github'), dict) else {}
+            team = project.get('team') if isinstance(project.get('team'), dict) else {}
+            roles = team.get('projectRoles') if isinstance(team.get('projectRoles'), list) else []
+            knowledge = project.get('knowledge') if isinstance(project.get('knowledge'), dict) else {}
+            links = knowledge.get('links') if isinstance(knowledge.get('links'), list) else []
+            notes = knowledge.get('notes') if isinstance(knowledge.get('notes'), list) else []
+            attachments = knowledge.get('attachmentNames') if isinstance(knowledge.get('attachmentNames'), list) else []
+            releases = project.get('releases') if isinstance(project.get('releases'), list) else []
+            events = project.get('events') if isinstance(project.get('events'), list) else []
+
+            team_lines = bullet_list(roles, lambda item: (
+                compact(value(item, 'employeeName', value(item, 'employeeId', 'Unbekannt')), 80)
+                + (' | Rolle: ' + compact(item.get('role'), 100) if item.get('role') else '')
+            ) if isinstance(item, dict) else str(item))
+            note_lines = bullet_list(notes, lambda item: (
+                compact((str(item.get('title')) + ': ' if item.get('title') else '') + str(item.get('text') or ''), 240)
+            ) if isinstance(item, dict) else str(item))
+            link_lines = bullet_list(links, lambda item: (
+                (str(item.get('label') or item.get('kind') or 'Link') + ': ' if isinstance(item, dict) else '')
+                + str(item.get('url') if isinstance(item, dict) else item)
+            ) if (item.get('url') if isinstance(item, dict) else item) else '')
+            attachment_lines = bullet_list(attachments, lambda item: (
+                str(item.get('name') or 'Datei') + (' (' + str(item.get('type')) + ')' if item.get('type') else '')
+            ) if isinstance(item, dict) else str(item))
+
+            lines.extend([
+                '## ' + str(index) + '. ' + title,
+                '',
+                '**Kurzprofil**',
+                compact(value(project_data, 'description'), 400),
+                '',
+                '**Status und Zeitraum**',
+                value(project_data, 'status') + ' | ' + value(project_data, 'startDate', 'Start offen') + ' bis ' + value(project_data, 'endDate', 'Ende offen'),
+                '',
+                '**GitHub**',
+                value(github, 'url', 'Nicht verknüpft'),
+                '',
+                '**Team**',
+                *team_lines,
+                '',
+                '**Projektwissen**',
+                'Notizen:',
+                *note_lines,
+                'Links:',
+                *link_lines,
+                'Anhänge:',
+                *attachment_lines,
+                'Umgebungsvariablen: ' + value(knowledge.get('envSummary') if isinstance(knowledge.get('envSummary'), dict) else {}, 'keyCount', '0') + ' Schlüssel',
+                '',
+                '**Releases und Termine**',
+                'Releases: ' + (', '.join(str(item.get('title') or item.get('name')) for item in releases if isinstance(item, dict) and (item.get('title') or item.get('name'))) or 'Keine Angaben'),
+                'Termine: ' + (', '.join(str(item.get('title') or item.get('date')) for item in events if isinstance(item, dict) and (item.get('title') or item.get('date'))) or 'Keine Angaben'),
+                ''
+            ])
+
+        document = '\n'.join(lines)
+        _atomic_write_text(full_path, document)
+        self._send_json({
+            'ok': True,
+            'generatedAt': generated_at,
+            'filePath': '/' + relative_path,
+            'projectCount': len(projects),
+            'markdown': document,
             'bytes': len(document.encode('utf-8'))
         })
 
@@ -1458,7 +2631,7 @@ class StorageHandler(BaseHTTPRequestHandler):
             title_en = str(item.get('titleEn') or '').strip()
             if not title_de and not title_en:
                 continue
-            out.append({
+            suggestion = {
                 'titleDe': title_de,
                 'titleEn': title_en,
                 'descriptionDe': str(item.get('descriptionDe') or '').strip(),
@@ -1470,7 +2643,12 @@ class StorageHandler(BaseHTTPRequestHandler):
                 'sequenceIndex': self._normalize_sequence_index(item.get('sequenceIndex')),
                 'dependsOnPrevious': bool(item.get('dependsOnPrevious')),
                 'note': str(item.get('note') or '').strip()
-            })
+            }
+            # Referenz-SHA erhalten, damit z. B. Commit-Uebersetzungen zugeordnet werden koennen.
+            sha = str(item.get('sha') or '').strip()
+            if sha:
+                suggestion['sha'] = sha
+            out.append(suggestion)
         return out[:8]
 
     def _normalize_time_value(self, value):
@@ -1680,6 +2858,22 @@ class StorageHandler(BaseHTTPRequestHandler):
 
         return None
 
+    def do_DELETE(self):
+        ensure_daily_backup()
+        if not self._is_request_origin_allowed():
+            self._send_json({'error': 'Origin not allowed.'}, status=403)
+            return
+        parsed = urlparse(self.path)
+        if not self._require_session(parsed.path):
+            return
+        if parsed.path == '/api/dashboard/updates':
+            self._delete_dashboard_updates()
+            return
+        if parsed.path == '/api/dev/session':
+            self._handle_dev_session_delete(parsed)
+            return
+        self._send_json({'error': 'Nicht gefunden.'}, status=404)
+
     def do_OPTIONS(self):
         if not self._is_request_origin_allowed():
             self.send_response(403)
@@ -1690,8 +2884,8 @@ class StorageHandler(BaseHTTPRequestHandler):
         self.send_response(204)
         self._apply_cors_headers()
         self._apply_security_headers()
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-GitHub-Token, X-Admin-Pin')
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-GitHub-Token, X-Ollama-Instance')
         self.send_header('Access-Control-Max-Age', '600')
         self.end_headers()
 
@@ -1733,11 +2927,89 @@ class StorageHandler(BaseHTTPRequestHandler):
         page = max(1, page)
 
         token = self._read_github_token_header()
-        endpoint = GITHUB_API_BASE + '/repos/' + owner + '/' + repo + '/commits?' + urlencode({'per_page': per_page, 'page': page})
+        query = {'per_page': per_page, 'page': page}
+        for field in ('since', 'until', 'sha'):
+            value = str((params.get(field) or [''])[0]).strip()
+            if value:
+                query[field] = value
+        endpoint = GITHUB_API_BASE + '/repos/' + owner + '/' + repo + '/commits?' + urlencode(query)
+        self._proxy_github_json(endpoint, token)
+
+    def _handle_github_commit_get(self, parsed):
+        params = parse_qs(parsed.query or '')
+        owner = str((params.get('owner') or [''])[0]).strip()
+        repo = str((params.get('repo') or [''])[0]).strip()
+        sha = str((params.get('sha') or [''])[0]).strip()
+        if not re.match(r'^[A-Za-z0-9_.-]+$', owner) or not re.match(r'^[A-Za-z0-9_.-]+$', repo) or not re.match(r'^[a-fA-F0-9]{7,64}$', sha):
+            self._send_json({'error': 'owner, repo und eine gueltige Commit-SHA sind erforderlich.'}, status=400)
+            return
+        headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'projekt-dashboard-storage-server'}
+        token = self._read_github_token_header()
+        if token:
+            headers['Authorization'] = 'token ' + token
+        endpoint = GITHUB_API_BASE + '/repos/' + owner + '/' + repo + '/commits/' + sha
+        try:
+            with urllib.request.urlopen(urllib.request.Request(endpoint, method='GET', headers=headers), timeout=20) as response:
+                payload = json.loads(response.read().decode('utf-8') or '{}')
+        except urllib.error.HTTPError as exc:
+            message = 'HTTP ' + str(exc.code)
+            try:
+                message = json.loads(exc.read().decode('utf-8', errors='ignore')).get('message') or message
+            except Exception:
+                pass
+            self._send_json({'error': str(message).strip(), 'status': exc.code}, status=exc.code)
+            return
+        except Exception as exc:
+            self._send_json({'error': 'GitHub API nicht erreichbar: ' + str(exc)}, status=502)
+            return
+        # Nur Dateinamen und gekuerzte Patches weitergeben; sie dienen der Gruppierung nach geaenderten Codestellen.
+        files = []
+        for item in payload.get('files') or []:
+            if isinstance(item, dict) and item.get('filename'):
+                files.append({
+                    'filename': str(item.get('filename')),
+                    'status': str(item.get('status') or ''),
+                    'patch': str(item.get('patch') or '')[:GITHUB_COMMIT_PATCH_LIMIT]
+                })
+        self._send_json({'sha': str(payload.get('sha') or sha), 'files': files})
+
+    def _handle_github_branches_get(self, parsed):
+        params = parse_qs(parsed.query or '')
+        owner = str((params.get('owner') or [''])[0]).strip()
+        repo = str((params.get('repo') or [''])[0]).strip()
+        if not owner or not repo:
+            self._send_json({'error': 'owner and repo are required.'}, status=400)
+            return
+        try:
+            page = max(1, int(str((params.get('page') or ['1'])[0]).strip()))
+        except Exception:
+            page = 1
+        token = self._read_github_token_header()
+        endpoint = GITHUB_API_BASE + '/repos/' + owner + '/' + repo + '/branches?' + urlencode({'per_page': 100, 'page': page})
         self._proxy_github_json(endpoint, token)
 
     def _read_github_token_header(self):
         return str(self.headers.get('X-GitHub-Token', '') or '').strip()
+
+    def _handle_github_repo_search_post(self):
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        try:
+            copy = repo_search.ensure_repo_copy(REPO_CACHE_DIR, payload.get('owner'), payload.get('repo'),
+                                                payload.get('branch') or '', self._read_github_token_header())
+            result = repo_search.search_repo(copy['path'], payload.get('terms'), payload.get('maxBytes') or 24000)
+        except repo_search.RepoSearchError as exc:
+            self._send_json({'error': str(exc)}, status=exc.status)
+            return
+        except Exception as exc:
+            print('[RepoSearch] ' + str(exc))
+            self._send_json({'error': 'Codesuche fehlgeschlagen.'}, status=500)
+            return
+        result.update({'ok': True, 'branch': copy['branch'], 'commit': copy['commit'], 'copy': copy['action'],
+                       'checkedAt': copy['checkedAt']})
+        self._send_json(result)
 
     def _handle_github_e2e_workflow_post(self):
         payload, error = self._read_json_payload()
@@ -1825,6 +3097,245 @@ class StorageHandler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
 
+    # KI-Entwicklung: repository work happens in dev_workspace; the AI runs in the browser or via _handle_dev_generate_post.
+    def _handle_dev_get(self, parsed):
+        if parsed.path == '/api/dev/runs':
+            # Live process status of running developments for the dashboard; visible to every logged-in user.
+            with DEV_RUN_LOCK:
+                now = time.monotonic()
+                for key in [key for key, value in DEV_RUNS.items() if now - value['seen'] > KNOWLEDGE_RUN_TTL]:
+                    del DEV_RUNS[key]
+                runs = [dict(value['run']) for value in DEV_RUNS.values()]
+            self._send_json({'runs': runs})
+            return
+        if not self._require_admin():
+            return
+        params = parse_qs(parsed.query or '')
+
+        def param(name):
+            return str((params.get(name) or [''])[0]).strip()
+
+        try:
+            if parsed.path == '/api/dev/capabilities':
+                result = {'ok': True, 'checksEnabled': DEV_CHECKS_ENABLED, 'maxEdits': dev_workspace.MAX_EDITS,
+                          'runtimeEnabled': DEV_CHECKS_ENABLED, 'browserAvailable': DEV_CHECKS_ENABLED and dev_browser.available()}
+            elif parsed.path == '/api/dev/sessions':
+                result = {'ok': True, 'sessions': dev_workspace.list_sessions(DEV_SESSIONS_DIR, param('projectId'))}
+            elif parsed.path == '/api/dev/session':
+                result = {'ok': True, 'session': dev_workspace.load_session(DEV_SESSIONS_DIR, param('projectId'), param('sessionId'))}
+            elif parsed.path == '/api/dev/status':
+                result = dev_workspace.status(DEV_WORKSPACE_DIR, param('sessionId'))
+            elif parsed.path == '/api/dev/runtime':
+                session_id = dev_workspace.validate_session_id(param('sessionId'))
+                result = dev_runtime.status(session_id, int(param('since') or 0))
+            elif parsed.path == '/api/dev/copilot/status':
+                result = dev_copilot.status()
+            elif parsed.path == '/api/dev/copilot/job':
+                result = dev_copilot.poll(dev_workspace.validate_session_id(param('sessionId')), int(param('since') or 0))
+            elif parsed.path == '/api/dev/browser':
+                session_id = dev_workspace.validate_session_id(param('sessionId'))
+                dev_runtime.touch(session_id)
+                result = dev_browser.snapshot(session_id, int(param('sinceFrame') or -1))
+            else:
+                self._send_json({'error': 'Nicht gefunden.'}, status=404)
+                return
+        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError, dev_copilot.CopilotError) as exc:
+            self._send_json({'error': str(exc)}, status=exc.status)
+            return
+        except ValueError:
+            self._send_json({'error': 'Ungueltige Parameter.'}, status=400)
+            return
+        except (OSError, subprocess.SubprocessError) as exc:
+            self._send_json({'error': 'KI-Entwicklung: ' + str(exc)}, status=500)
+            return
+        self._send_json(result)
+
+    def _handle_dev_post(self, path):
+        if not self._require_admin():
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        token = self._read_github_token_header()
+        session_id = payload.get('sessionId')
+        try:
+            if path == '/api/dev/run':
+                result = self._store_dev_run(payload)
+            elif path == '/api/dev/session':
+                result = dev_workspace.save_session(DEV_SESSIONS_DIR, str(payload.get('projectId') or ''), payload.get('session'))
+            elif path == '/api/dev/workspace':
+                result = dev_workspace.prepare(DEV_WORKSPACE_DIR, session_id, str(payload.get('projectId') or ''),
+                                               payload.get('owner'), payload.get('repo'), payload.get('baseBranch') or '',
+                                               payload.get('workBranch') or '', token)
+            elif path == '/api/dev/branch':
+                result = dev_workspace.checkout_work_branch(DEV_WORKSPACE_DIR, session_id, payload.get('workBranch'))
+            elif path == '/api/dev/files':
+                result = dev_workspace.read_files(DEV_WORKSPACE_DIR, session_id, payload.get('paths'), payload.get('maxChars') or 40000)
+            elif path == '/api/dev/search':
+                result = dev_workspace.search(DEV_WORKSPACE_DIR, session_id, payload.get('terms'), payload.get('maxBytes') or 24000)
+            elif path == '/api/dev/apply':
+                result = dev_workspace.apply_edits(DEV_WORKSPACE_DIR, session_id, payload.get('edits'))
+            elif path == '/api/dev/diff':
+                result = dict(dev_workspace.diff(DEV_WORKSPACE_DIR, session_id), ok=True)
+            elif path == '/api/dev/revert':
+                result = dev_workspace.revert(DEV_WORKSPACE_DIR, session_id)
+            elif path == '/api/dev/check':
+                if not DEV_CHECKS_ENABLED:
+                    self._send_json({'error': 'Pruefbefehle sind deaktiviert. Setze PROJECT_DASHBOARD_DEV_CHECKS=1 nach eigener Pruefung.'}, status=403)
+                    return
+                result = dev_workspace.run_check(DEV_WORKSPACE_DIR, session_id, payload.get('command'))
+                result['ok'] = True
+                result['passed'] = result['exitCode'] == 0
+            elif path == '/api/dev/commit':
+                result = dev_workspace.commit(DEV_WORKSPACE_DIR, session_id, payload.get('message'), payload.get('authorName') or '')
+                if payload.get('push') is True:
+                    result['push'] = dev_workspace.push(DEV_WORKSPACE_DIR, session_id, token)
+            elif path == '/api/dev/push':
+                result = dev_workspace.push(DEV_WORKSPACE_DIR, session_id, token)
+            elif path.startswith('/api/dev/runtime/') or path.startswith('/api/dev/browser/'):
+                result = self._handle_dev_verification(path, payload)
+                if result is None:
+                    return
+            elif path == '/api/dev/syntax':
+                result = dev_workspace.syntax_check_changes(DEV_WORKSPACE_DIR, session_id)
+            elif path.startswith('/api/dev/copilot/'):
+                result = self._handle_dev_copilot(path, payload)
+            elif path == '/api/dev/pull-request':
+                result = dev_workspace.create_pull_request(DEV_WORKSPACE_DIR, session_id, payload.get('title'), payload.get('body'), token)
+            else:
+                self._send_json({'error': 'Nicht gefunden.'}, status=404)
+                return
+        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError, dev_copilot.CopilotError) as exc:
+            self._send_json({'error': str(exc)}, status=exc.status)
+            return
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+            print('[DevStudio] ' + path + ': ' + str(exc))
+            self._send_json({'error': 'KI-Entwicklung: ' + str(exc)}, status=500)
+            return
+        self._send_json(result, status=200 if result.get('ok', True) else 422)
+
+    def _store_dev_run(self, payload):
+        session_id = dev_workspace.validate_session_id(payload.get('sessionId'))
+        key = (self._verified_session[0], session_id)
+        if payload.get('finished') is True:
+            with DEV_RUN_LOCK:
+                DEV_RUNS.pop(key, None)
+            return {'ok': True}
+
+        def text(value, limit):
+            return str(value if value is not None else '')[:limit]
+
+        def number(value, low, high):
+            return max(low, min(high, int(value))) if isinstance(value, (int, float)) and not isinstance(value, bool) else low
+
+        steps = [{'title': text(step.get('title'), 160),
+                  'status': step.get('status') if step.get('status') in DEV_RUN_STATUSES else 'pending',
+                  'detail': text(step.get('detail'), 200)}
+                 for step in (payload.get('steps') if isinstance(payload.get('steps'), list) else [])[:25] if isinstance(step, dict)]
+        logs = [{'t': number(entry.get('t'), 0, 2 ** 53 - 1), 'level': text(entry.get('level'), 12), 'msg': text(entry.get('msg'), 300)}
+                for entry in (payload.get('logs') if isinstance(payload.get('logs'), list) else [])[:8] if isinstance(entry, dict)]
+        live = payload.get('live')
+        run = {'sessionId': session_id, 'taskId': text(payload.get('taskId'), 100), 'projectId': text(payload.get('projectId'), 200),
+               'title': text(payload.get('title'), 200), 'kind': 'planning' if payload.get('kind') == 'planning' else 'execution',
+               'status': text(payload.get('status'), 30), 'percent': number(payload.get('percent'), 0, 100),
+               'label': text(payload.get('label'), 300), 'elapsedSeconds': number(payload.get('elapsedSeconds'), 0, 10 ** 7),
+               'branch': text(payload.get('branch'), 200), 'repo': text(payload.get('repo'), 200), 'steps': steps, 'logs': logs,
+               'live': {'purpose': text(live.get('purpose'), 120), 'chars': number(live.get('chars'), 0, 10 ** 8)} if isinstance(live, dict) else None}
+        with DEV_RUN_LOCK:
+            DEV_RUNS[key] = {'run': run, 'seen': time.monotonic()}
+        return {'ok': True}
+
+    def _handle_dev_copilot(self, path, payload):
+        session_id = dev_workspace.validate_session_id(payload.get('sessionId'))
+        if path == '/api/dev/copilot/run':
+            workspace, _meta = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)
+            # Shell commands execute project code, so they follow the same switch as checks and verification.
+            return dev_copilot.run(session_id, workspace, payload.get('prompt'), payload.get('model') or '',
+                                   allow_shell=DEV_CHECKS_ENABLED and payload.get('allowShell') is True,
+                                   follow_up=payload.get('followUp') is True)
+        if path == '/api/dev/copilot/abort':
+            return dev_copilot.abort(session_id)
+        if path == '/api/dev/copilot/close':
+            return dev_copilot.close(session_id)
+        raise dev_workspace.DevWorkspaceError('Nicht gefunden.', status=404)
+
+    def _handle_dev_verification(self, path, payload):
+        session_id = dev_workspace.validate_session_id(payload.get('sessionId'))
+        if path.endswith('/stop'):
+            return dev_runtime.stop(session_id) if path.startswith('/api/dev/runtime/') else dev_browser.stop(session_id)
+        if not DEV_CHECKS_ENABLED:
+            self._send_json({'error': 'Das Ausfuehren von Projektcode ist deaktiviert. Setze PROJECT_DASHBOARD_DEV_CHECKS=1 nach eigener Pruefung.'}, status=403)
+            return None
+        if path == '/api/dev/runtime/start':
+            workspace, _meta = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)
+            return dev_runtime.start(session_id, workspace, payload.get('startCommand'), payload.get('installCommand') or '',
+                                     payload.get('readyPath') or '/')
+        if path == '/api/dev/runtime/request':
+            return dev_runtime.request(session_id, payload.get('method'), payload.get('path'), payload.get('headers'),
+                                       payload.get('body'), payload.get('timeout') or 20)
+        if path == '/api/dev/browser/run':
+            return dev_browser.start(session_id, dev_runtime.base_url(session_id), payload.get('steps'), payload.get('slowMo', 350))
+        raise dev_workspace.DevWorkspaceError('Nicht gefunden.', status=404)
+
+    def _handle_dev_session_delete(self, parsed):
+        if not self._require_admin():
+            return
+        params = parse_qs(parsed.query or '')
+        try:
+            dev_runtime.stop(str((params.get('sessionId') or [''])[0]).strip())
+            dev_copilot.close(str((params.get('sessionId') or [''])[0]).strip())
+            result = dev_workspace.delete_session(DEV_SESSIONS_DIR, DEV_WORKSPACE_DIR,
+                                                  str((params.get('projectId') or [''])[0]).strip(),
+                                                  str((params.get('sessionId') or [''])[0]).strip())
+        except dev_workspace.DevWorkspaceError as exc:
+            self._send_json({'error': str(exc)}, status=exc.status)
+            return
+        self._send_json(result)
+
+    def _handle_dev_generate_post(self):
+        if not self._require_admin():
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        prompt = str(payload.get('devPrompt') or '').strip()
+        model = str(payload.get('model') or OLLAMA_DEFAULT_MODEL).strip() or OLLAMA_DEFAULT_MODEL
+        if not prompt or len(prompt) > 600000:
+            self._send_json({'error': 'Prompt fehlt oder ist zu gross.'}, status=400)
+            return
+        try:
+            max_tokens = max(200, min(16384, int(payload.get('maxTokens') or 8192)))
+            context_tokens = max(4096, min(131072, int(payload.get('contextTokens') or 32768)))
+            temperature = max(0.0, min(1.0, float(payload.get('temperature', 0.2))))
+        except (TypeError, ValueError):
+            self._send_json({'error': 'Ungueltige Modellparameter.'}, status=400)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.send_header('Connection', 'close')
+        self._apply_security_headers()
+        self.end_headers()
+        self.close_connection = True
+
+        def send_chunk(item):
+            self.wfile.write((json.dumps(item, ensure_ascii=False) + '\n').encode('utf-8'))
+            self.wfile.flush()
+
+        try:
+            self._call_ollama(model, prompt, temperature=temperature, max_tokens=max_tokens, require_complete=True,
+                              num_ctx=context_tokens, predict_cap=16384,
+                              on_chunk=lambda text: send_chunk({'type': 'delta', 'text': text}))
+            send_chunk({'type': 'done', 'model': model})
+        except RuntimeError as exc:
+            message = str(exc)
+            send_chunk({'type': 'error', 'error': message, 'code': 'AI_OUTPUT_TRUNCATED' if 'abgeschnitten' in message else ''})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _proxy_github_json(self, endpoint, token=''):
         headers = {
             'Accept': 'application/vnd.github+json',
@@ -1907,21 +3418,38 @@ class StorageHandler(BaseHTTPRequestHandler):
             text = str(text or '')
         return '\\n'.join(header) + '\\n' + text.strip() + '\\n'
 
-    def _call_ollama(self, model, prompt, temperature=0.2, max_tokens=1400, response_format=None):
+    def _call_ollama(self, model, prompt, **kwargs):
+        instance = self._ollama_instance()
+        with OLLAMA_ACTIVE_LOCK:
+            OLLAMA_ACTIVE_REQUESTS[instance] = OLLAMA_ACTIVE_REQUESTS.get(instance, 0) + 1
+        try:
+            return self._generate_ollama(model, prompt, **kwargs)
+        finally:
+            with OLLAMA_ACTIVE_LOCK:
+                OLLAMA_ACTIVE_REQUESTS[instance] = max(0, OLLAMA_ACTIVE_REQUESTS.get(instance, 0) - 1)
+
+    def _generate_ollama(self, model, prompt, temperature=0.2, max_tokens=1400, response_format=None, require_complete=False, on_chunk=None,
+                         num_ctx=None, predict_cap=6000):
         payload = {
             'model': model,
             'prompt': prompt,
             'stream': True,
             'options': {
                 'temperature': max(0.0, min(1.0, float(temperature))),
-                'num_predict': max(200, min(6000, int(max_tokens)))
+                'num_predict': max(200, min(predict_cap, int(max_tokens)))
             }
         }
         if response_format:
             payload['format'] = response_format
+        if require_complete:
+            payload['truncate'] = False
+            payload['options']['num_ctx'] = num_ctx or 8192
+            if on_chunk:
+                payload['think'] = False
         data = json.dumps(payload).encode('utf-8')
         errors = []
-        for base_url in OLLAMA_BASE_URLS:
+        for base_url in self._ollama_base_urls():
+            emitted = False
             endpoint = base_url + '/api/generate'
             request = urllib.request.Request(
                 endpoint,
@@ -1933,6 +3461,7 @@ class StorageHandler(BaseHTTPRequestHandler):
                 with urllib.request.urlopen(request, timeout=180) as response:
                     chunks = []
                     collected = []
+                    completed = False
                     for raw_line in response:
                         line = raw_line.decode('utf-8', errors='ignore').strip()
                         if not line:
@@ -1945,22 +3474,75 @@ class StorageHandler(BaseHTTPRequestHandler):
                         if text:
                             chunks.append(text)
                             collected.append(text)
+                            if on_chunk:
+                                on_chunk(text)
+                                emitted = True
                         if piece.get('done'):
+                            if require_complete and piece.get('done_reason') == 'length':
+                                raise RuntimeError('Die Ollama-Antwort wurde abgeschnitten.')
+                            completed = True
                             break
                     text = ''.join(collected).strip()
+                    if require_complete and not completed:
+                        raise RuntimeError('Die Ollama-Antwort wurde vorzeitig beendet.')
                     if text:
                         return text, chunks
                     errors.append(base_url + ': keine Antwort')
             except urllib.error.HTTPError as exc:
                 details = exc.read().decode('utf-8', errors='ignore')
                 errors.append(base_url + ': HTTP ' + str(exc.code) + ' ' + details)
+            except (BrokenPipeError, ConnectionResetError):
+                raise
             except Exception as exc:
+                if emitted:
+                    raise RuntimeError(str(exc)) from exc
                 errors.append(base_url + ': ' + str(exc))
         raise RuntimeError('Ollama nicht erreichbar. Gepruefte Instanzen: ' + '; '.join(errors))
 
+    def _ollama_instance(self):
+        headers = getattr(self, 'headers', None)
+        instance = str(headers.get(OLLAMA_INSTANCE_HEADER, '') if headers else '').strip().lower()
+        return instance if instance in OLLAMA_INSTANCE_IDS else 'local'
+
+    def _ollama_base_urls(self):
+        instance = self._ollama_instance()
+        urls = ollama_instance_urls(instance)
+        if not urls:
+            raise RuntimeError('Keine Ollama-Instanz fuer "' + instance + '" konfiguriert.')
+        return urls
+
+    def _ollama_instances_status(self):
+        def probe(instance):
+            urls = ollama_instance_urls(instance)
+            with OLLAMA_ACTIVE_LOCK:
+                active = OLLAMA_ACTIVE_REQUESTS.get(instance, 0)
+            status = {'id': instance, 'urls': list(urls), 'activeRequests': active, 'busy': active > 0,
+                      'reachable': False, 'loadedModels': [], 'error': ''}
+            errors = []
+            for base_url in urls:
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(base_url + '/api/ps', method='GET'), timeout=4) as response:
+                        body = json.loads(response.read().decode('utf-8'))
+                    status['reachable'] = True
+                    status['baseUrl'] = base_url
+                    status['loadedModels'] = [str(item.get('name') or item.get('model') or '')
+                                              for item in body.get('models', []) if isinstance(item, dict)]
+                    return status
+                except Exception as exc:
+                    errors.append(base_url + ': ' + str(exc))
+            status['error'] = '; '.join(errors) or 'nicht konfiguriert'
+            return status
+
+        with ThreadPoolExecutor(max_workers=len(OLLAMA_INSTANCE_IDS)) as executor:
+            return {'instances': list(executor.map(probe, OLLAMA_INSTANCE_IDS))}
+
     def _check_ai_health(self):
         errors = []
-        for base_url in OLLAMA_BASE_URLS:
+        try:
+            base_urls = self._ollama_base_urls()
+        except RuntimeError as exc:
+            return {'status': 'error', 'ollamaBaseUrls': [], 'error': str(exc)}
+        for base_url in base_urls:
             endpoint = base_url + '/api/tags'
             request = urllib.request.Request(endpoint, method='GET')
             try:
@@ -1969,14 +3551,14 @@ class StorageHandler(BaseHTTPRequestHandler):
                 return {
                     'status': 'ok',
                     'ollamaBaseUrl': base_url,
-                    'ollamaBaseUrls': list(OLLAMA_BASE_URLS),
+                    'ollamaBaseUrls': list(base_urls),
                     'models': body.get('models', [])
                 }
             except Exception as exc:
                 errors.append(base_url + ': ' + str(exc))
         return {
             'status': 'error',
-            'ollamaBaseUrls': list(OLLAMA_BASE_URLS),
+            'ollamaBaseUrls': list(base_urls),
             'error': '; '.join(errors)
         }
 
@@ -2004,41 +3586,151 @@ class StorageHandler(BaseHTTPRequestHandler):
     def _is_request_origin_allowed(self):
         return self._is_allowed_origin(self._request_origin())
 
-    def _is_pin_protected_path(self, path):
-        if not path or not path.startswith('/api/'):
-            return False
-        return path != '/api/health'
+    @contextmanager
+    def _auth_connection(self):
+        connection = open_db_connection()
+        try:
+            connection.execute('CREATE TABLE IF NOT EXISTS auth_sessions (token TEXT PRIMARY KEY, employee_id TEXT, password_tag TEXT, expires REAL, remember INTEGER)')
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
-    def _read_admin_pin_header(self):
-        return str(self.headers.get('X-Admin-Pin', '') or '').strip()
+    def _session_token(self):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get('Cookie', ''))
+            value = cookie[AUTH_COOKIE].value if AUTH_COOKIE in cookie else ''
+        except Exception:
+            value = ''
+        return hashlib.sha256(value.encode()).hexdigest()
 
-    def _read_admin_pin_from_query(self, parsed):
-        if not parsed:
-            return ''
-        params = parse_qs(parsed.query or '')
-        return str((params.get('pin') or [''])[0] or '').strip()
+    def _auth_employees(self, connection):
+        row = connection.execute('SELECT value FROM kv_store WHERE key = ?', ('pd_employees',)).fetchone()
+        return json.loads(row[0]) if row else []
 
-    def _is_admin_pin_valid(self):
-        candidate = self._read_admin_pin_header()
-        if not ADMIN_PIN:
-            return True
-        return hmac.compare_digest(candidate, ADMIN_PIN)
+    def _get_auth_session(self):
+        with self._auth_connection() as connection:
+            row = connection.execute('SELECT employee_id, remember, password_tag FROM auth_sessions WHERE token = ? AND expires > ?', (self._session_token(), time.time())).fetchone()
+            if row:
+                for employee in self._auth_employees(connection):
+                    login = employee.get('auth', {}).get('login', {})
+                    tag = hashlib.sha256(str(login.get('passwordHash', '')).encode()).hexdigest()
+                    if str(employee.get('id')) == row[0] and login.get('enabled') and hmac.compare_digest(tag, row[2]):
+                        return row
+        return None
 
-    def _require_admin_pin_for_request(self, path, parsed=None):
-        if not self._is_pin_protected_path(path):
-            return True
-        if self._is_admin_pin_valid():
-            return True
-
-        # EventSource cannot attach custom headers, therefore /api/kv/stream
-        # additionally accepts the PIN via query string.
-        if path == '/api/kv/stream' and ADMIN_PIN:
-            query_pin = self._read_admin_pin_from_query(parsed)
-            if query_pin and hmac.compare_digest(query_pin, ADMIN_PIN):
-                return True
-
-        self._send_json({'error': 'Admin PIN erforderlich oder ungueltig.', 'authRequired': True}, status=401)
+    def _require_admin(self):
+        session = getattr(self, '_verified_session', None)
+        if session:
+            with self._auth_connection() as connection:
+                for employee in self._auth_employees(connection):
+                    if str(employee.get('id')) == session[0] and employee.get('auth', {}).get('accessLevel') == 'admin':
+                        return True
+        self._send_json({'error': 'Nur Administratoren duerfen diese Aktion ausfuehren.'}, status=403)
         return False
+
+    def _handle_system_update(self, apply):
+        if not self._require_admin():
+            return
+        run_id = self.headers.get('X-Update-Run-Id', '') if apply else ''
+        if run_id and not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', run_id):
+            self._send_json({'error': 'Ungueltige Update-Kennung.'}, status=400)
+            return
+        if not UPDATE_LOCK.acquire(blocking=False):
+            self._send_json({'error': 'Es laeuft bereits ein Update.'}, status=409)
+            return
+        restart = False
+        try:
+            if apply:
+                _update_progress('running', 0, 'Update wird gestartet.', run_id or uuid.uuid4().hex)
+                result, restart = apply_update()
+                payload = {'update': result, 'version': get_version_info(), 'progress': _update_progress_snapshot()}
+                status = 200 if result['ok'] else 500
+            else:
+                payload, status = {'check': check_for_update(), 'version': get_version_info()}, 200
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            payload, status = {'error': 'Pruefung fehlgeschlagen: ' + str(exc)}, 502
+        finally:
+            UPDATE_LOCK.release()
+        self._send_json(payload, status=status)
+        if restart:
+            _restart_server_later()
+
+    def _require_session(self, path):
+        if not path.startswith('/api/') or path == '/api/health':
+            return True
+        self._verified_session = self._get_auth_session()
+        if self._verified_session:
+            return True
+        self._send_json({'error': 'Anmeldung erforderlich.', 'authRequired': True}, status=401)
+        return False
+
+    def _verify_login_password(self, password, stored):
+        encoded = password.encode('utf-8')
+        sha = hashlib.sha256(encoded).hexdigest()
+        fallback = 0
+        utf16 = password.encode('utf-16-le')
+        for offset in range(0, len(utf16), 2):
+            fallback = (31 * fallback + int.from_bytes(utf16[offset:offset + 2], 'little')) & 0xffffffff
+        candidates = [sha, 'fallback:' + str(fallback)]
+        try:
+            if stored.startswith('pbkdf2$'):
+                scheme, iterations, salt, expected = stored.split('$')
+                count = int(iterations)
+                if not 10000 <= count <= 2000000:
+                    return False
+                actual = hashlib.pbkdf2_hmac('sha256', encoded, bytes.fromhex(salt), count, dklen=32).hex()
+                return hmac.compare_digest(actual, expected)
+            hashes = stored.split('$')[1:] if stored.startswith('compat$') else [stored]
+            return any(hmac.compare_digest(candidate, expected) for candidate in candidates for expected in hashes if expected)
+        except (ValueError, TypeError):
+            return False
+
+    def _handle_login(self):
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': 'Ungueltige Anmeldung.'}, status=400)
+            return
+        address = self.client_address[0]
+        now = time.time()
+        with AUTH_LOCK:
+            attempts = [stamp for stamp in AUTH_ATTEMPTS.get(address, []) if now - stamp < 300]
+            AUTH_ATTEMPTS[address] = attempts
+            if len(attempts) >= 20:
+                self._send_json({'error': 'Zu viele Anmeldeversuche. Bitte spaeter erneut versuchen.'}, status=429)
+                return
+            attempts.append(now)
+        username = re.sub(r'[^a-z0-9]+', '.', str(payload.get('username', '')).strip().lower()).strip('.')
+        with self._auth_connection() as connection:
+            for employee in self._auth_employees(connection):
+                login = employee.get('auth', {}).get('login', {})
+                stored = str(login.get('passwordHash', ''))
+                if not username or not login.get('enabled') or login.get('username') != username:
+                    continue
+                if not self._verify_login_password(str(payload.get('password', '')), stored):
+                    break
+                remember = payload.get('remember') is True
+                lifetime = 30 * 86400 if remember else 8 * 3600
+                token = secrets.token_urlsafe(32)
+                connection.execute('DELETE FROM auth_sessions WHERE expires <= ?', (now,))
+                connection.execute('INSERT INTO auth_sessions VALUES (?, ?, ?, ?, ?)', (
+                    hashlib.sha256(token.encode()).hexdigest(), str(employee['id']),
+                    hashlib.sha256(stored.encode()).hexdigest(), now + lifetime, int(remember)))
+                self._auth_cookie = AUTH_COOKIE + '=' + token + '; Path=/; HttpOnly; SameSite=Lax'
+                if remember:
+                    self._auth_cookie += '; Max-Age=' + str(lifetime)
+                if self.headers.get('X-Forwarded-Proto', '').lower() == 'https':
+                    self._auth_cookie += '; Secure'
+                connection.commit()
+                with AUTH_LOCK:
+                    AUTH_ATTEMPTS.pop(address, None)
+                self._send_json({'ok': True, 'employeeId': str(employee['id']), 'remember': remember})
+                return
+        self._send_json({'error': 'Benutzername oder Passwort ist nicht korrekt.'}, status=401)
 
     def _apply_cors_headers(self):
         origin = self._request_origin()
@@ -2226,6 +3918,9 @@ class StorageHandler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Content-Length', str(len(payload)))
+            self.send_header('Cache-Control', 'no-store')
+            if getattr(self, '_auth_cookie', ''):
+                self.send_header('Set-Cookie', self._auth_cookie)
             self._apply_cors_headers()
             self._apply_security_headers()
             self.end_headers()
@@ -2237,14 +3932,20 @@ class StorageHandler(BaseHTTPRequestHandler):
     def _serve_static(self, path):
         if path in ('', '/'):
             path = '/app.html'
-        if path.startswith('/'):
-            path = path[1:]
-        if path.startswith('..'):
-            self.send_response(403)
-            self.end_headers()
+        parts = path.lstrip('/').split('/')
+        if any(part.startswith('.') for part in parts) or parts[0] == 'data':
+            self._send_json({'error': 'Forbidden'}, status=403)
+            return
+        root = os.path.realpath(ROOT)
+        full_path = os.path.realpath(os.path.join(root, *parts))
+        relative = os.path.relpath(full_path, root).split(os.sep)
+        if (os.path.commonpath([root, full_path]) != root
+                or any(part.startswith('.') for part in relative)
+                or relative[0] == 'data'
+                or full_path.endswith(('.py', '.sqlite', '.sqlite-wal', '.sqlite-shm'))):
+            self._send_json({'error': 'Forbidden'}, status=403)
             return
 
-        full_path = os.path.join(ROOT, path)
         if not os.path.exists(full_path) or os.path.isdir(full_path):
             self.send_response(404)
             self.end_headers()
@@ -2292,8 +3993,24 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+def run_hosting_monitor():
+    while True:
+        try:
+            hosting_monitor.run_checks(open_db_connection, utc_now_iso_z)
+        except (sqlite3.Error, ValueError, OSError, TypeError) as exc:
+            print('[Hosting] Überwachung fehlgeschlagen: ' + str(exc), flush=True)
+        time.sleep(hosting_monitor.INTERVAL_SECONDS)
+
+
 if __name__ == '__main__':
     init_db()
     httpd = DashboardHTTPServer((HOST, PORT), StorageHandler)
+    threading.Thread(target=run_hosting_monitor, daemon=True, name='hosting-monitor').start()
     print(f'Storage server listening on http://{HOST}:{PORT}')
-    httpd.serve_forever()
+    # SIGTERM (e.g. systemd stop) otherwise skips atexit, which stops the isolated verification servers.
+    signal.signal(signal.SIGTERM, lambda *_args: sys.exit(0))
+    try:
+        httpd.serve_forever()
+    finally:
+        dev_runtime.stop_all()
+        dev_copilot.stop_all()
