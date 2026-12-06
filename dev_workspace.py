@@ -8,6 +8,7 @@ requests. GitHub tokens are only passed per command as an HTTP header (see ``rep
 to disk. Work branches must differ from the base branch, so nothing is ever pushed to the base branch directly.
 """
 
+import difflib
 import hashlib
 import json
 import os
@@ -32,6 +33,10 @@ MAX_DIFF_BYTES = 200 * 1024
 MAX_SESSION_BYTES = 8 * 1024 * 1024
 MAX_LISTED_SESSIONS = 200
 CHECK_TIMEOUT_SECONDS = 300
+SYNTAX_TIMEOUT_SECONDS = 15
+FUZZY_APPLY_RATIO = 0.95
+FUZZY_HINT_RATIO = 0.6
+FUZZY_MAX_LINES = 20000
 COMMIT_EMAIL = 'ki-entwicklung@projekt-dashboard.invalid'
 
 
@@ -329,9 +334,55 @@ def _match_lines(content_lines, search_lines, normalize):
     return hits
 
 
+def _indent(line):
+    return line[:len(line) - len(line.lstrip())]
+
+
+def _first_text_line(lines):
+    return next((line for line in lines if line.strip()), '')
+
+
+def _reindent(replacement, search_lines, matched_lines):
+    """Shifts the replacement by the indentation difference between the model's SEARCH block and the file."""
+    old, new = _indent(_first_text_line(search_lines)), _indent(_first_text_line(matched_lines))
+    if old == new:
+        return replacement
+    shifted = []
+    for line in replacement:
+        if not line.strip():
+            shifted.append(line)
+        elif line.startswith(old):
+            shifted.append(new + line[len(old):])
+        else:
+            shifted.append(new + line.lstrip())
+    return shifted
+
+
+def _similar_windows(content_lines, search_lines):
+    """Returns (ratio, start) of the most similar window and the best ratio of a clearly different window."""
+    size = len(search_lines)
+    if not size or len(content_lines) > FUZZY_MAX_LINES:
+        return None, 0.0
+    target = '\n'.join(line.strip() for line in search_lines)
+    matcher = difflib.SequenceMatcher(None, autojunk=False)
+    matcher.set_seq2(target)
+    scores = []
+    for start in range(0, max(1, len(content_lines) - size + 1)):
+        matcher.set_seq1('\n'.join(line.strip() for line in content_lines[start:start + size]))
+        if matcher.real_quick_ratio() < FUZZY_HINT_RATIO or matcher.quick_ratio() < FUZZY_HINT_RATIO:
+            continue
+        scores.append((matcher.ratio(), start))
+    if not scores:
+        return None, 0.0
+    best = max(scores)
+    other = max([ratio for ratio, start in scores if abs(start - best[1]) > size // 2] or [0.0])
+    return best, other
+
+
 def apply_replace(content, search, replace):
     """Replaces exactly one occurrence of ``search``. Falls back to a line match that ignores trailing and then
-    surrounding whitespace, because models often change indentation or trailing blanks."""
+    surrounding whitespace (re-indenting the replacement), then to an unambiguous near-exact match. When nothing fits,
+    the error names the most similar lines so the model can correct its SEARCH block."""
     newline = '\r\n' if '\r\n' in content else '\n'
     search = search.replace('\r\n', '\n')
     replace = replace.replace('\r\n', '\n')
@@ -348,19 +399,114 @@ def apply_replace(content, search, replace):
     if not ''.join(search_lines).strip():
         raise DevWorkspaceError('Der SEARCH-Block ist leer.')
     content_lines = content.split(newline)
+    replacement = replace.strip('\n').split('\n') if replace.strip('\n') else []
+
+    def splice(start, mode):
+        matched = content_lines[start:start + len(search_lines)]
+        lines = content_lines[:start] + _reindent(replacement, search_lines, matched) + content_lines[start + len(search_lines):]
+        return newline.join(lines), mode
+
     for mode, normalize in (('whitespace', lambda line: line.rstrip()), ('indentation', lambda line: line.strip())):
         hits = _match_lines(content_lines, search_lines, normalize)
         if len(hits) == 1:
-            start = hits[0]
-            replacement = replace.strip('\n').split('\n') if replace.strip('\n') else []
-            lines = content_lines[:start] + replacement + content_lines[start + len(search_lines):]
-            return newline.join(lines), mode
+            return splice(hits[0], mode)
         if len(hits) > 1:
             raise DevWorkspaceError('Der SEARCH-Block passt an mehreren Stellen. Bitte mehr Kontextzeilen angeben.')
     if '***' in search:
         raise DevWorkspaceError('Der SEARCH-Block wurde nicht gefunden. Er enthaelt maskierte Geheimnisse (***), '
                                 'diese Zeilen koennen nicht ersetzt werden.')
-    raise DevWorkspaceError('Der SEARCH-Block wurde in der Datei nicht gefunden.')
+    best, other = _similar_windows(content_lines, search_lines)
+    if best and len(search_lines) >= 2 and best[0] >= FUZZY_APPLY_RATIO and other < best[0] - 0.1:
+        return splice(best[1], 'fuzzy')
+    message = 'Der SEARCH-Block wurde in der Datei nicht gefunden.'
+    if best:
+        start = best[1]
+        excerpt = '\n'.join(content_lines[start:start + len(search_lines)])
+        message += (' Aehnlichste Stelle (Zeilen ' + str(start + 1) + '-' + str(start + len(search_lines)) + ', '
+                    + str(int(best[0] * 100)) + ' % Uebereinstimmung) - verwende diese Zeilen exakt als SEARCH:\n'
+                    + excerpt[:2000])
+    raise DevWorkspaceError(message)
+
+
+def _node_binary():
+    return shutil.which('node')
+
+
+_JSX_HINT = re.compile(r'<[A-Z][\w.]*[\s/>]|</[A-Za-z][\w.]*>|return\s*\(\s*<')
+_MODULE_HINT = re.compile(r'import statement outside a module|Unexpected token .export.|import\.meta|'
+                          r'Cannot use import|await is only valid')
+
+
+def _js_syntax_error(text, suffix):
+    """Parses JavaScript with ``node --check`` (parsing only, nothing is executed). Retries as ES module; returns
+    None for valid code, unknown tooling or JSX, which node cannot parse."""
+    node = _node_binary()
+    if not node:
+        return None
+    with tempfile.TemporaryDirectory(prefix='dev-syntax-') as folder:
+        for extension in ([suffix, '.mjs'] if suffix != '.mjs' else ['.mjs']):
+            target = os.path.join(folder, 'check' + extension)
+            with open(target, 'w', encoding='utf-8') as handle:
+                handle.write(text)
+            try:
+                proc = subprocess.run([node, '--check', target], capture_output=True, text=True,
+                                      timeout=SYNTAX_TIMEOUT_SECONDS, cwd=folder,
+                                      env={'PATH': os.environ.get('PATH', '')})
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if proc.returncode == 0:
+                return None
+            output = proc.stderr or proc.stdout or ''
+            if not _MODULE_HINT.search(output):
+                break
+    if _JSX_HINT.search(text):
+        return None
+    line_match = re.search(r'check\.\w+:(\d+)', output)
+    message = next((line.strip() for line in output.splitlines() if 'Error' in line), output.strip()[:300])
+    return (int(line_match.group(1)) if line_match else 0), message
+
+
+def syntax_error(rel, text):
+    """Returns (line, message) when ``text`` is not parseable for its file type, otherwise None. Only parsers are
+    used; generated code is never executed."""
+    extension = os.path.splitext(rel)[1].lower()
+    if extension == '.py':
+        try:
+            compile(text, rel, 'exec', dont_inherit=True)
+        except SyntaxError as exc:
+            return exc.lineno or 0, exc.msg or 'SyntaxError'
+        except ValueError as exc:
+            return 0, str(exc)
+        return None
+    if extension == '.json':
+        try:
+            json.loads(text)
+        except ValueError as exc:
+            return getattr(exc, 'lineno', 0), str(exc)
+        return None
+    if extension in ('.js', '.mjs', '.cjs'):
+        return _js_syntax_error(text, extension)
+    return None
+
+
+def _syntax_problems(pending, originals):
+    """Syntax errors introduced by this apply; errors that already existed before are not reported."""
+    problems = []
+    for rel, text in pending.items():
+        if text is None:
+            continue
+        error = syntax_error(rel, text)
+        if not error:
+            continue
+        original = originals.get(rel)
+        if original is not None and syntax_error(rel, original):
+            continue
+        lines = text.split('\n')
+        line = error[0]
+        excerpt = '\n'.join(str(number + 1).rjust(5) + '| ' + lines[number]
+                             for number in range(max(0, line - 4), min(len(lines), line + 3))) if line else ''
+        problems.append({'path': rel, 'line': line, 'message': error[1], 'excerpt': excerpt})
+    return problems
 
 
 def apply_edits(root_dir, session_id, edits):
@@ -372,6 +518,7 @@ def apply_edits(root_dir, session_id, edits):
     if len(edits) > MAX_EDITS:
         raise DevWorkspaceError('Zu viele Aenderungen in einem Schritt (max. ' + str(MAX_EDITS) + ').')
     pending = {}
+    originals = {}
     results = []
     failed = False
     for index, edit in enumerate(edits):
@@ -388,6 +535,7 @@ def apply_edits(root_dir, session_id, edits):
                 current = pending[rel]
             elif os.path.isfile(full):
                 current = _read_text(full, strict=True)
+                originals[rel] = current
             elif os.path.exists(full):
                 raise DevWorkspaceError('Pfad ist kein normale Datei.')
             else:
@@ -431,7 +579,7 @@ def apply_edits(root_dir, session_id, edits):
             with open(full, 'w', encoding='utf-8', newline='') as handle:
                 handle.write(text)
         _git(path, ['add', '-A'], timeout=60)
-    return dict(diff(root_dir, session_id), ok=True, results=results)
+    return dict(diff(root_dir, session_id), ok=True, results=results, syntax=_syntax_problems(pending, originals))
 
 
 def diff(root_dir, session_id, max_bytes=MAX_DIFF_BYTES):

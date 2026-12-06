@@ -419,6 +419,17 @@ und am Ende „Review“ (mit Pull Request) oder „Erledigt“. Im Dashboard un
 Aufgabe den laufenden Prozess live (Phase/Schritt, Prozent, Laufzeit, Schrittliste, letzte Protokollzeilen) für
 alle angemeldeten Nutzer, ohne Lauf den Grund (pausiert, Fehler mit Schritt, Plan wartet auf Freigabe).
 
+Agentische Umsetzung (wie bei Copilot): Jeder Schritt arbeitet iterativ auf dem aktuellen Stand der Arbeitskopie.
+Fehlt der KI der Inhalt einer Datei, fordert sie ihn an („BENÖTIGE DATEIEN: …“, bis zu zweimal je Schritt, nur
+existierende Pfade), statt zu raten. Nicht passende SEARCH-Blöcke werden zuerst ohne Rücksicht auf Leerzeichen bzw.
+Einrückung zugeordnet (der Ersatz wird an die Einrückung der Datei angepasst), dann über eine eindeutige, nahezu
+identische Stelle (≥ 95 %). Passt nichts, nennt die Fehlermeldung die ähnlichste Stelle mit Zeilennummern. Schlagen
+nur einzelne Blöcke fehl, werden die übrigen angewendet und die KI korrigiert nur die fehlgeschlagenen. Nach jedem
+Anwenden werden geänderte Python-, JSON- und JavaScript-Dateien auf Syntaxfehler geprüft (nur Parser bzw.
+`node --check`, es wird nichts ausgeführt; bereits vorher vorhandene Fehler werden ignoriert). Syntaxfehler und
+fehlgeschlagene Prüfbefehle behebt die KI gezielt auf dem aktuellen Stand, ohne den Schritt neu zu generieren.
+Standardmäßig sind 3 Korrekturversuche je Schritt erlaubt.
+
 Fokussierte Prompts: Das Projektwissen wird beim Planen in Abschnitte zerlegt (doppelte Abschnitte der Rohdatei nur
 einmal). Jeder Umsetzungsschritt erhält nur die Abschnitte, die zu seinen Dateien, Bezeichnern und Fachbegriffen
 passen. Seltene, spezifische Begriffe zählen mehr als allgemeine, deutsche Komposita werden erkannt, lange Abschnitte

@@ -48,7 +48,7 @@ var LEVEL_META={
 };
 var DEFAULT_SETTINGS={
   baseBranch:'',workBranch:'',workBranchManual:false,autoPush:true,createPullRequest:true,docsCommit:true,
-  checkCommand:'',verify:true,maxRepairAttempts:2,contextTokens:32768,contextChars:60000,knowledgeChars:14000,maxOutputTokens:8192
+  checkCommand:'',verify:true,maxRepairAttempts:3,contextTokens:32768,contextChars:60000,knowledgeChars:14000,maxOutputTokens:8192
 };
 
 var sessions={};
@@ -342,6 +342,7 @@ var CONTENT_END=/^\s*>{4,}\s*(?:END|ENDE|CONTENT|INHALT|REPLACE)?\s*$/i;
 var FENCE=/^\s*(?:```|~~~)/;
 var SUMMARY_LINE=/^\s*[*_]*\s*(?:ZUSAMMENFASSUNG|SUMMARY)\s*[*_]*\s*:\s*(.*)$/i;
 var NO_CHANGES=/^\s*[*_]*\s*(?:KEINE\s+(?:ÄNDERUNGEN|AENDERUNGEN)|NO\s+CHANGES)\b(.*)$/i;
+var NEED_FILES=/^\s*[*_]*\s*(?:BENÖTIGE|BENOETIGE|BRAUCHE|NEED)\s+(?:DATEIEN|DATEI|FILES?)\s*[*_]*\s*:\s*(.+)$/i;
 
 function cleanPath(value){
   return String(value||'').replace(/[`*"']/g,'').replace(/\s+\(.*\)\s*$/,'').replace(/:\s*$/,'').trim().replace(/^\.\//,'').replace(/^[ab]\/(?=\S+\/)/,'');
@@ -426,7 +427,7 @@ function parseEditBlocks(text,options){
   var opts=options||{};
   var newFiles=(opts.newFiles||[]).map(cleanPath);
   var lines=stripThink(text).replace(/\r\n/g,'\n').split('\n');
-  var result={summary:'',edits:[],warnings:[],noChanges:false,noChangesReason:'',recovered:[]};
+  var result={summary:'',edits:[],warnings:[],noChanges:false,noChangesReason:'',recovered:[],needFiles:[]};
   var current=null,pending='',mode=null,buffer=[],search='';
   function recovered(note){if(result.recovered.indexOf(note)===-1)result.recovered.push(note);}
   function target(){
@@ -458,6 +459,11 @@ function parseEditBlocks(text,options){
         if(!strict){buffer.push(line);continue;}
       }
       closeBlock(true);
+    }
+    var need=line.match(NEED_FILES);
+    if(need){
+      need[1].split(/[,;\s]+/).map(cleanPath).forEach(function(path){if(path&&looksLikePath(path)&&result.needFiles.indexOf(path)===-1)result.needFiles.push(path);});
+      continue;
     }
     var header=line.match(EDIT_HEADER);
     if(header){
@@ -975,6 +981,7 @@ var EDIT_FORMAT_RULES=[
   '- Keine Code-Fences (```) um die Blöcke und keine Erklärungen außerhalb des Formats.',
   '- Gib den Code NICHT als Markdown, Diff oder vollständige Datei aus, sondern ausschließlich als Blöcke wie oben.',
   '- Wenn nichts zu ändern ist, antworte nur: KEINE ÄNDERUNGEN – <Begründung>',
+  '- Brauchst du den Inhalt weiterer bestehender Dateien (z. B. aufgerufene Funktionen), rate nicht, sondern antworte nur: BENÖTIGE DATEIEN: pfad1, pfad2',
   '',
   'Beispiel einer korrekten Antwort (nur zur Form, Inhalt nicht übernehmen):',
   'ZUSAMMENFASSUNG: Begrüßung mit Ausrufezeichen',
@@ -1024,14 +1031,20 @@ function withoutFormatRules(prompt){
   return prompt.slice(-EDIT_FORMAT_RULES.length)===EDIT_FORMAT_RULES?prompt.slice(0,-EDIT_FORMAT_RULES.length).replace(/\n+$/,''):prompt;
 }
 
-function buildRepairPrompt(session,step,context,problem,previousOutput){
+// Full repair: nothing was written, the whole step is generated again. Incremental repair: the working changes stay
+// applied (see the current file contents) and the AI only delivers the corrections, like an agent iterating on errors.
+function buildRepairPrompt(session,step,context,problem,previousOutput,repair){
+  var incremental=!!(repair&&repair.incremental);
   return [
     withoutFormatRules(buildStepPrompt(session,step,context)),
-    '','## Problem beim letzten Versuch',problem,
-    '','## Deine vorige Antwort (gekürzt)',clip(previousOutput,6000),
-    '',EDIT_FORMAT_RULES,
-    'Korrigiere die Antwort. Die Dateiinhalte oben zeigen den aktuellen Stand. Gib ALLE Änderungen dieses Schritts erneut vollständig im Ausgabeformat aus.'
-  ].join('\n');
+    incremental&&repair.applied?'\n## Bereits angewendete Änderungen dieses Schritts (im Dateiinhalt oben enthalten)\n'+clip(repair.applied,5000):'',
+    '\n## Problem\n'+problem,
+    incremental?'':'\n## Deine vorige Antwort (gekürzt)\n'+clip(previousOutput,6000),
+    '\n'+EDIT_FORMAT_RULES,
+    incremental
+      ?'Behebe nur dieses Problem. Die Dateiinhalte oben zeigen den aktuellen Stand inklusive der bereits angewendeten Änderungen. Gib NUR die zusätzlich nötigen Korrektur-Blöcke aus, keine bereits angewendeten Änderungen.'
+      :'Korrigiere die Antwort. Die Dateiinhalte oben zeigen den aktuellen Stand. Gib ALLE Änderungen dieses Schritts erneut vollständig im Ausgabeformat aus.'
+  ].filter(function(line){return line!=='';}).join('\n');
 }
 
 // Converts an answer that ignored the edit format into it, without re-solving the step (short prompt, temperature 0).
@@ -1161,7 +1174,7 @@ function continuationPrompt(basePrompt,delivered,reason){
 // Requests edit blocks in as many parts as needed: complete blocks of a truncated or looping answer are kept and the
 // AI continues with the missing changes only. Stops when a continuation brings no new change.
 async function generateEditsChunked(session,label,prompt,options){
-  var edits=[],warnings=[],outputs=[],recovered=[],summary='',noChanges=false,noChangesReason='',idle=0,emptyRetried=false;
+  var edits=[],warnings=[],outputs=[],recovered=[],needFiles=[],summary='',noChanges=false,noChangesReason='',idle=0,emptyRetried=false;
   var current=prompt;
   for(var part=1;part<=MAX_CONTINUATION_PARTS;part++){
     var text,stop=null;
@@ -1182,6 +1195,7 @@ async function generateEditsChunked(session,label,prompt,options){
     outputs.push(text);
     var parsed=parseEditBlocks(text,{complete:!stop,newFiles:options&&options.newFiles});
     parsed.recovered.forEach(function(note){if(recovered.indexOf(note)===-1)recovered.push(note);});
+    parsed.needFiles.forEach(function(path){if(needFiles.indexOf(path)===-1)needFiles.push(path);});
     if(!summary)summary=parsed.summary;
     if(part===1){noChanges=parsed.noChanges;noChangesReason=parsed.noChangesReason;}
     parsed.warnings.forEach(function(warning){if(!(stop&&/Unvollständiger Block/.test(warning)))warnings.push(warning);});
@@ -1194,7 +1208,7 @@ async function generateEditsChunked(session,label,prompt,options){
     current=continuationPrompt(prompt,edits,stop);
   }
   if(recovered.length)log(session,'info',label,'Abweichendes Antwortformat automatisch verarbeitet: '+recovered.join(', ')+'.');
-  return {edits:edits,warnings:warnings,summary:summary,noChanges:noChanges&&!edits.length,noChangesReason:noChangesReason,
+  return {edits:edits,warnings:warnings,summary:summary,noChanges:noChanges&&!edits.length,noChangesReason:noChangesReason,needFiles:needFiles,
     output:outputs.join('\n\n--- Fortsetzung ---\n\n'),parts:outputs.length};
 }
 
@@ -1203,7 +1217,7 @@ function fileBlockLength(file){return file.content.length+file.path.length+60;}
 // Splits a step into parts whose file contents fit the prompt budget; each part edits only its own files.
 function planStepParts(session,step,context,budget,repair){
   var empty={files:[],missing:context.missing,snippets:[],snippetsText:'',filesText:'',knowledge:context.knowledge};
-  var base=(repair?buildRepairPrompt(session,step,empty,repair.problem,repair.output):buildStepPrompt(session,step,empty)).length+600;
+  var base=(repair?buildRepairPrompt(session,step,empty,repair.problem,repair.output,repair):buildStepPrompt(session,step,empty)).length+600;
   var available=Math.floor(budget.promptChars-base);
   if(available<3000)throw contextLimitError('Das Kontextfenster ('+budget.contextTokens+' Tokens) ist für diesen Schritt zu klein. Bitte unter „KI-Budget“ vergrößern.');
   var files=context.files.map(function(file){
@@ -1239,7 +1253,7 @@ async function fixEditFormat(session,step,part,label,result,callOptions){
     return result;
   }
   log(session,'success',label,fixed.edits.length?'Formatkorrektur erfolgreich: '+fixed.edits.length+' Änderung(en) erkannt.':'Formatkorrektur: laut KI sind keine Änderungen nötig.');
-  return Object.assign({},fixed,{summary:fixed.summary||result.summary,warnings:result.warnings.concat(fixed.warnings),
+  return Object.assign({},fixed,{needFiles:[],summary:fixed.summary||result.summary,warnings:result.warnings.concat(fixed.warnings),
     output:result.output+'\n\n--- Formatkorrektur ---\n\n'+fixed.output});
 }
 
@@ -1252,14 +1266,15 @@ async function generateStepEdits(session,step,context,label,repair,temperature){
       var parts=planStepParts(session,step,context,budget,repair);
       if(parts.length>1)log(session,'info',label,'Dateien passen nicht in ein Kontextfenster – der Schritt wird in '+parts.length+' Teilen generiert: '
         +parts.map(function(part){return part.files.map(function(file){return file.path;}).join(', ')||'neue Dateien';}).join(' | '));
-      var merged={edits:[],warnings:[],summary:'',noChanges:true,noChangesReason:'',outputs:[]};
+      var merged={edits:[],warnings:[],summary:'',noChanges:true,noChangesReason:'',outputs:[],needFiles:[]};
       for(var index=0;index<parts.length;index++){
         var part=parts[index];
-        var prompt=repair?buildRepairPrompt(session,step,part,repair.problem,repair.output):buildStepPrompt(session,step,part);
+        var prompt=repair?buildRepairPrompt(session,step,part,repair.problem,repair.output,repair):buildStepPrompt(session,step,part);
         var partLabel=label+(parts.length>1?' · Teil '+part.part+'/'+parts.length:'');
         var callOptions={maxTokens:budget.outputTokens,temperature:temperature,promptChars:budget.promptChars,newFiles:part.missing};
         var result=await generateEditsChunked(session,partLabel,prompt,callOptions);
-        if(!result.edits.length&&!result.noChanges)result=await fixEditFormat(session,step,part,partLabel,result,callOptions);
+        if(!result.edits.length&&!result.noChanges&&!(result.needFiles||[]).length)result=await fixEditFormat(session,step,part,partLabel,result,callOptions);
+        (result.needFiles||[]).forEach(function(path){if(merged.needFiles.indexOf(path)===-1)merged.needFiles.push(path);});
         mergeEdits(merged.edits,result.edits,merged.warnings);
         merged.warnings=merged.warnings.concat(result.warnings);
         merged.summary=merged.summary||result.summary;
@@ -1736,6 +1751,16 @@ async function loadStepContext(session,step,extraPaths){
   return context;
 }
 
+function syntaxProblemText(problems){
+  return problems.map(function(item){
+    return '- '+item.path+(item.line?' Zeile '+item.line:'')+': '+item.message+(item.excerpt?'\n'+item.excerpt:'');
+  }).join('\n');
+}
+
+function syntaxChecked(result){
+  return (result.files||[]).some(function(file){return /\.(?:py|json|m?js|cjs)$/i.test(file.path);});
+}
+
 function editLineCount(edit){
   var text=edit.op==='write'?edit.content:edit.op==='replace'?edit.replace:'';
   return text?text.split('\n').length:0;
@@ -1769,10 +1794,16 @@ async function executeStep(session,step){
     setStepPhase(session,step,'context','done',context.files.length+' Dateien, '+context.snippets.length+' Fundstellen, '+context.knowledge.sections.length+' Wissensabschnitte');
     var attempt=0,maxRepair=Math.max(0,Number(session.settings.maxRepairAttempts)||0),problem='',output='';
     var previousSignature='',repeats=0,temperature=0.2;
+    var extraPaths=[],fileRequests=0,incremental=false,appliedPatch='';
+    function reloadContext(paths){
+      paths.forEach(function(path){if(path&&extraPaths.indexOf(path)===-1)extraPaths.push(path);});
+      return loadStepContext(session,step,extraPaths);
+    }
     for(;;){
       checkAbort(session);
       setStepPhase(session,step,'generate','active',attempt?'Korrekturversuch '+attempt+'/'+maxRepair:'Code wird generiert …');
-      var parsed=await generateStepEdits(session,step,context,label+(attempt?' · Korrektur '+attempt:''),attempt?{problem:problem,output:output}:null,temperature);
+      var parsed=await generateStepEdits(session,step,context,label+(attempt?' · Korrektur '+attempt:''),
+        attempt?{problem:problem,output:output,incremental:incremental,applied:appliedPatch}:null,temperature);
       output=parsed.output;
       step.output=clip(output,30000);
       parsed.warnings.forEach(function(warning){log(session,'warn',label,warning);});
@@ -1788,8 +1819,24 @@ async function executeStep(session,step){
         continue;
       }
       previousSignature=signature;
+      // Like an agent's file tool: the AI asked for files it has not seen yet instead of guessing their content.
+      if(!parsed.edits.length&&(parsed.needFiles||[]).length&&fileRequests<2){
+        var tree=session.analysis.tree||[];
+        var seenPaths=context.files.map(function(file){return file.path;});
+        var wanted=parsed.needFiles.filter(function(path){return seenPaths.indexOf(path)===-1&&(!tree.length||tree.indexOf(path)!==-1);}).slice(0,6);
+        var unknown=parsed.needFiles.filter(function(path){return tree.length&&tree.indexOf(path)===-1;});
+        if(unknown.length)log(session,'warn',label,'Angeforderte Dateien existieren nicht im Repository: '+unknown.join(', '));
+        if(wanted.length){
+          fileRequests++;
+          log(session,'file',label,'Die KI fordert weitere Dateien an: '+wanted.join(', ')+' – sie werden geladen und der Schritt neu generiert.');
+          setStepPhase(session,step,'context','active','Weitere Dateien: '+wanted.join(', '));
+          context=await reloadContext(wanted);
+          setStepPhase(session,step,'context','done',context.files.length+' Dateien, '+context.snippets.length+' Fundstellen, '+context.knowledge.sections.length+' Wissensabschnitte');
+          continue;
+        }
+      }
       if(!parsed.edits.length){
-        if(parsed.noChanges){
+        if(parsed.noChanges&&!incremental){
           step.status='skipped';step.summary='Keine Änderungen nötig'+(parsed.noChangesReason?': '+parsed.noChangesReason:'.');
           step.phases.forEach(function(phase){if(phase.status==='pending'||phase.status==='active')phase.status='skipped';});
           step.finishedAt=Date.now();
@@ -1824,12 +1871,27 @@ async function executeStep(session,step){
       if(!result.ok){
         var failures=(result.results||[]).filter(function(item){return !item.ok;});
         failures.forEach(function(item){log(session,'error',label,'Nicht anwendbar: '+item.op+' '+item.path+' – '+item.error);});
-        problem='Folgende Änderungen konnten nicht angewendet werden (es wurde nichts geschrieben):\n'+failures.map(function(item){return '- '+item.op+' '+item.path+': '+item.error;}).join('\n');
-        setStepPhase(session,step,'apply','error',failures.length+' Änderung(en) nicht anwendbar');
         if(attempt>=maxRepair)throw new Error('Änderungen nicht anwendbar: '+failures.map(function(item){return item.path+' ('+item.error+')';}).join('; '));
+        // Keep what applies and let the AI correct only the failed blocks on the current state.
+        var applicable=parsed.edits.filter(function(_edit,position){var item=(result.results||[])[position];return item&&item.ok;});
+        var partialNote='';
+        if(applicable.length){
+          var partial=await api('POST','/api/dev/apply',{sessionId:session.id,edits:applicable},{allowFail:true});
+          if(partial.ok){
+            incremental=true;appliedPatch=partial.patch||appliedPatch;
+            partialNote='\nDie übrigen '+applicable.length+' Änderung(en) wurden bereits angewendet und sind im Dateiinhalt enthalten. Gib NUR korrigierte Blöcke für die fehlgeschlagenen Änderungen aus.';
+            log(session,'git',label,applicable.length+' von '+parsed.edits.length+' Änderungen angewendet – nur die '+failures.length+' fehlgeschlagene(n) werden korrigiert.',partial.patch);
+            if((partial.syntax||[]).length)partialNote+='\n\nAußerdem enthalten die angewendeten Änderungen Syntaxfehler:\n'+syntaxProblemText(partial.syntax);
+          }
+        }
+        problem='Folgende Änderungen konnten nicht angewendet werden:\n'+failures.map(function(item){
+          var edit=parsed.edits[item.index]||{};
+          return '- '+item.op+' '+item.path+': '+item.error+(edit.op==='replace'?'\n  Dein SEARCH-Block war:\n'+clip(edit.search,600):'');
+        }).join('\n')+partialNote;
+        setStepPhase(session,step,'apply','error',failures.length+' Änderung(en) nicht anwendbar');
         attempt++;
         log(session,'warn',label,'Korrekturversuch '+attempt+'/'+maxRepair+': aktuelle Dateiinhalte werden erneut geladen.');
-        context=await loadStepContext(session,step,failures.map(function(item){return item.path;}).filter(Boolean));
+        context=await reloadContext(parsed.edits.map(function(edit){return edit.path;}));
         continue;
       }
       if(!(result.files||[]).length){
@@ -1841,7 +1903,21 @@ async function executeStep(session,step){
       }
       step.diff={files:result.files||[],added:result.added||0,removed:result.removed||0,patch:clip(result.patch,80000),patchTruncated:!!result.patchTruncated};
       log(session,'git',label,'Änderungen angewendet: +'+step.diff.added+' / −'+step.diff.removed+' Zeilen in '+step.diff.files.length+' Dateien ('+step.diff.files.map(function(file){return file.path;}).join(', ')+').',result.patch);
-      setStepPhase(session,step,'apply','done','+'+step.diff.added+' / −'+step.diff.removed+' in '+step.diff.files.length+' Dateien');
+      appliedPatch=result.patch||appliedPatch;
+      (result.results||[]).forEach(function(item){
+        if(item.mode==='fuzzy'||item.mode==='indentation')log(session,'info',label,item.path+': SEARCH-Block '+(item.mode==='fuzzy'?'über eine nahezu identische Stelle (≥ 95 %)':'mit abweichender Einrückung')+' zugeordnet'+(item.mode==='indentation'?' – Ersatz an die Einrückung der Datei angepasst':'')+'.');
+      });
+      if((result.syntax||[]).length){
+        result.syntax.forEach(function(item){log(session,'error',label,'Syntaxfehler in '+item.path+(item.line?':'+item.line:'')+' – '+item.message,item.excerpt);});
+        setStepPhase(session,step,'apply','error',result.syntax.length+' Syntaxfehler');
+        if(attempt>=maxRepair)throw new Error('Syntaxfehler nach den Änderungen: '+result.syntax.map(function(item){return item.path+(item.line?':'+item.line:'')+' '+item.message;}).join('; '));
+        problem='Nach dem Anwenden enthält der Code Syntaxfehler:\n'+syntaxProblemText(result.syntax);
+        incremental=true;attempt++;
+        log(session,'warn',label,'Korrekturversuch '+attempt+'/'+maxRepair+': nur die Syntaxfehler werden auf dem aktuellen Stand behoben.');
+        context=await reloadContext(result.syntax.map(function(item){return item.path;}));
+        continue;
+      }
+      setStepPhase(session,step,'apply','done','+'+step.diff.added+' / −'+step.diff.removed+' in '+step.diff.files.length+' Dateien'+(syntaxChecked(result)?' · Syntax geprüft':''));
       if(checksActive(session)){
         setStepPhase(session,step,'check','active',session.settings.checkCommand);
         log(session,'info',label,'Prüfbefehl läuft: '+session.settings.checkCommand);
@@ -1849,11 +1925,11 @@ async function executeStep(session,step){
         log(session,check.passed?'success':'error',label,'Prüfbefehl '+(check.passed?'bestanden':'fehlgeschlagen')+' (Exit '+check.exitCode+(check.timedOut?', Zeitlimit':'')+', '+formatDuration(check.durationMs)+').',check.output);
         if(!check.passed){
           setStepPhase(session,step,'check','error','Exit '+check.exitCode);
-          problem='Der Prüfbefehl `'+session.settings.checkCommand+'` ist nach deinen Änderungen fehlgeschlagen (Exit-Code '+check.exitCode+'). Ausgabe:\n'+clip(check.output,5000);
-          await api('POST','/api/dev/revert',{sessionId:session.id});
-          log(session,'git',label,'Änderungen zurückgesetzt, um sie korrigiert neu anzuwenden.');
+          problem='Der Prüfbefehl `'+session.settings.checkCommand+'` ist nach den Änderungen fehlgeschlagen (Exit-Code '+check.exitCode+'). Ausgabe:\n'+clip(check.output,5000);
           if(attempt>=maxRepair)throw new Error('Prüfbefehl fehlgeschlagen (Exit '+check.exitCode+').');
-          attempt++;
+          incremental=true;attempt++;
+          log(session,'warn',label,'Korrekturversuch '+attempt+'/'+maxRepair+': Änderungen bleiben angewendet, die KI behebt nur die Fehler der Prüfung.');
+          context=await reloadContext((step.diff.files||[]).map(function(file){return file.path;}));
           continue;
         }
         setStepPhase(session,step,'check','done','bestanden ('+formatDuration(check.durationMs)+')');
@@ -4264,7 +4340,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,ensureVerification:ensureVerification,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,ensureVerification:ensureVerification,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

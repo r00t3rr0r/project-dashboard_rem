@@ -559,3 +559,53 @@ test('implementation prompts only carry the project knowledge relevant to the st
   session.analysis.knowledgeSections=api.knowledgeSectionsFromDocuments([{name:'R',text:'## Marketing\nNewsletter erscheinen quartalsweise.'}]);
   assert.doesNotMatch(api.buildStepPrompt(session,unrelated,{files:[],missing:[],snippets:[],snippetsText:'',filesText:''}),/Projektwissen/);
 });
+
+test('a step iterates like an agent: requested files, partial apply, targeted fixes and syntax repair',async()=>{
+  const calls=[],prompts=[];
+  const fetch=async(url,init)=>{
+    const body=init&&init.body?JSON.parse(init.body):{};
+    calls.push({url,body});
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url==='/api/dev/workspace')return reply({action:'reused',baseBranch:'main',currentBranch:'ki/x',head:'a',files:[],totalFiles:0});
+    if(url==='/api/dev/files')return reply({files:body.paths.map(path=>({path,exists:true,lines:1,chars:9,content:'// '+path}))});
+    if(url==='/api/dev/apply'){
+      const applies=calls.filter(call=>call.url==='/api/dev/apply').length;
+      if(applies===1)return reply({ok:false,results:[{index:0,op:'replace',path:'a.js',ok:true},{index:1,op:'replace',path:'b.js',ok:false,error:'Der SEARCH-Block wurde in der Datei nicht gefunden. Aehnlichste Stelle (Zeilen 1-1, 90 %)'}]});
+      if(applies===2)return reply({ok:true,files:[{path:'a.js'}],added:1,removed:1,patch:'PATCH-A',results:[{index:0,ok:true,mode:'exact'}],syntax:[]});
+      if(applies===3)return reply({ok:true,files:[{path:'a.js'},{path:'b.js'}],added:2,removed:2,patch:'PATCH-AB',results:[{index:0,ok:true,mode:'fuzzy',path:'b.js'}],
+        syntax:[{path:'b.js',line:3,message:'SyntaxError: Unexpected token',excerpt:'    3| }}'}]});
+      return reply({ok:true,files:[{path:'a.js'},{path:'b.js'}],added:2,removed:2,patch:'PATCH-FINAL',results:[{index:0,ok:true,mode:'exact'}],syntax:[]});
+    }
+    if(url==='/api/dev/commit')return reply({sha:'abcdef1234',branch:'ki/x',files:['a.js','b.js']});
+    return reply({ok:true});
+  };
+  const answers=[
+    'BENÖTIGE DATEIEN: lib/helper.js',
+    'DATEI: a.js\n<<<<<<< SEARCH\n// a.js\n=======\n// a2\n>>>>>>> REPLACE\nDATEI: b.js\n<<<<<<< SEARCH\n// falsch\n=======\n// b2\n>>>>>>> REPLACE',
+    'DATEI: b.js\n<<<<<<< SEARCH\n// b.js\n=======\n// b2 }}\n>>>>>>> REPLACE',
+    'DATEI: b.js\n<<<<<<< SEARCH\n// b2 }}\n=======\n// b2\n>>>>>>> REPLACE'
+  ];
+  const {api}=load({fetch,LocalOllama:{generate:async(_path,payload)=>{prompts.push(payload.devPrompt);return {text:answers[prompts.length-1],model:'m'};}}});
+  const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'r'});
+  session.analysis={tree:['a.js','b.js','lib/helper.js'],knowledgeDigest:''};
+  Object.assign(session.settings,{baseBranch:'main',workBranch:'ki/x',docsCommit:false,createPullRequest:false,autoPush:false,maxRepairAttempts:3});
+  session.plan=api.normalizePlan({steps:[{title:'Zwei Dateien',files:['a.js','b.js']}]});
+  await api.runExecution(session);
+  const step=session.plan.steps[0];
+  assert.equal(step.status,'done',step.lastError);
+  assert.equal(prompts.filter(prompt=>/setzt genau EINEN Schritt/.test(prompt)).length,4);
+  assert.match(prompts[1],/=== Datei: lib\/helper\.js/);
+  const applies=calls.filter(call=>call.url==='/api/dev/apply');
+  assert.deepEqual(applies[1].body.edits.map(edit=>edit.path),['a.js']);
+  assert.match(prompts[2],/## Bereits angewendete Änderungen dieses Schritts[^\n]*\nPATCH-A/);
+  assert.match(prompts[2],/b\.js: Der SEARCH-Block wurde in der Datei nicht gefunden\. Aehnlichste Stelle[\s\S]*Dein SEARCH-Block war:\n\/\/ falsch/);
+  assert.match(prompts[2],/Gib NUR die zusätzlich nötigen Korrektur-Blöcke aus/);
+  assert.doesNotMatch(prompts[2],/Deine vorige Antwort/);
+  assert.match(prompts[3],/Syntaxfehler:\n- b\.js Zeile 3: SyntaxError: Unexpected token\n    3\| }}/);
+  assert.ok(!calls.some(call=>call.url==='/api/dev/revert'));
+  assert.ok(calls.some(call=>call.url==='/api/dev/commit'));
+  assert.ok(session.log.some(entry=>/1 von 2 Änderungen angewendet/.test(entry.msg)));
+  assert.ok(session.log.some(entry=>/nahezu identische Stelle/.test(entry.msg)));
+});

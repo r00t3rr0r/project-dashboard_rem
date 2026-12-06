@@ -138,6 +138,43 @@ class DevWorkspaceTest(unittest.TestCase):
             dev_workspace.load_session(self.sessions, 'p1', 'session-0002')
 
 
+class ApplyPrecisionTest(unittest.TestCase):
+    CODE = 'def total(items):\n    result = 0\n    for item in items:\n        result += item.price\n    return result\n'
+
+    def test_replacement_is_reindented_to_the_matched_lines(self):
+        updated, mode = dev_workspace.apply_replace(
+            self.CODE, 'for item in items:\n    result += item.price',
+            'for item in items:\n    if item.active:\n        result += item.price')
+        self.assertEqual(mode, 'indentation')
+        self.assertIn('    for item in items:\n        if item.active:\n            result += item.price\n', updated)
+
+    def test_near_exact_search_applies_and_otherwise_names_the_closest_lines(self):
+        updated, mode = dev_workspace.apply_replace(
+            self.CODE, '    for item in items:\n        result += item.price;', '    return 0')
+        self.assertEqual(mode, 'fuzzy')
+        self.assertEqual(updated, 'def total(items):\n    result = 0\n    return 0\n    return result\n')
+        with self.assertRaises(DevError) as caught:
+            dev_workspace.apply_replace(self.CODE, '    for entry in entries:\n        result += entry.cost', 'x')
+        self.assertIn('Zeilen 3-4', str(caught.exception))
+        self.assertIn('        result += item.price', str(caught.exception))
+
+    def test_syntax_errors_introduced_by_edits_are_reported_but_old_ones_are_not(self):
+        problems = dev_workspace._syntax_problems(
+            {'a.py': 'def broken(:\n    pass\n', 'old.py': 'def x(:\n', 'data.json': '{"a": 1,}', 'ok.py': 'x = 1\n',
+             'gone.py': None},
+            {'old.py': 'def x(\n'})
+        self.assertEqual(sorted(problem['path'] for problem in problems), ['a.py', 'data.json'])
+        self.assertEqual(problems[0]['line'], 1)
+        self.assertIn('1| def broken(:', problems[0]['excerpt'])
+
+    @unittest.skipUnless(dev_workspace._node_binary(), 'node not installed')
+    def test_javascript_is_parsed_with_node_check_including_es_modules(self):
+        self.assertIsNone(dev_workspace.syntax_error('a.js', 'import x from "y";\nexport default x;\n'))
+        self.assertIsNone(dev_workspace.syntax_error('a.js', 'const el = <Button onClick={go}>Hi</Button>;\n'))
+        line, message = dev_workspace.syntax_error('a.js', 'function a() {\n  return 1;\n\nmodule.exports = a;\n')
+        self.assertIn('SyntaxError', message)
+
+
 class DevRoutesTest(unittest.TestCase):
     def handler(self, payload):
         handler = object.__new__(storage.StorageHandler)
