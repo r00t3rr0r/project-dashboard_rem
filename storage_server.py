@@ -26,6 +26,7 @@ import repo_search
 import dev_workspace
 import dev_runtime
 import dev_browser
+import dev_copilot
 import screenshot_capture
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -3103,6 +3104,10 @@ class StorageHandler(BaseHTTPRequestHandler):
             elif parsed.path == '/api/dev/runtime':
                 session_id = dev_workspace.validate_session_id(param('sessionId'))
                 result = dev_runtime.status(session_id, int(param('since') or 0))
+            elif parsed.path == '/api/dev/copilot/status':
+                result = dev_copilot.status()
+            elif parsed.path == '/api/dev/copilot/job':
+                result = dev_copilot.poll(dev_workspace.validate_session_id(param('sessionId')), int(param('since') or 0))
             elif parsed.path == '/api/dev/browser':
                 session_id = dev_workspace.validate_session_id(param('sessionId'))
                 dev_runtime.touch(session_id)
@@ -3110,7 +3115,7 @@ class StorageHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json({'error': 'Nicht gefunden.'}, status=404)
                 return
-        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError) as exc:
+        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError, dev_copilot.CopilotError) as exc:
             self._send_json({'error': str(exc)}, status=exc.status)
             return
         except ValueError:
@@ -3168,12 +3173,16 @@ class StorageHandler(BaseHTTPRequestHandler):
                 result = self._handle_dev_verification(path, payload)
                 if result is None:
                     return
+            elif path == '/api/dev/syntax':
+                result = dev_workspace.syntax_check_changes(DEV_WORKSPACE_DIR, session_id)
+            elif path.startswith('/api/dev/copilot/'):
+                result = self._handle_dev_copilot(path, payload)
             elif path == '/api/dev/pull-request':
                 result = dev_workspace.create_pull_request(DEV_WORKSPACE_DIR, session_id, payload.get('title'), payload.get('body'), token)
             else:
                 self._send_json({'error': 'Nicht gefunden.'}, status=404)
                 return
-        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError) as exc:
+        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError, dev_copilot.CopilotError) as exc:
             self._send_json({'error': str(exc)}, status=exc.status)
             return
         except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
@@ -3213,6 +3222,20 @@ class StorageHandler(BaseHTTPRequestHandler):
             DEV_RUNS[key] = {'run': run, 'seen': time.monotonic()}
         return {'ok': True}
 
+    def _handle_dev_copilot(self, path, payload):
+        session_id = dev_workspace.validate_session_id(payload.get('sessionId'))
+        if path == '/api/dev/copilot/run':
+            workspace, _meta = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)
+            # Shell commands execute project code, so they follow the same switch as checks and verification.
+            return dev_copilot.run(session_id, workspace, payload.get('prompt'), payload.get('model') or '',
+                                   allow_shell=DEV_CHECKS_ENABLED and payload.get('allowShell') is True,
+                                   follow_up=payload.get('followUp') is True)
+        if path == '/api/dev/copilot/abort':
+            return dev_copilot.abort(session_id)
+        if path == '/api/dev/copilot/close':
+            return dev_copilot.close(session_id)
+        raise dev_workspace.DevWorkspaceError('Nicht gefunden.', status=404)
+
     def _handle_dev_verification(self, path, payload):
         session_id = dev_workspace.validate_session_id(payload.get('sessionId'))
         if path.endswith('/stop'):
@@ -3237,6 +3260,7 @@ class StorageHandler(BaseHTTPRequestHandler):
         params = parse_qs(parsed.query or '')
         try:
             dev_runtime.stop(str((params.get('sessionId') or [''])[0]).strip())
+            dev_copilot.close(str((params.get('sessionId') or [''])[0]).strip())
             result = dev_workspace.delete_session(DEV_SESSIONS_DIR, DEV_WORKSPACE_DIR,
                                                   str((params.get('projectId') or [''])[0]).strip(),
                                                   str((params.get('sessionId') or [''])[0]).strip())
@@ -3965,3 +3989,4 @@ if __name__ == '__main__':
         httpd.serve_forever()
     finally:
         dev_runtime.stop_all()
+        dev_copilot.stop_all()

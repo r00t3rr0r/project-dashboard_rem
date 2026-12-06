@@ -609,3 +609,46 @@ test('a step iterates like an agent: requested files, partial apply, targeted fi
   assert.ok(session.log.some(entry=>/1 von 2 Änderungen angewendet/.test(entry.msg)));
   assert.ok(session.log.some(entry=>/nahezu identische Stelle/.test(entry.msg)));
 });
+
+test('with GitHub Copilot as engine a step is implemented by the agent, validated and corrected via follow-ups',async()=>{
+  const calls=[];
+  let turn=0;
+  const fetch=async(url,init)=>{
+    const body=init&&init.body?JSON.parse(init.body):{};
+    calls.push({url,body});
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url==='/api/dev/workspace')return reply({action:'reused',baseBranch:'main',currentBranch:'ki/x',head:'a',files:[],totalFiles:0});
+    if(url==='/api/dev/copilot/run'){turn++;return reply({ok:true,status:'starting',seq:0});}
+    if(url.startsWith('/api/dev/copilot/job'))return reply({ok:true,status:'idle',seq:3,model:'claude-sonnet-5',usage:{input:1000,output:50,requests:2},edited:['calc.py'],
+      lastMessage:turn===1?'Erledigt.\nZUSAMMENFASSUNG: divide() ergänzt':'Syntax korrigiert.',
+      events:[{seq:1,kind:'tool',title:'view: calc.py'},{seq:2,kind:'permission',title:'Abgelehnt – Geheimnis-Dateien',ok:false},{seq:3,kind:'message',title:'Fertig'}]});
+    if(url==='/api/dev/syntax')return reply({ok:true,syntax:turn===1?[{path:'calc.py',line:4,message:'invalid syntax',excerpt:'    4| def x(:'}]:[]});
+    if(url==='/api/dev/diff')return reply({ok:true,files:[{path:'calc.py',added:4,removed:0}],added:4,removed:0,patch:'PATCH'});
+    if(url==='/api/dev/commit')return reply({sha:'abcdef1234',branch:'ki/x',files:['calc.py']});
+    return reply({ok:true});
+  };
+  const {api}=load({fetch,LocalOllama:{generate:async()=>({text:'KEINE ÄNDERUNGEN – nicht genutzt'})}});
+  const session=api.createSession({id:'p1',title:'Rechner',github:{owner:'acme',repo:'calc'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'Division ergänzen'});
+  session.analysis={tree:['calc.py'],knowledgeSections:[{source:'R',heading:'Rechenfunktionen',text:'calc.py enthält add() und soll divide() erhalten.'}]};
+  Object.assign(session.settings,{baseBranch:'main',workBranch:'ki/x',docsCommit:false,createPullRequest:false,autoPush:false,verify:false,
+    engine:'copilot',copilotModel:'claude-sonnet-5'});
+  session.plan=api.normalizePlan({steps:[{title:'divide() ergänzen',description:'calc.py um divide() erweitern',files:['calc.py']}]});
+  await api.runExecution(session);
+  const step=session.plan.steps[0];
+  assert.equal(step.status,'done',step.lastError);
+  const runs=calls.filter(call=>call.url==='/api/dev/copilot/run');
+  assert.equal(runs.length,2);
+  assert.equal(runs[0].body.model,'claude-sonnet-5');
+  assert.equal(runs[0].body.followUp,false);
+  assert.match(runs[0].body.prompt,/## Aktueller Schritt 1\/1: divide\(\) ergänzen[\s\S]*## Projektwissen zu diesem Schritt\n### Rechenfunktionen[\s\S]*Keine Git-Befehle/);
+  assert.equal(runs[1].body.followUp,true);
+  assert.match(runs[1].body.prompt,/^Nach deinen Änderungen enthält der Code Syntaxfehler:\n- calc\.py Zeile 4: invalid syntax/);
+  assert.equal(step.summary,'divide() ergänzt');
+  assert.ok(calls.some(call=>call.url==='/api/dev/commit'));
+  assert.ok(calls.some(call=>call.url==='/api/dev/copilot/close'));
+  assert.ok(!calls.some(call=>call.url==='/api/dev/apply'));
+  assert.ok(session.log.some(entry=>entry.phase==='Schritt 1/1 · Copilot'&&entry.level==='warn'&&/Geheimnis/.test(entry.msg)));
+  assert.match(api.buildReport(session),/- Umsetzung: GitHub Copilot \(Agent\) · Modell claude-sonnet-5/);
+});

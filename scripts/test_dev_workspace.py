@@ -106,6 +106,18 @@ class DevWorkspaceTest(unittest.TestCase):
         self.assertIn('Geheimnis', files[1]['skipped'])
         self.assertFalse(files[2]['exists'])
 
+    def test_syntax_check_covers_direct_changes_of_the_working_copy(self):
+        self.prepare()
+        workspace, _meta = dev_workspace.require_workspace(self.root, 'session-0001')
+        with open(os.path.join(workspace, 'src', 'app.js'), 'a') as handle:
+            handle.write('function broken( {\n')
+        with open(os.path.join(workspace, 'data.json'), 'w') as handle:
+            handle.write('{"ok": true}\n')
+        result = dev_workspace.syntax_check_changes(self.root, 'session-0001')
+        self.assertEqual(sorted(result['files']), ['data.json', 'src/app.js'])
+        if dev_workspace._node_binary():
+            self.assertEqual([problem['path'] for problem in result['syntax']], ['src/app.js'])
+
     def test_missing_clone_resumes_from_the_pushed_work_branch(self):
         self.prepare(work_branch='ki/resume')
         dev_workspace.checkout_work_branch(self.root, 'session-0001', 'ki/resume')

@@ -8176,6 +8176,10 @@ button.calendar-gitgraph-row:hover .calendar-gitgraph-body { transform: translat
 .ds-actions .btn .material-symbols-rounded, .ds-actions-inline .btn .material-symbols-rounded, .ds-session-actions .btn .material-symbols-rounded, .ds-add-step .material-symbols-rounded, .ds-inline-ai .btn .material-symbols-rounded { margin-right: 4px; font-size: 17px; }
 .ds-actions-inline { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .ds-hint { margin-right: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary); font-size: 12px; }
+.ds-hint.is-ok { color: var(--success-color, #2e9d5b); }
+.ds-hint.is-warn { color: var(--warning-color, #c58a00); }
+.ds-engine-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 8px 0 0; }
+.ds-engine .ds-hint { margin-right: 0; }
 .ds-danger { color: var(--accent-red) !important; }
 .ds-error { display: flex; gap: 6px; align-items: flex-start; color: var(--accent-red); margin: 6px 0; }
 .ds-warn-text { color: var(--accent-yellow); display: inline-flex; gap: 4px; align-items: center; }

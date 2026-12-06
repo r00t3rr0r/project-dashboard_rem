@@ -48,7 +48,8 @@ var LEVEL_META={
 };
 var DEFAULT_SETTINGS={
   baseBranch:'',workBranch:'',workBranchManual:false,autoPush:true,createPullRequest:true,docsCommit:true,
-  checkCommand:'',verify:true,maxRepairAttempts:3,contextTokens:32768,contextChars:60000,knowledgeChars:14000,maxOutputTokens:8192
+  checkCommand:'',verify:true,maxRepairAttempts:3,contextTokens:32768,contextChars:60000,knowledgeChars:14000,maxOutputTokens:8192,
+  engine:'dashboard',copilotModel:'',copilotShell:false
 };
 
 var sessions={};
@@ -194,6 +195,22 @@ async function api(method,path,body,options){
   }
   return data;
 }
+
+var copilotStatus=null,copilotStatusLoading=false;
+
+// Availability of GitHub Copilot on the server (SDK, gh login, models); the first call may start the Copilot runtime.
+async function loadCopilotStatus(force){
+  if(copilotStatusLoading||(copilotStatus&&!force))return copilotStatus;
+  copilotStatusLoading=true;
+  if(force)copilotStatus=null;
+  try{copilotStatus=await api('GET','/api/dev/copilot/status');}
+  catch(error){copilotStatus={available:false,reason:error.message};}
+  copilotStatusLoading=false;
+  if(typeof document!=='undefined')render();
+  return copilotStatus;
+}
+
+function usesCopilot(session){return session.settings.engine==='copilot';}
 
 async function loadCapabilities(){
   if(capabilities)return capabilities;
@@ -776,7 +793,7 @@ function selectKnowledge(session,texts,budget){
     return {section:item.section,score:score,distinct:distinct,strong:strong,convention:CONVENTION_HEADING.test(item.section.heading)};
   });
   var best=scored.reduce(function(max,item){return Math.max(max,item.score);},0);
-  var threshold=Math.max(3,best*0.35);
+  var threshold=Math.max(1,best*0.35);
   var picked=[],used=0,perSection=Math.max(600,Math.floor(budget*0.5));
   scored.filter(function(item){return item.score>=threshold&&(item.distinct>=2||item.strong);})
     .sort(function(a,b){return b.score-a.score;}).forEach(function(item){
@@ -1363,6 +1380,7 @@ function stopRunner(session){
   if(!runner)return;
   runner.pauseRequested=true;
   if(runner.controller)runner.controller.abort();
+  if(usesCopilot(session))Promise.resolve().then(function(){return api('POST','/api/dev/copilot/abort',{sessionId:session.id});}).catch(function(){});
   log(session,'warn','Steuerung','Stopp angefordert – laufende KI-Anfrage wird abgebrochen.');
 }
 
@@ -1751,6 +1769,152 @@ async function loadStepContext(session,step,extraPaths){
   return context;
 }
 
+/* ---------- GitHub Copilot as implementation engine ---------- */
+
+var COPILOT_POLL_MS=1000;
+var COPILOT_LOG_LEVEL={prompt:'debug',info:'info',tool:'file','tool-result':'debug',permission:'info',message:'ai',error:'error',warn:'warn',done:'success'};
+
+function sleep(ms){return new Promise(function(resolve){setTimeout(resolve,ms);});}
+
+function buildCopilotPrompt(session,step,knowledge){
+  var plan=session.plan,index=plan.steps.indexOf(step);
+  var shell=!!(session.settings.copilotShell&&capabilities&&capabilities.checksEnabled);
+  return [
+    'Du arbeitest in der Arbeitskopie des Repositories '+session.repo.owner+'/'+session.repo.repo+' (aktuelles Verzeichnis, Branch '+session.settings.workBranch+'). Setze genau EINEN Schritt eines Implementierungsplans um.',
+    '','## Gesamtauftrag (Hintergrund)',clip(session.request,1500),
+    '','## Plan: '+(plan.title||session.title),
+    plan.steps.map(function(item,position){
+      var mark=item===step?'▶':(item.status==='done'?'✓':(item.status==='skipped'?'–':'○'));
+      return mark+' '+(position+1)+'. '+item.title;
+    }).join('\n'),
+    '','## Aktueller Schritt '+(index+1)+'/'+plan.steps.length+': '+step.title,
+    'Typ: '+step.type,
+    'Beschreibung: '+step.description,
+    step.files.length?'Voraussichtlich betroffene Dateien: '+step.files.join(', '):'',
+    step.acceptance.length?'Akzeptanzkriterien:\n- '+step.acceptance.join('\n- '):'',
+    step.note?'Hinweis des Nutzers: '+step.note:'',
+    knowledge&&knowledge.text?'\n## Projektwissen zu diesem Schritt\n'+knowledge.text:'',
+    '','## Regeln',
+    '- Lies die nötigen Dateien selbst und ändere nur, was für diesen Schritt nötig ist; spätere Schritte folgen separat.',
+    '- Halte Architektur, Stil und Konventionen des Projekts ein; vollständiger, lauffähiger Code ohne Platzhalter.',
+    '- Keine Git-Befehle (commit, push, checkout, branch …): Commit und Push übernimmt das Dashboard.',
+    '- Geheimnis-Dateien (.env, Schlüssel) weder lesen noch ändern.',
+    shell?'- Du darfst Tests oder Build ausführen, um deine Änderung zu prüfen.':'- Shell-Befehle sind nicht verfügbar; das Dashboard prüft Syntax und Tests nach deinem Lauf.',
+    '- Beende deine Arbeit mit einer Zeile "ZUSAMMENFASSUNG: <ein Satz>". Ist nichts zu ändern, antworte stattdessen "KEINE ÄNDERUNGEN – <Begründung>".'
+  ].filter(function(line){return line!=='';}).join('\n');
+}
+
+// Starts (or continues) the Copilot session for this step and mirrors its events into the studio log until it is done.
+async function runCopilotTurn(session,step,label,prompt,followUp){
+  var runner=runners[session.id];
+  await api('POST','/api/dev/copilot/run',{sessionId:session.id,prompt:prompt,model:session.settings.copilotModel||'',
+    allowShell:!!session.settings.copilotShell,followUp:!!followUp});
+  var since=0,tools=0,snapshot=null,started=Date.now();
+  session.live={purpose:label+' · Copilot',text:'',startedAt:started,chars:0};
+  for(;;){
+    if(runner&&runner.controller&&runner.controller.signal.aborted){
+      await api('POST','/api/dev/copilot/abort',{sessionId:session.id}).catch(function(){});
+      var stop=new Error('Vorgang wurde gestoppt.');stop.name='AbortError';throw stop;
+    }
+    snapshot=await api('GET','/api/dev/copilot/job?sessionId='+encodeURIComponent(session.id)+'&since='+since);
+    (snapshot.events||[]).forEach(function(event){
+      if(event.kind==='tool')tools++;
+      var level=COPILOT_LOG_LEVEL[event.kind]||'info';
+      if(event.ok===false&&level!=='error')level='warn';
+      log(session,level,label+' · Copilot',event.title,event.detail||undefined);
+    });
+    since=snapshot.seq||since;
+    if(session.live){
+      session.live.text=snapshot.live||snapshot.lastMessage||'';
+      session.live.chars=session.live.text.length;
+      scheduleLive(session);
+    }
+    setStepPhase(session,step,'generate','active','Copilot arbeitet · '+tools+' Werkzeugaufrufe · '+(snapshot.edited||[]).length+' Datei(en) bearbeitet'
+      +(snapshot.model?' · '+snapshot.model:''));
+    if(snapshot.status!=='starting'&&snapshot.status!=='running')break;
+    await sleep(COPILOT_POLL_MS);
+  }
+  if(session.live)session.live.done=true;
+  var usage=snapshot.usage||{};
+  log(session,'ai',label,'Copilot-Lauf beendet ('+snapshot.status+') nach '+formatDuration(Date.now()-started)+': '+tools+' Werkzeugaufrufe, '
+    +(usage.requests||0)+' Modellaufrufe, '+(usage.input||0).toLocaleString('de-DE')+' Eingabe- / '+(usage.output||0).toLocaleString('de-DE')+' Ausgabe-Tokens'
+    +(snapshot.model?' · '+snapshot.model:'')+'.');
+  return snapshot;
+}
+
+// Copilot edits the working copy itself; the dashboard then validates the result like its own edits (diff, syntax,
+// check command) and sends targeted follow-ups to the same Copilot session until the step is clean.
+async function implementWithCopilot(session,step,label){
+  setStepPhase(session,step,'context','active');
+  var knowledge=stepKnowledge(session,step);
+  step.knowledge={sections:knowledge.sections,chars:knowledge.chars};
+  if(knowledge.sections.length)log(session,'info','Kontext','Projektwissen für Copilot: '+knowledge.sections.join(', ')+' · '+formatChars(knowledge.chars)+'.');
+  setStepPhase(session,step,'context','done',knowledge.sections.length+' Wissensabschnitte · Copilot liest Dateien selbst');
+  var maxRepair=Math.max(0,Number(session.settings.maxRepairAttempts)||0),attempt=0,followUp=false;
+  var prompt=buildCopilotPrompt(session,step,knowledge);
+  try{
+    for(;;){
+      checkAbort(session);
+      setStepPhase(session,step,'generate','active',attempt?'Copilot korrigiert ('+attempt+'/'+maxRepair+') …':'Copilot startet …');
+      var job=await runCopilotTurn(session,step,label+(attempt?' · Korrektur '+attempt:''),prompt,followUp);
+      followUp=true;
+      if(job.status==='error'){
+        setStepPhase(session,step,'generate','error',job.error);
+        if(attempt>=maxRepair)throw new Error('Copilot: '+job.error);
+        attempt++;
+        prompt='Dein letzter Lauf wurde mit einem Fehler beendet ('+job.error+'). Setze die Umsetzung dieses Schritts fort.';
+        continue;
+      }
+      var message=String(job.lastMessage||'');
+      var summary=message.match(/ZUSAMMENFASSUNG\s*:\s*(.+)/i);
+      if(summary)step.summary=summary[1].trim().slice(0,400);
+      setStepPhase(session,step,'generate','done',(job.edited||[]).length+' Datei(en) bearbeitet');
+      setStepPhase(session,step,'apply','active','Änderungen von Copilot werden geprüft …');
+      var syntax=await api('POST','/api/dev/syntax',{sessionId:session.id});
+      var diff=await api('POST','/api/dev/diff',{sessionId:session.id});
+      if(!(diff.files||[]).length){
+        step.status='skipped';step.finishedAt=Date.now();
+        var none=message.match(/KEINE\s+(?:ÄNDERUNGEN|AENDERUNGEN)\s*[–:-]?\s*(.*)/i);
+        step.summary='Keine Änderungen'+(none&&none[1]?': '+none[1].trim().slice(0,300):' – Copilot hat den Stand unverändert gelassen.');
+        step.phases.forEach(function(phase){if(phase.status==='pending'||phase.status==='active')phase.status='skipped';});
+        log(session,'warn',label,step.summary);
+        return 'skipped';
+      }
+      step.diff={files:diff.files,added:diff.added||0,removed:diff.removed||0,patch:clip(diff.patch,80000),patchTruncated:!!diff.patchTruncated};
+      step.edits=diff.files.map(function(file){return {op:'replace',path:file.path,lines:file.added};});
+      step.output=clip(message,30000);
+      log(session,'git',label,'Änderungen von Copilot: +'+step.diff.added+' / −'+step.diff.removed+' Zeilen in '+diff.files.length+' Dateien ('+diff.files.map(function(file){return file.path;}).join(', ')+').',diff.patch);
+      if((syntax.syntax||[]).length){
+        syntax.syntax.forEach(function(item){log(session,'error',label,'Syntaxfehler in '+item.path+(item.line?':'+item.line:'')+' – '+item.message,item.excerpt);});
+        setStepPhase(session,step,'apply','error',syntax.syntax.length+' Syntaxfehler');
+        if(attempt>=maxRepair)throw new Error('Syntaxfehler nach den Änderungen: '+syntax.syntax.map(function(item){return item.path+(item.line?':'+item.line:'');}).join(', '));
+        attempt++;
+        prompt='Nach deinen Änderungen enthält der Code Syntaxfehler:\n'+syntaxProblemText(syntax.syntax)+'\nBehebe sie.';
+        log(session,'warn',label,'Korrekturversuch '+attempt+'/'+maxRepair+': Copilot behebt die Syntaxfehler.');
+        continue;
+      }
+      setStepPhase(session,step,'apply','done','+'+step.diff.added+' / −'+step.diff.removed+' in '+diff.files.length+' Dateien · Syntax geprüft');
+      if(checksActive(session)){
+        setStepPhase(session,step,'check','active',session.settings.checkCommand);
+        var check=await api('POST','/api/dev/check',{sessionId:session.id,command:session.settings.checkCommand});
+        log(session,check.passed?'success':'error',label,'Prüfbefehl '+(check.passed?'bestanden':'fehlgeschlagen')+' (Exit '+check.exitCode+(check.timedOut?', Zeitlimit':'')+', '+formatDuration(check.durationMs)+').',check.output);
+        if(!check.passed){
+          setStepPhase(session,step,'check','error','Exit '+check.exitCode);
+          if(attempt>=maxRepair)throw new Error('Prüfbefehl fehlgeschlagen (Exit '+check.exitCode+').');
+          attempt++;
+          prompt='Der Prüfbefehl `'+session.settings.checkCommand+'` ist nach deinen Änderungen fehlgeschlagen (Exit-Code '+check.exitCode+'). Ausgabe:\n'+clip(check.output,5000)+'\nBehebe die Ursache.';
+          log(session,'warn',label,'Korrekturversuch '+attempt+'/'+maxRepair+': Copilot behebt die Fehler der Prüfung.');
+          continue;
+        }
+        setStepPhase(session,step,'check','done','bestanden ('+formatDuration(check.durationMs)+')');
+      }
+      return 'done';
+    }
+  }finally{
+    api('POST','/api/dev/copilot/close',{sessionId:session.id}).catch(function(){});
+  }
+}
+
 function syntaxProblemText(problems){
   return problems.map(function(item){
     return '- '+item.path+(item.line?' Zeile '+item.line:'')+': '+item.message+(item.excerpt?'\n'+item.excerpt:'');
@@ -1789,6 +1953,9 @@ async function executeStep(session,step){
   log(session,'info',label,'Start: „'+step.title+'“ ('+step.type+', Versuch '+step.attempts+').');
   render();
   try{
+    if(usesCopilot(session)){
+      if(await implementWithCopilot(session,step,label)==='skipped')return;
+    }else{
     setStepPhase(session,step,'context','active');
     var context=await loadStepContext(session,step);
     setStepPhase(session,step,'context','done',context.files.length+' Dateien, '+context.snippets.length+' Fundstellen, '+context.knowledge.sections.length+' Wissensabschnitte');
@@ -1936,6 +2103,7 @@ async function executeStep(session,step){
       }
       break;
     }
+    }
     setStepPhase(session,step,'commit','active');
     var user=currentUser();
     var commit=await api('POST','/api/dev/commit',{sessionId:session.id,message:buildCommitMessage(session,step,index,steps.length),authorName:user&&user.name||''});
@@ -2002,6 +2170,7 @@ function buildReport(session){
     '- Branch: `'+session.settings.workBranch+'` (Basis: `'+session.settings.baseBranch+'`)',
     '- Gestartet: '+(exec.startedAt||session.createdAt),
     '- KI-Schnittstelle: '+providerLabel()+(plan.model?' · Modell '+plan.model:''),
+    usesCopilot(session)?'- Umsetzung: GitHub Copilot (Agent)'+(session.settings.copilotModel?' · Modell '+session.settings.copilotModel:''):'',
     session.createdBy?'- Beauftragt von: '+session.createdBy:'',
     '','## Auftrag','',session.request,'',
     '## Analyse','',session.analysis.understanding||'–',''];
@@ -3437,6 +3606,7 @@ function renderRequestStage(session){
     +readinessItem(!!window.LocalOllama,'KI-Schnittstelle',providerLabel())
     +readinessItem(!!(capabilities&&capabilities.checksEnabled),'Automatische Prüfung',capabilities&&capabilities.checksEnabled?'Prüfbefehle sind auf dem Server freigeschaltet.':'Prüfbefehle sind deaktiviert (PROJECT_DASHBOARD_DEV_CHECKS=1).','warn')
     +'</ul>'+(window.LocalOllama&&window.LocalOllama.providerSelectHtml?window.LocalOllama.providerSelectHtml('ds-provider-select'):'')+'</section>'
+    +renderEngineCard(session,locked)
     +'<details class="ds-card ds-settings" data-ds-keep="settings" open><summary>'+icon('tune')+'Branches & Ablauf</summary><div class="ds-settings-grid">'
     +'<label class="ds-field"><span>Basis-Branch</span><input type="text" list="ds-branch-list" data-ds-field="setting-baseBranch" value="'+esc(s.baseBranch)+'" placeholder="Standard-Branch des Repositories"'+(locked?' disabled':'')+'><datalist id="ds-branch-list">'+branches+'</datalist></label>'
     +'<label class="ds-field"><span>Arbeits-Branch</span><input type="text" id="ds-workbranch" data-ds-field="setting-workBranch" value="'+esc(s.workBranch||defaultWorkBranch(session))+'"'+(locked?' disabled':'')+'></label>'
@@ -3457,6 +3627,26 @@ function renderRequestStage(session){
     +(session.plan?'<span class="ds-hint">'+icon('info')+'Neu planen ersetzt den aktuellen Plan.</span>':'')
     +'<button type="button" class="btn btn-primary" data-ds-action="start-planning"'+(gh&&!locked&&session.request.trim()?'':' disabled')+'>'+icon('play_arrow')+(session.plan?'Neu analysieren & planen':'Analyse & Planung starten')+'</button>'
     +'</footer>';
+}
+
+function renderEngineCard(session,locked){
+  var s=session.settings,copilot=s.engine==='copilot';
+  if(copilot&&!copilotStatus&&!copilotStatusLoading&&typeof document!=='undefined')loadCopilotStatus(false);
+  var status=copilotStatus;
+  var state=copilotStatusLoading||(copilot&&!status)?'<span class="ds-hint">'+icon('progress_activity','ds-spin')+'Copilot wird geprüft (beim ersten Mal startet die Copilot-Laufzeit) …</span>'
+    :status&&status.available?'<span class="ds-hint is-ok">'+icon('check_circle')+'Copilot bereit · angemeldet als '+esc(status.login||'GitHub-Nutzer')+'</span>'
+    :status?'<span class="ds-hint is-warn">'+icon('warning')+esc(status.reason||'Copilot nicht verfügbar')+'</span>':'';
+  var models=(status&&status.models||[]).map(function(model){return '<option value="'+esc(model.id)+'"'+(model.id===s.copilotModel?' selected':'')+'>'+esc(model.name||model.id)+'</option>';}).join('');
+  var shellAllowed=!!(capabilities&&capabilities.checksEnabled);
+  return '<section class="ds-card ds-engine"><h4>'+icon('smart_toy')+'Umsetzung durch</h4><div class="ds-settings-grid">'
+    +'<label class="ds-field"><span>KI für die Umsetzung</span><select data-ds-field="setting-engine"'+(locked?' disabled':'')+'>'
+    +'<option value="dashboard"'+(copilot?'':' selected')+'>Dashboard-KI ('+esc(providerLabel())+') – Änderungsblöcke</option>'
+    +'<option value="copilot"'+(copilot?' selected':'')+'>GitHub Copilot – Agent bearbeitet die Arbeitskopie</option></select></label>'
+    +(copilot?'<label class="ds-field"><span>Copilot-Modell</span><select data-ds-field="setting-copilotModel"><option value="">Standard (auto)</option>'+models+'</select></label>'
+      +'<label class="ds-check"><input type="checkbox" data-ds-field="setting-copilotShell"'+(s.copilotShell&&shellAllowed?' checked':'')+(shellAllowed?'':' disabled')+'><span>Copilot darf Tests/Build ausführen'+(shellAllowed?'':' (erfordert PROJECT_DASHBOARD_DEV_CHECKS=1)')+'</span></label>':'')
+    +'</div>'+(copilot?'<p class="ds-engine-status">'+state+(status&&!copilotStatusLoading?' <button type="button" class="btn btn-secondary btn-sm" data-ds-action="copilot-recheck">'+icon('refresh')+'Erneut prüfen</button>':'')+'</p>'
+      +'<p class="ds-hint">'+icon('info')+'Planung, Prüfung und Abschluss laufen weiter mit der Dashboard-KI. Copilot liest und bearbeitet nur Dateien der Arbeitskopie (keine .env/Schlüssel, kein Git, kein Web); Commit und Push übernimmt das Dashboard.</p>':'')
+    +'</section>';
 }
 
 function numberField(key,label,value,min,max){
@@ -4088,6 +4278,7 @@ function handleAction(action,target){
       if(session.plan&&!window.confirm('Analyse und Planung neu starten? Der aktuelle Plan wird ersetzt.'))return;
       runPlanning(session);return;
     case 'stop':stopRunner(session);render();return;
+    case 'copilot-recheck':loadCopilotStatus(true);render();return;
     case 'pause':{
       var runner=runners[session.id];
       if(runner){runner.pauseRequested=true;log(session,'warn','Steuerung','Pause angefordert – die Umsetzung hält nach dem laufenden Schritt an.');}
@@ -4220,6 +4411,7 @@ function handleField(target){
       if(isFinite(number)&&number>=0)session.settings[key]=Math.round(number);
     }else session.settings[key]=typeof DEFAULT_SETTINGS[key]==='boolean'?!!value:String(value).trim();
     if(key==='workBranch')session.settings.workBranchManual=true;
+    if(key==='engine'){render();if(value==='copilot')loadCopilotStatus(false);}
   }else if(field.indexOf('runtime-')===0||field.indexOf('verify-')===0||field.indexOf('console-')===0||field==='finding-edit'){
     var v=ensureVerification(session);
     if(field.indexOf('runtime-')===0)v.runtime[field.slice(8)]=String(value).trim();
@@ -4340,7 +4532,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,ensureVerification:ensureVerification,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,ensureVerification:ensureVerification,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

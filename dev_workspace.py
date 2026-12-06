@@ -600,6 +600,27 @@ def diff(root_dir, session_id, max_bytes=MAX_DIFF_BYTES):
             'removed': sum(item['removed'] for item in files), 'patch': patch, 'patchTruncated': truncated}
 
 
+def syntax_check_changes(root_dir, session_id):
+    """Syntax errors that the working changes (against HEAD) introduced, e.g. after Copilot edited files directly."""
+    path, _meta = require_workspace(root_dir, session_id)
+    changes = diff(root_dir, session_id, max_bytes=1)
+    pending, originals = {}, {}
+    for item in changes['files']:
+        rel = item['path']
+        if item['binary'] or os.path.splitext(rel)[1].lower() not in ('.py', '.json', '.js', '.mjs', '.cjs'):
+            continue
+        full = _resolve(path, rel)
+        try:
+            pending[rel] = _read_text(full, strict=True) if os.path.isfile(full) else None
+        except DevWorkspaceError:
+            continue
+        try:
+            originals[rel] = _git(path, ['show', 'HEAD:' + rel], timeout=30)
+        except DevWorkspaceError:
+            pass
+    return {'ok': True, 'files': [item['path'] for item in changes['files']], 'syntax': _syntax_problems(pending, originals)}
+
+
 def revert(root_dir, session_id):
     path, _meta = require_workspace(root_dir, session_id)
     with repo_search._repo_lock('dev:' + session_id):
