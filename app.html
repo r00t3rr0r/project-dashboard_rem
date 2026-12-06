@@ -63,6 +63,61 @@
 <script src="modules/prompt-config.js?v=20260830a"></script>
 <script src="modules/local-ollama.js?v=20261205a"></script>
 <script src="modules/dashboard-updates.js?v=20261125d"></script>
+<script>
+  // Dashboard Header: Live Build Version & Last Update Timestamp
+  document.addEventListener('DOMContentLoaded', function() {
+    const buildVersionEl = document.getElementById('build-version-display');
+    const lastUpdateEl = document.getElementById('last-update-display');
+    const dashboardUpdatesSection = document.getElementById('dashboard-updates');
+
+    if (!buildVersionEl || !lastUpdateEl) {
+      console.warn('Dashboard Header elements not found.');
+      return;
+    }
+
+    // 1. Fetch Build Version from Backend
+    fetch('/api/build/version')
+      .then(response => {
+        if (!response.ok) throw new Error('Failed to fetch build version');
+        return response.json();
+      })
+      .then(data => {
+        const version = data.version || 'unknown';
+        buildVersionEl.textContent = version;
+        if (version !== 'unknown') {
+          buildVersionEl.classList.remove('hidden');
+        } else {
+          buildVersionEl.classList.add('hidden');
+        }
+      })
+      .catch(err => {
+        console.error('Build version fetch failed:', err);
+        buildVersionEl.textContent = 'N/A';
+        buildVersionEl.classList.add('hidden');
+      });
+
+    // 2. Fetch Update Timestamp from Backend
+    fetch('/api/dashboard/update')
+      .then(response => {
+        if (!response.ok) throw new Error('Failed to fetch update timestamp');
+        return response.json();
+      })
+      .then(data => {
+        const timestamp = data.timestamp || new Date().toISOString();
+        lastUpdateEl.textContent = timestamp;
+        if (timestamp !== new Date().toISOString()) {
+          lastUpdateEl.classList.remove('hidden');
+        } else {
+          lastUpdateEl.classList.add('hidden');
+        }
+      })
+      .catch(err => {
+        console.error('Update timestamp fetch failed:', err);
+        lastUpdateEl.textContent = 'N/A';
+        lastUpdateEl.classList.add('hidden');
+      });
+  });
+</script>
 <script src="modules/ai-conf.js?v=20261204b"></script>
   <script src="modules/projects.js?v=20261205c"></script>
 <script src="modules/dev-studio.js?v=20261206c"></script>
