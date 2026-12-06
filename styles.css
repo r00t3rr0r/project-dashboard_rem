@@ -380,6 +380,48 @@ body.light-mode {
 }
 
 /* ========================================
+   UI COMPONENTS — Footer & Time Display
+   ======================================== */
+/* Sidebar Footer Time Display */
+.sidebar-footer-time {
+  position: absolute;
+  bottom: 12px;
+  left: 260px; /* Positionierung im Footer der Sidebar */
+  right: 0;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  text-align: right;
+  padding: 0.2rem 0.5rem;
+  background: var(--bg-sidebar);
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px 6px 0 0;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: color 0.2s ease;
+}
+
+.sidebar-footer-time::before {
+  content: '';
+  position: absolute;
+  top: -12px;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg, var(--accent-cyan), var(--accent-blue));
+  opacity: 0.5;
+}
+
+/* Sidebar Footer Container */
+.sidebar-footer {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+/* ========================================
    UI COMPONENTS — Buttons
    ======================================== */
 .btn, button {
