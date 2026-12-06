@@ -7,6 +7,12 @@
    ======================================== */
 (function(){'use strict';
 
+// Version this tab loaded (app.html cache-busting query). Tabs opened before a server update keep running the old
+// code; comparing with the server's current version stops them from starting runs with outdated logic.
+var LOADED_VERSION=(function(){
+  try{var match=String(document.currentScript&&document.currentScript.src||'').match(/[?&]v=([^&#]+)/);return match?match[1]:'';}
+  catch(_err){return '';}
+})();
 var AI_PATH='/api/ai/dev-studio';
 var LOG_LIMIT=2500;
 var LOG_RENDER_LIMIT=700;
@@ -239,6 +245,29 @@ async function loadCapabilities(){
   try{capabilities=await api('GET','/api/dev/capabilities');}
   catch(_err){capabilities={checksEnabled:false,maxEdits:60,unavailable:true};}
   return capabilities;
+}
+
+function isStaleClient(caps){
+  return !!(LOADED_VERSION&&caps&&caps.clientVersion&&caps.clientVersion!==LOADED_VERSION);
+}
+
+// Checked before every run: the server may have been updated while this tab stayed open.
+async function ensureCurrentClient(){
+  try{capabilities=await api('GET','/api/dev/capabilities');}
+  catch(_err){return true;}
+  if(!isStaleClient(capabilities))return true;
+  ui.staleClient=true;
+  render();
+  if(typeof window!=='undefined'&&typeof window.confirm==='function'
+    &&window.confirm('Das Dashboard wurde auf dem Server aktualisiert – diese Seite nutzt noch die alte Version der KI-Entwicklung. Jetzt neu laden? Die Sitzung wird vorher gespeichert.'))await reloadPage();
+  else toast('Bitte die Seite neu laden: Die KI-Entwicklung wurde auf dem Server aktualisiert.',true);
+  return false;
+}
+
+async function reloadPage(){
+  var pending=Object.keys(sessions).filter(function(id){return !runners[id];}).map(function(id){return saveSession(sessions[id]).catch(function(){});});
+  await Promise.all(pending);
+  window.location.reload();
 }
 
 /* ---------- session model ---------- */
@@ -1565,6 +1594,7 @@ async function prepareWorkspace(session,phase){
 
 async function runPlanning(session){
   if(!session.request.trim()){toast('Bitte zuerst beschreiben, was entwickelt werden soll.',true);return;}
+  if(!await ensureCurrentClient())return;
   var project=getProject(session.projectId);
   if(!project){toast('Projekt nicht gefunden.',true);return;}
   session.repo=githubOf(project);
@@ -2330,7 +2360,7 @@ async function retryPullRequest(session){
 
 async function runExecution(session){
   if(!session.plan||!session.plan.steps.length){toast('Es gibt keinen Plan zum Umsetzen.',true);return;}
-  if(isRunning(session))return;
+  if(isRunning(session)||!await ensureCurrentClient())return;
   var token=githubToken(),autoVerify=false;
   if(!token&&(session.settings.autoPush||session.settings.createPullRequest)){
     toast('Für Push und Pull Request wird ein GitHub Token benötigt (Projekt, Mitarbeiterprofil oder zentraler Token). Alternativ Push und Pull Request in den Einstellungen deaktivieren.',true);
@@ -2873,7 +2903,7 @@ function roundProblems(round){
 }
 
 async function runVerificationRound(session){
-  if(isRunning(session))return;
+  if(isRunning(session)||!await ensureCurrentClient())return;
   var v=ensureVerification(session);
   await loadCapabilities();
   if(!capabilities.runtimeEnabled){toast('Das Ausführen von Projektcode ist auf dem Server deaktiviert (PROJECT_DASHBOARD_DEV_CHECKS=1).',true);return;}
@@ -3805,6 +3835,8 @@ function renderSessionView(session){
   }).join('<span class="ds-stage-sep" aria-hidden="true"></span>');
   var main={request:renderRequestStage,analysis:renderAnalysisStage,plan:renderPlanStage,execution:renderExecutionStage,verify:renderVerifyStage,done:renderDoneStage}[stage](session);
   return renderHeader(session)
+    +(ui.staleClient?'<p class="ds-error ds-stale">'+icon('system_update')+'<span>Das Dashboard wurde auf dem Server aktualisiert – diese Seite nutzt noch die alte Version. Neue Läufe starten erst nach dem Neuladen.</span>'
+      +'<button type="button" class="btn btn-primary" data-ds-action="reload-page"'+(runner?' disabled title="Läuft noch – nach dem Ende neu laden"':'')+'>'+icon('refresh')+'Jetzt neu laden</button></p>':'')
     +'<div class="ds-progress'+(runner?' is-running':'')+'"><div class="ds-progress-track"><div id="ds-progress-fill" class="ds-progress-fill" style="width:'+progress.percent+'%"></div></div>'
     +'<span id="ds-progress-text" class="ds-progress-text">'+progress.percent+' % · '+esc(progress.label)+'</span>'
     +(runner?'<span class="ds-elapsed">'+icon('timer')+'<span data-ds-since="'+runner.startedAt+'">'+formatDuration(Date.now()-runner.startedAt)+'</span></span>':'')
@@ -4221,7 +4253,7 @@ function renderMarks(session){
 // Starts (or reuses) the isolated server and opens the live browser on its ready path. Without a configured start the
 // AI proposes one from the repository; if the AI is not reachable the start derived from the files is used.
 async function openLiveVerification(session){
-  if(isRunning(session))return;
+  if(isRunning(session)||!await ensureCurrentClient())return;
   await loadCapabilities();
   if(!capabilities.runtimeEnabled){toast('Das Ausführen von Projektcode ist auf dem Server deaktiviert (PROJECT_DASHBOARD_DEV_CHECKS=1).',true);return;}
   var v=ensureVerification(session);
@@ -4301,7 +4333,7 @@ function markSearchTerms(marks){
 async function requestMarkFixes(session){
   var v=ensureVerification(session);
   var marks=v.marks.filter(function(mark){return mark.status!=='done';});
-  if(!marks.length||isRunning(session))return;
+  if(!marks.length||isRunning(session)||!await ensureCurrentClient())return;
   var round={id:uid(),n:v.rounds.length+1,kind:'marks',startedAt:nowIso(),status:'running',tests:[],browser:null,findings:[],summary:'',
     phases:[{id:'analysis',title:'KI-Korrekturen zu Markierungen',icon:'auto_fix_high',status:'pending'}]};
   v.rounds.push(round);
@@ -4711,6 +4743,7 @@ function handleAction(action,target){
     case 'retry-pr':retryPullRequest(session);return;
     case 'open-task':openTask(session);return;
     case 'verify-start':runVerificationRound(session);return;
+    case 'reload-page':reloadPage();return;
     case 'live-open':openLiveVerification(session);return;
     case 'marks-fix':requestMarkFixes(session);return;
     case 'mark-remove':{
@@ -4922,6 +4955,7 @@ function bindRoot(root){
 
 function open(projectId){
   if(!isAdmin()){toast('Die KI-Entwicklung steht nur Administratoren zur Verfügung.',true);return;}
+  api('GET','/api/dev/capabilities').then(function(caps){capabilities=caps;if(isStaleClient(caps)&&!ui.staleClient){ui.staleClient=true;render();}}).catch(function(){});
   var project=getProject(projectId);
   if(!project){toast('Projekt nicht gefunden.',true);return;}
   if(!githubOf(project))toast('Hinweis: Am Projekt ist kein GitHub-Repository hinterlegt – die Umsetzung benötigt ein Repository.',true);

@@ -338,7 +338,7 @@ HTTP-Header des jeweiligen Befehls; er wird nie gespeichert. Jede Sitzung (`sess
 
 | Methode & Pfad | Body / Query | Zweck |
 |---|---|---|
-| `GET /api/dev/capabilities` | – | `{"checksEnabled":bool,"maxEdits":60,"runtimeEnabled":bool,"browserAvailable":bool}` |
+| `GET /api/dev/capabilities` | – | `{"checksEnabled":bool,"maxEdits":60,"runtimeEnabled":bool,"browserAvailable":bool,"liveAvailable":bool,"clientVersion":"20261206i"}` – `clientVersion` ist die aktuelle Version von `modules/dev-studio.js` in `app.html` (Erkennung veralteter Tabs) |
 | `GET /api/dev/sessions?projectId=` | – | Gespeicherte Sitzungen (Zusammenfassungen, neueste zuerst) |
 | `GET /api/dev/session?projectId=&sessionId=` | – | Vollständige Sitzung |
 | `POST /api/dev/session` | `{projectId, session}` | Sitzung speichern (max. 8 MB, `data/dev-sessions/`) |

@@ -530,6 +530,17 @@ def _changelog_version():
         return {'version': '', 'date': ''}
 
 
+def asset_version(asset):
+    """Cache-busting version of a script in app.html (e.g. modules/dev-studio.js?v=20261206h); open tabs compare it
+    with the version they loaded to notice that the server was updated after the page was opened."""
+    try:
+        with open(os.path.join(ROOT, 'app.html'), encoding='utf-8') as handle:
+            match = re.search(re.escape(asset) + r'\?v=([\w.-]+)', handle.read())
+        return match.group(1) if match else ''
+    except OSError:
+        return ''
+
+
 def get_version_info():
     info = {'startedAt': STARTED_AT, 'remote': UPDATE_REMOTE, 'branch': UPDATE_BRANCH,
             'python': sys.version.split()[0], 'db': DB_PATH, 'gitAvailable': True}
@@ -3120,7 +3131,8 @@ class StorageHandler(BaseHTTPRequestHandler):
             if parsed.path == '/api/dev/capabilities':
                 result = {'ok': True, 'checksEnabled': DEV_CHECKS_ENABLED, 'maxEdits': dev_workspace.MAX_EDITS,
                           'runtimeEnabled': DEV_CHECKS_ENABLED, 'browserAvailable': DEV_CHECKS_ENABLED and dev_browser.available(),
-                          'liveAvailable': DEV_CHECKS_ENABLED and dev_live.available()}
+                          'liveAvailable': DEV_CHECKS_ENABLED and dev_live.available(),
+                          'clientVersion': asset_version('modules/dev-studio.js')}
             elif parsed.path == '/api/dev/sessions':
                 result = {'ok': True, 'sessions': dev_workspace.list_sessions(DEV_SESSIONS_DIR, param('projectId'))}
             elif parsed.path == '/api/dev/session':

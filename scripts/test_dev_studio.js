@@ -12,7 +12,10 @@ function load(overrides={}){
     ...overrides
   };
   const sandbox={window,console,setTimeout:(fn)=>{fn();return 1;},clearTimeout(){},AbortController,TextDecoder,fetch:overrides.fetch};
+  // Only the script's own src is read at load time; without document afterwards the module skips rendering.
+  if(overrides.scriptSrc)sandbox.document={currentScript:{src:overrides.scriptSrc},addEventListener(){}};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../modules/dev-studio.js'),'utf8'),sandbox);
+  delete sandbox.document;
   return {api:window.DevStudio._test,window,sandbox};
 }
 
@@ -578,6 +581,30 @@ test('proposed server starts are checked against the repository and use $PORT',(
   assert.equal(api.sanitizeRuntime(session,{installCommand:'npm ci',startCommand:'npm start'}).runtime.installCommand,'npm install');
   session.analysis.tree=['app.html'];
   assert.deepEqual(JSON.parse(JSON.stringify(api.guessRuntime(session))),{installCommand:'',startCommand:'python3 -m http.server $PORT --bind 127.0.0.1',readyPath:'/app.html'});
+});
+
+test('a tab opened before a server update does not start runs with outdated code',async()=>{
+  for(const [serverVersion,expectStart] of [['20261206z',false],['20261206i',true]]){
+    const calls=[];
+    const fetch=async(url,init)=>{
+      calls.push(url);
+      const reply=data=>({ok:true,status:200,json:async()=>data});
+      if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true,browserAvailable:false,clientVersion:serverVersion});
+      if(url.startsWith('/api/dev/runtime?'))return reply({state:'running',port:4321,logs:[]});
+      return reply({ok:true});
+    };
+    const {api,window}=load({fetch,scriptSrc:'https://dash.example/modules/dev-studio.js?v=20261206i',addEventListener(){},
+      confirm:()=>false,LocalOllama:{generate:async()=>{throw new Error('KI aus');}}});
+    const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+    api.sessions[session.id]=session;
+    Object.assign(session,{request:'X',title:'X',status:'verifying',execution:{commits:[]},analysis:{tree:['app.html']}});
+    session.plan=api.normalizePlan({steps:[{title:'a',files:['app.html']}]});
+    session.plan.steps[0].status='done';
+    await api.runVerificationRound(session);
+    assert.equal(session.verification?session.verification.rounds.length:0,expectStart?1:0,serverVersion);
+    assert.equal(api.ui.staleClient===true,!expectStart);
+    assert.equal(typeof window.confirm,'function');
+  }
 });
 
 test('repetition detection catches looping output but not ordinary code',()=>{

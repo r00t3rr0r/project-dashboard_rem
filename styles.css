@@ -8601,3 +8601,6 @@ button.calendar-gitgraph-row:hover .calendar-gitgraph-body { transform: translat
 .ds-mark-head small { flex: 1; color: var(--text-muted); }
 .ds-mark-list textarea { width: 100%; padding: 6px 8px; border: 1px solid var(--border-color); border-radius: 6px; background: var(--bg-primary); color: var(--text-primary); font: inherit; font-size: 12.5px; resize: vertical; }
 @media (max-width: 900px) { .dl-body { grid-template-columns: minmax(0, 1fr); } }
+.dev-studio .ds-stale { display: flex; align-items: center; gap: 10px; margin: 8px 16px 0; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--accent-red) 45%, transparent); border-radius: 10px; background: color-mix(in srgb, var(--accent-red) 10%, transparent); }
+.dev-studio .ds-stale span:not(.material-symbols-rounded) { flex: 1; }
+.dev-studio .ds-stale .btn { padding: 6px 12px; }
