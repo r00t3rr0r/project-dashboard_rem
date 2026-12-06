@@ -1809,7 +1809,7 @@ async function runCopilotTurn(session,step,label,prompt,followUp){
   var runner=runners[session.id];
   await api('POST','/api/dev/copilot/run',{sessionId:session.id,prompt:prompt,model:session.settings.copilotModel||'',
     allowShell:!!session.settings.copilotShell,followUp:!!followUp});
-  var since=0,tools=0,snapshot=null,started=Date.now();
+  var since=0,tools=0,snapshot=null,started=Date.now(),activity=[];
   session.live={purpose:label+' · Copilot',text:'',startedAt:started,chars:0};
   for(;;){
     if(runner&&runner.controller&&runner.controller.signal.aborted){
@@ -1824,8 +1824,13 @@ async function runCopilotTurn(session,step,label,prompt,followUp){
       log(session,level,label+' · Copilot',event.title,event.detail||undefined);
     });
     since=snapshot.seq||since;
+    (snapshot.events||[]).forEach(function(event){
+      if(event.kind==='tool'||event.kind==='message'||event.kind==='error'||(event.kind==='permission'&&event.ok===false))activity.push(formatTime(event.t)+'  '+event.title);
+    });
+    if(activity.length>40)activity.splice(0,activity.length-40);
     if(session.live){
-      session.live.text=snapshot.live||snapshot.lastMessage||'';
+      // Live panel: running activity feed of the agent plus the message it is currently writing.
+      session.live.text=activity.join('\n')+(snapshot.live?'\n\n'+snapshot.live:'');
       session.live.chars=session.live.text.length;
       scheduleLive(session);
     }

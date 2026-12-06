@@ -66,7 +66,7 @@ def github_token():
 def runtime_env():
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(_DROPPED_ENV_PREFIXES) and not _SECRET_ENV.search(key)}
-    env.update(GIT_TERMINAL_PROMPT='0', CI='1', COPILOT_TELEMETRY_DISABLED='true')
+    env.update(GIT_TERMINAL_PROMPT='0', CI='1', COPILOT_TELEMETRY_DISABLED='true', PYTHONDONTWRITEBYTECODE='1')
     return env
 
 
@@ -121,11 +121,16 @@ def _short(value, limit=MAX_TEXT):
     return text if len(text) <= limit else text[:limit] + ' …'
 
 
-def _tool_title(name, arguments):
+def _tool_title(name, arguments, workspace=''):
+    """Readable tool line; absolute workspace paths are shown relative to the working copy."""
     args = arguments if isinstance(arguments, dict) else {}
     for key in ('path', 'file_path', 'filePath', 'command', 'pattern', 'query', 'url'):
         if args.get(key):
-            return str(name) + ': ' + _short(str(args[key]), 240)
+            value = str(args[key])
+            if workspace:
+                for root in {os.path.realpath(workspace), os.path.abspath(workspace)}:
+                    value = value.replace(root + os.sep, '').replace('cd ' + root + ' && ', '').replace(root, '.')
+            return str(name) + ': ' + _short(value, 240)
     return str(name)
 
 
@@ -278,7 +283,7 @@ def _event_handler(job):
         elif kind == T.ASSISTANT_TURN_START:
             job.turns += 1
         elif kind == T.TOOL_EXECUTION_START:
-            title = _tool_title(getattr(data, 'tool_name', 'Werkzeug'), getattr(data, 'arguments', None))
+            title = _tool_title(getattr(data, 'tool_name', 'Werkzeug'), getattr(data, 'arguments', None), job.workspace)
             job.tools[str(getattr(data, 'tool_call_id', '') or '')] = title
             job.add('tool', title)
         elif kind == T.TOOL_EXECUTION_COMPLETE:

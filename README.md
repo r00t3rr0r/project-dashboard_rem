@@ -461,6 +461,24 @@ Fortschritt. Sitzungen (Auftrag, Analyse, Plan, Notizen, vollständiges Protokol
 `data/dev-sessions/` gespeichert und lassen sich über „Gespeicherte Entwicklungen“ wieder öffnen und fortsetzen.
 Das Protokoll ist nach KI/Git/Dateien/Problemen filterbar, „Verbose“ zeigt vollständige Prompts und KI-Antworten.
 
+**GitHub Copilot als Umsetzungs-KI:** Im Auftrag lässt sich unter „Umsetzung durch“ statt der Dashboard-KI
+„GitHub Copilot“ wählen (Modell, optional „Copilot darf Tests/Build ausführen“). Dann setzt der Copilot-Agent jeden
+Planschritt selbst in der Arbeitskopie um: Er liest, durchsucht und bearbeitet Dateien wie in Copilot CLI. Studio
+und Protokoll zeigen live jeden Werkzeugaufruf, jede Freigabe oder Ablehnung und seine Nachrichten. Anschließend
+prüft das Dashboard Diff, Syntax und den optionalen Prüfbefehl; Fehler gehen als Folgeauftrag an dieselbe
+Copilot-Sitzung. Commit, Push, Prüfung, Projektwissen-Abgleich und Abschluss bleiben beim Dashboard, Analyse und
+Planung bei der Dashboard-KI. Voraussetzungen auf dem Server:
+
+- `pip install microsoft-copilot-sdk` (lädt beim ersten Start die Copilot-Laufzeit; vorab: `python3 -m copilot download-runtime`)
+- GitHub CLI angemeldet (`gh auth login`) mit einem Konto mit Copilot-Abo; verwendet wird `gh auth token`
+  (klassische `ghp_`-Tokens unterstützt Copilot nicht). Der Token verlässt den Server nicht.
+
+Jede Copilot-Aktion läuft durch eine Freigaberegel: Lesen und Schreiben nur in der Arbeitskopie (nicht in `.git`,
+keine `.env`-/Schlüsseldateien), Shell-Befehle nur mit `PROJECT_DASHBOARD_DEV_CHECKS=1` und aktivierter Option,
+niemals verändernde Git-Befehle oder `sudo`; Webzugriffe, MCP-Server (auch der GitHub-MCP-Server) und das
+Copilot-Gedächtnis sind gesperrt. Die Laufzeit erhält eine Umgebung ohne Secrets und Dashboard-Variablen und
+speichert ihre Daten unter `data/copilot-home/`.
+
 Jede Sitzung arbeitet in einem eigenen Klon unter `data/dev-workspaces/<sitzung>`. Commits landen ausschließlich
 im separaten Arbeits-Branch, nie im Basis-Branch. Für Push und Pull Request wird ein GitHub Token benötigt
 (Projekt, Mitarbeiterprofil oder zentraler Token). Prüfbefehle führen KI-generierten Code auf dem Server aus und

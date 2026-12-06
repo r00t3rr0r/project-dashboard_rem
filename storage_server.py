@@ -110,10 +110,34 @@ def utc_now_iso_z():
     return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
 
 
+# SQLite 3.51.x can deadlock inside its unix VFS when one thread opens a connection while another closes one (ABBA
+# between the global unixBigLock and the per-file mutex, seen as all requests hanging in sqlite3BtreeOpen and one in
+# sqlite3WalClose). Opening and closing connections is therefore serialized process-wide; queries stay concurrent.
+SQLITE_OPEN_CLOSE_LOCK = threading.RLock()
+
+
+class _SerializedConnection(sqlite3.Connection):
+    def close(self):
+        with SQLITE_OPEN_CLOSE_LOCK:
+            super().close()
+
+    def __del__(self):
+        # Connections dropped without close() would otherwise be closed unserialized by the garbage collector.
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def connect_sqlite(path, timeout=10):
+    with SQLITE_OPEN_CLOSE_LOCK:
+        return sqlite3.connect(path, timeout=timeout, factory=_SerializedConnection)
+
+
 def open_db_connection(path=None):
     if path is None:
         path = DB_PATH
-    conn = sqlite3.connect(path, timeout=10)
+    conn = connect_sqlite(path, timeout=10)
     conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('PRAGMA busy_timeout=10000')
     conn.execute('PRAGMA synchronous=FULL')
@@ -326,7 +350,7 @@ def _ensure_daily_backup_locked(force):
     os.close(backup_descriptor)
     try:
         source_conn = open_db_connection(DB_PATH)
-        backup_conn = sqlite3.connect(backup_temp_path, timeout=10)
+        backup_conn = connect_sqlite(backup_temp_path, timeout=10)
         backup_conn.execute('PRAGMA journal_mode=DELETE')
         backup_conn.execute('PRAGMA synchronous=FULL')
         try:

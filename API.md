@@ -350,6 +350,11 @@ HTTP-Header des jeweiligen Befehls; er wird nie gespeichert. Jede Sitzung (`sess
 | `POST /api/dev/search` | `{sessionId, terms[], maxBytes}` | Codesuche in der Arbeitskopie (wie `repo-search`) |
 | `POST /api/dev/apply` | `{sessionId, edits[]}` | Änderungen anwenden, Antwort mit Diff, `results[].mode` (`exact`, `whitespace`, `indentation`, `fuzzy`, `created`, …) und `syntax[]` (`{path, line, message, excerpt}` für neu entstandene Syntaxfehler in .py/.json/.js); 422 mit `results[]`, wenn eine Änderung nicht passt (dann wird nichts geschrieben; der Fehler nennt die ähnlichste Stelle) |
 | `POST /api/dev/diff` / `POST /api/dev/revert` | `{sessionId}` | Diff der Arbeitskopie / nicht committete Änderungen verwerfen |
+| `POST /api/dev/syntax` | `{sessionId}` | Syntaxprüfung aller Änderungen der Arbeitskopie gegenüber `HEAD` (.py/.json/.js, nur Parser): `{files[], syntax[]}` |
+| `GET /api/dev/copilot/status` | – | GitHub Copilot verfügbar? `{available, login, models[{id,name}], reason}` (Copilot SDK + `gh auth token` des Servers) |
+| `POST /api/dev/copilot/run` | `{sessionId, prompt, model?, allowShell?, followUp?}` | Copilot-Agent in der Arbeitskopie starten bzw. mit `followUp` die bestehende Copilot-Sitzung fortsetzen; Shell nur bei `allowShell` und `PROJECT_DASHBOARD_DEV_CHECKS=1`; 409, wenn bereits ein Lauf aktiv ist |
+| `GET /api/dev/copilot/job?sessionId=&since=` | – | Laufstatus (`starting`/`running`/`idle`/`error`/`aborted`), neue Ereignisse (`prompt`, `tool`, `tool-result`, `permission`, `message`, `error`, `done`), laufende Nachricht, bearbeitete Dateien, Token-Verbrauch, Modell |
+| `POST /api/dev/copilot/abort` / `POST /api/dev/copilot/close` | `{sessionId}` | Laufenden Copilot-Auftrag abbrechen / Copilot-Sitzung beenden |
 | `POST /api/dev/check` | `{sessionId, command}` | Prüfbefehl per `bash -c` (Timeout 300 s); nur mit `PROJECT_DASHBOARD_DEV_CHECKS=1`, sonst 403 |
 | `POST /api/dev/commit` | `{sessionId, message, authorName?, push?}` | Commit im Arbeits-Branch (optional direkt pushen) |
 | `POST /api/dev/push` | `{sessionId}` | `HEAD` nach `refs/heads/<workBranch>` pushen (kein Force-Push) |

@@ -106,11 +106,33 @@ def _save_meta(root_dir, session_id, meta):
     _atomic_write(_meta_path(root_dir, session_id), json.dumps(meta, ensure_ascii=False, indent=2))
 
 
+# Artifacts of check commands, tests or the AI agent (e.g. __pycache__) must never end up in a step commit. They are
+# excluded locally via .git/info/exclude, which is not committed and does not affect files the project tracks.
+LOCAL_EXCLUDES = ('__pycache__/', '*.py[cod]', '.pytest_cache/', '.mypy_cache/', '.ruff_cache/', '.coverage', 'htmlcov/',
+                  'node_modules/', '.DS_Store', '.copilot/')
+_EXCLUDE_MARKER = '# KI-Entwicklung: generated artifacts'
+
+
+def _ensure_local_excludes(path):
+    exclude = os.path.join(path, '.git', 'info', 'exclude')
+    try:
+        with open(exclude, encoding='utf-8') as handle:
+            current = handle.read()
+    except OSError:
+        current = ''
+    if _EXCLUDE_MARKER in current:
+        return
+    os.makedirs(os.path.dirname(exclude), exist_ok=True)
+    with open(exclude, 'a', encoding='utf-8') as handle:
+        handle.write(('\n' if current and not current.endswith('\n') else '') + _EXCLUDE_MARKER + '\n' + '\n'.join(LOCAL_EXCLUDES) + '\n')
+
+
 def require_workspace(root_dir, session_id):
     meta = load_meta(root_dir, session_id)
     path = _workspace_path(root_dir, session_id)
     if not meta or not os.path.isdir(os.path.join(path, '.git')):
         raise DevWorkspaceError('Arbeitskopie nicht gefunden. Bitte die Sitzung erneut vorbereiten.', status=404)
+    _ensure_local_excludes(path)
     return path, meta
 
 

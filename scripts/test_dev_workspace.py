@@ -113,7 +113,11 @@ class DevWorkspaceTest(unittest.TestCase):
             handle.write('function broken( {\n')
         with open(os.path.join(workspace, 'data.json'), 'w') as handle:
             handle.write('{"ok": true}\n')
+        os.makedirs(os.path.join(workspace, 'src', '__pycache__'))
+        with open(os.path.join(workspace, 'src', '__pycache__', 'app.cpython-313.pyc'), 'wb') as handle:
+            handle.write(b'\0generated')
         result = dev_workspace.syntax_check_changes(self.root, 'session-0001')
+        # Generated artifacts of tests or the agent are excluded locally and never staged.
         self.assertEqual(sorted(result['files']), ['data.json', 'src/app.js'])
         if dev_workspace._node_binary():
             self.assertEqual([problem['path'] for problem in result['syntax']], ['src/app.js'])

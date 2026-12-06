@@ -49,6 +49,10 @@ class PermissionPolicyTest(unittest.TestCase):
         for kind in ('url', 'mcp', 'memory', 'extension-launch'):
             self.assertFalse(self.decide(kind), kind)
 
+    def test_tool_lines_show_paths_relative_to_the_working_copy(self):
+        self.assertEqual(dev_copilot._tool_title('view', {'path': os.path.join(self.workspace, 'src', 'app.js')}, self.workspace), 'view: src/app.js')
+        self.assertEqual(dev_copilot._tool_title('bash', {'command': 'cd ' + self.workspace + ' && npm test'}, self.workspace), 'bash: npm test')
+
     def test_runtime_environment_drops_secrets_and_dashboard_settings(self):
         os.environ.update(PROJECT_DASHBOARD_X='1', MY_API_KEY='k', GH_TOKEN='t', LANG_TEST_OK='1')
         try:
