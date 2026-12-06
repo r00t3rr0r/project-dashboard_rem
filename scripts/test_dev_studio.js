@@ -467,6 +467,50 @@ test('after the implementation the verification starts by itself, repairs the se
   assert.equal(session.status,'verifying');
 });
 
+test('a looping test plan keeps its complete part and a failed plan falls back to a basic check instead of failing the round',async()=>{
+  function setup(answers){
+    const calls=[];
+    const fetch=async(url,init)=>{
+      const body=init&&init.body?JSON.parse(init.body):{};
+      calls.push({url,body});
+      const reply=data=>({ok:true,status:200,json:async()=>data});
+      if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true,browserAvailable:true});
+      if(url==='/api/dev/files')return reply({files:body.paths.map(path=>({path,exists:true,lines:1,chars:10,content:'x = 1'}))});
+      if(url.startsWith('/api/dev/runtime?'))return reply({state:'running',port:4321,logs:[]});
+      if(url==='/api/dev/runtime/request')return reply({status:200,body:'ok',durationMs:1});
+      if(url.startsWith('/api/dev/browser?'))return reply({state:'done',url:'/',steps:[{index:0,action:'goto',target:'/',status:'passed'}],console:[],pageErrors:[],network:[]});
+      return reply({ok:true});
+    };
+    const temperatures=[];
+    const {api}=load({fetch,LocalOllama:{generate:async(_path,payload)=>{temperatures.push(payload.temperature);return {text:answers[temperatures.length-1],model:'m'};}}});
+    const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+    api.sessions[session.id]=session;
+    Object.assign(session,{request:'Rechnen',title:'Rechnen',status:'verifying',execution:{commits:[]},analysis:{tree:['app.py']}});
+    session.plan=api.normalizePlan({steps:[{title:'add',files:['app.py']}]});
+    session.plan.steps[0].status='done';
+    api.ensureVerification(session);
+    return {api,session,calls,temperatures};
+  }
+  const repeated='{"name":"Summe gleich","method":"GET","path":"/sum?a=1&b=1","expect":{"status":200}},\n';
+  const looping='{"runtime":{"startCommand":"python3 app.py","readyPath":"/"},"apiTests":[\n{"name":"Startseite","method":"GET","path":"/","expect":{"status":200}},\n'+repeated.repeat(12);
+  const first=setup([looping]);
+  await first.api.runVerificationRound(first.session);
+  const round=first.session.verification.rounds[0];
+  assert.equal(round.status,'done',round.error);
+  assert.deepEqual(Array.from(round.tests,test=>test.path),['/','/sum?a=1&b=1']);
+  assert.equal(first.session.verification.runtime.startCommand,'python3 app.py');
+  assert.equal(first.temperatures.length,1);
+
+  const second=setup(['kein json','immer noch nicht','nein']);
+  await second.api.runVerificationRound(second.session);
+  const fallback=second.session.verification.rounds[0];
+  assert.equal(fallback.status,'done',fallback.error);
+  assert.equal(second.session.verification.runtime.startCommand,'python3 app.py');
+  assert.equal(fallback.tests[0].name,'Startseite erreichbar');
+  assert.equal(fallback.browser.steps[0].action,'goto');
+  assert.ok(second.session.log.some(entry=>/Basis-Prüfplan/.test(entry.msg)));
+});
+
 test('repetition detection catches looping output but not ordinary code',()=>{
   const {api}=load();
   const head='DATEI: a.js\n<<<<<<< SEARCH\nconst a = 1;\n=======\nconst a = 2;\n>>>>>>> REPLACE\n';

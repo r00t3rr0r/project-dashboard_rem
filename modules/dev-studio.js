@@ -117,6 +117,28 @@ function parseJsonLoose(text){
     }
   }
 }
+// Recovers the complete part of a cut-off JSON answer: cuts at the last finished element and closes open brackets.
+function salvageJson(text){
+  var cleaned=stripThink(text);
+  var start=cleaned.indexOf('{');
+  if(start===-1)return null;
+  var stack=[],inString=false,escaped=false,cuts=[];
+  for(var index=start;index<cleaned.length;index++){
+    var ch=cleaned.charAt(index);
+    if(inString){
+      if(escaped)escaped=false;else if(ch==='\\')escaped=true;else if(ch==='"')inString=false;
+      continue;
+    }
+    if(ch==='"')inString=true;
+    else if(ch==='{'||ch==='[')stack.push(ch==='{'?'}':']');
+    else if(ch==='}'||ch===']'){stack.pop();if(!stack.length)break;cuts.push({at:index+1,close:stack.slice().reverse().join('')});}
+    else if(ch===',')cuts.push({at:index,close:stack.slice().reverse().join('')});
+  }
+  for(var cut=cuts.length-1;cut>=0&&cut>=cuts.length-400;cut--){
+    try{return JSON.parse(cleaned.slice(start,cuts[cut].at)+cuts[cut].close);}catch(_err){}
+  }
+  return null;
+}
 function toast(message,isError){
   if(window.QuickTaskModule&&typeof window.QuickTaskModule.showToast==='function'){window.QuickTaskModule.showToast(message,!!isError);return;}
   if(isError&&typeof console!=='undefined')console.error('[KI-Entwicklung]',message);
@@ -1459,21 +1481,37 @@ function loopFailure(loop){
 function isTruncated(error){return !!error&&(error.code==='AI_OUTPUT_TRUNCATED'||/abgeschnitten/i.test(String(error.message||'')));}
 
 // Up to two retries: invalid JSON gets a strict format reminder, truncated output a doubled budget and a request
-// for compact answers (small models tend to ramble until the output limit).
+// for compact answers (small models tend to ramble until the output limit). Looping answers are retried with more
+// sampling variety instead (greedy decoding makes loops more likely). With options.salvage(data) a cut-off answer
+// whose complete part passes the check is accepted instead of retrying.
 async function aiJson(session,purpose,prompt,options){
-  var opts=Object.assign({},options||{}),suffix='';
+  var opts=Object.assign({},options||{}),suffix='',salvage=opts.salvage;
+  delete opts.salvage;
   for(var attempt=0;;attempt++){
     try{
       var result=await ai(session,purpose,prompt+suffix,opts);
       return {data:parseJsonLoose(result.text),model:result.model};
     }catch(error){
-      if(isAbort(error)||attempt>=2)throw error;
-      opts.temperature=0;
-      if(isTruncated(error)||error.code==='AI_LOOP'){
+      if(isAbort(error))throw error;
+      if(salvage&&(isTruncated(error)||error.code==='AI_LOOP')&&error.partial){
+        var rescued=salvageJson(error.partial);
+        if(rescued&&salvage(rescued)){
+          log(session,'warn',purpose,'Vollständiger Teil der '+(error.code==='AI_LOOP'?'sich wiederholenden':'abgeschnittenen')+' Antwort übernommen.');
+          return {data:rescued,model:'',partial:true};
+        }
+      }
+      if(attempt>=2)throw error;
+      if(error.code==='AI_LOOP'){
+        opts.temperature=0.5+attempt*0.2;
+        suffix='\n\nWICHTIG: Antworte kompakt und ausschließlich mit EINEM vollständigen JSON-Objekt. Wiederhole keine Einträge; jeder Eintrag muss sich von den anderen unterscheiden.';
+        log(session,'warn',purpose,'Antwort wiederholte sich – neuer Versuch mit Temperatur '+opts.temperature.toFixed(1)+' und kompakter Formatvorgabe.');
+      }else if(isTruncated(error)){
+        opts.temperature=0;
         opts.maxTokens=Math.min(16384,Math.round((opts.maxTokens||session.settings.maxOutputTokens)*2));
         suffix='\n\nWICHTIG: Antworte kompakt (kurze Sätze, keine Wiederholungen, keine Gedankengänge) und ausschließlich mit EINEM vollständigen JSON-Objekt.';
-        log(session,'warn',purpose,(error.code==='AI_LOOP'?'Antwort wiederholte sich':'Antwort wurde abgeschnitten')+' – neuer Versuch mit '+opts.maxTokens+' Ausgabe-Tokens und kompakter Formatvorgabe.');
+        log(session,'warn',purpose,'Antwort wurde abgeschnitten – neuer Versuch mit '+opts.maxTokens+' Ausgabe-Tokens und kompakter Formatvorgabe.');
       }else if(/JSON/.test(String(error.message||''))||error.code==='AI_EMPTY'){
+        opts.temperature=0;
         suffix='\n\nWICHTIG: Deine vorige Antwort war kein gültiges JSON. Gib ausschließlich EIN vollständiges, syntaktisch gültiges JSON-Objekt aus – ohne Code-Fences, ohne Text davor oder danach.';
         log(session,'warn',purpose,'Antwort war kein gültiges JSON ('+error.message+') – neuer Versuch mit strikter Formatvorgabe.');
       }else throw error;
@@ -2522,7 +2560,7 @@ function guessRuntime(session){
   return null;
 }
 
-var BROWSER_RULES='- browser: 3 bis 15 Schritte. Beginne mit goto auf die Seite, auf der die Änderung sichtbar ist (relativer Pfad). Bediene genau die umgesetzte Funktion (click, fill, press, select, check) und prüfe danach ihr Ergebnis mit expectText, expectVisible, expectHidden oder expectUrl – mindestens eine Prüfung je sichtbarer Änderung. Schritt-Felder: action, selector, value, text, path, key, ms. Aktionen: goto, click, fill, press, select, check, waitFor, expectText, expectVisible, expectHidden, expectUrl, wait. Selektoren in Playwright-Syntax (CSS, text=…, role=button[name="…"]) und nur mit IDs, Klassen und Texten, die im gezeigten Code vorkommen.';
+var BROWSER_RULES='- browser: 3 bis 12 Schritte. Beginne mit goto auf die Seite, auf der die Änderung sichtbar ist (relativer Pfad). Bediene genau die umgesetzte Funktion (click, fill, press, select, check) und prüfe danach ihr Ergebnis mit expectText, expectVisible, expectHidden oder expectUrl – mindestens eine Prüfung je sichtbarer Änderung. Schritt-Felder: action, selector, value, text, path, key, ms. Aktionen: goto, click, fill, press, select, check, waitFor, expectText, expectVisible, expectHidden, expectUrl, wait. Selektoren in Playwright-Syntax (CSS, text=…, role=button[name="…"]) und nur mit IDs, Klassen und Texten, die im gezeigten Code vorkommen.';
 
 function buildBrowserScenarioPrompt(session,codeText){
   return [
@@ -2600,7 +2638,7 @@ function buildTestPlanPrompt(session,codeText,manifestText){
     'Du bist ein erfahrener QA-Ingenieur. Erstelle einen Prüfplan für die soeben umgesetzte Entwicklung.',
     'Die Anwendung läuft isoliert auf einem lokalen Testserver; verwende ausschließlich relative Pfade (z. B. /api/items).',
     '','## Auftrag',session.request,'','## Umgesetzte Schritte',implementationSummary(session),
-    '','## Was die Umsetzung geändert hat',implementationDetails(session,Math.floor((Number(session.settings.contextChars)||60000)*0.2)),
+    '','## Was die Umsetzung geändert hat',implementationDetails(session,Math.floor((Number(session.settings.contextChars)||60000)*0.15)),
     v.focus.trim()?'\n## Prüfauftrag des Nutzers (besonders prüfen)\n'+v.focus.trim():'',
     previousRoundsSummary(session)?'\n## Bisherige Prüfrunden\n'+previousRoundsSummary(session):'',
     v.runtime.startCommand?'\n## Konfigurierter Start\nInstallation: '+(v.runtime.installCommand||'keine')+'\nStart: '+v.runtime.startCommand+'\nBereit-Pfad: '+v.runtime.readyPath:'',
@@ -2611,7 +2649,7 @@ function buildTestPlanPrompt(session,codeText,manifestText){
     '{"runtime":{"installCommand":"","startCommand":"","readyPath":"/"},"apiTests":[{"name":"","method":"GET","path":"","headers":{},"body":null,"expect":{"status":200,"bodyContains":[],"bodyNotContains":[],"json":{}}}],"browser":{"name":"","steps":[{"action":"goto","path":"/"}]}}',
     'Felder: expect.status = erwarteter HTTP-Status (Zahl oder Liste); bodyContains/bodyNotContains = Textstücke, die in der Antwort (nicht) vorkommen müssen; json = Objekt aus Pfad in der JSON-Antwort (z. B. result oder data.items[0].id) und erwartetem Wert. Fülle alle Werte passend zum Projekt; nichts aus diesem Muster wörtlich übernehmen.',
     'Regeln:',
-    '- 3 bis 12 apiTests für die neuen und geänderten Funktionen aus den Diffs inklusive Fehlerfällen (ungültige Eingaben, fehlende Felder); nur Pfade, die im Code existieren. Erwartungen nur so streng, wie der Code es festlegt.',
+    '- 3 bis 8 apiTests für die neuen und geänderten Funktionen aus den Diffs inklusive Fehlerfällen (ungültige Eingaben, fehlende Felder); nur Pfade, die im Code existieren. Erwartungen nur so streng, wie der Code es festlegt.',
     '- Hat die Anwendung keine API, prüfe die ausgelieferten Seiten per GET. Statische Seiten startest du mit "python3 -m http.server $PORT --bind 127.0.0.1".',
     BROWSER_RULES,
     touchesUi(session)?'- Die Umsetzung ändert die Oberfläche: "browser" ist Pflicht und muss die umgesetzte Funktion im Browser verifizieren.':'- Ohne Oberfläche: "browser": null.',
@@ -2797,13 +2835,25 @@ async function runVerificationRound(session){
   render();
   try{
     setVerifyPhase(session,round,'plan','active','Geänderten Code und Startdateien lesen …');
-    var budget=Math.floor((Number(session.settings.contextChars)||60000)*0.5);
+    // The diffs already carry the changes, so the full files get a smaller share: long prompts make small models loop.
+    var budget=Math.floor((Number(session.settings.contextChars)||60000)*0.25);
     var codeText=await readFilesBlock(session,changedFiles(session),budget);
     var tree=session.analysis.tree||[];
     var manifests=MANIFEST_FILES.filter(function(name){return tree.indexOf(name)!==-1;}).slice(0,6);
     var manifestText=await readFilesBlock(session,manifests,8000);
-    var plan=await aiJson(session,'Prüfplan',buildTestPlanPrompt(session,codeText,manifestText),{maxTokens:5000});
-    var testPlan=normalizeTestPlan(plan.data);
+    var testPlan;
+    try{
+      var plan=await aiJson(session,'Prüfplan',buildTestPlanPrompt(session,codeText,manifestText),{maxTokens:5000,salvage:function(data){
+        var partial=normalizeTestPlan(data);return partial.tests.length>0||!!partial.browser;
+      }});
+      testPlan=normalizeTestPlan(plan.data);
+    }catch(planError){
+      if(isAbort(planError))throw planError;
+      // The round still runs: derived start, a smoke test and a separately requested browser scenario.
+      log(session,'warn','Prüfplan','KI-Prüfplan nicht verfügbar ('+planError.message+') – Prüfung läuft mit Basis-Prüfplan weiter.');
+      testPlan=normalizeTestPlan({});
+      testPlan.fallback=true;
+    }
     if(!v.runtime.startCommand&&testPlan.runtime.startCommand){
       v.runtime=Object.assign({},v.runtime,testPlan.runtime);
       log(session,'info','Prüfplan','Start vorgeschlagen: '+(v.runtime.installCommand?v.runtime.installCommand+' → ':'')+v.runtime.startCommand+' (bereit: '+v.runtime.readyPath+'). In den Prüfserver-Einstellungen änderbar.');
@@ -2817,12 +2867,19 @@ async function runVerificationRound(session){
     if(v.options.browser&&capabilities.browserAvailable&&!testPlan.browser&&touchesUi(session)){
       setVerifyPhase(session,round,'plan','active','Browser-Szenario für die geänderte Oberfläche erstellen …');
       try{
-        var scenario=await aiJson(session,'Browser-Szenario',buildBrowserScenarioPrompt(session,codeText),{maxTokens:3000});
+        var scenario=await aiJson(session,'Browser-Szenario',buildBrowserScenarioPrompt(session,codeText),{maxTokens:3000,salvage:function(data){
+          var partial=normalizeTestPlan({browser:data&&data.browser||data}).browser;return !!partial&&partial.steps.length>=2;
+        }});
         testPlan.browser=normalizeTestPlan({browser:scenario.data&&scenario.data.browser||scenario.data}).browser;
       }catch(scenarioError){
         if(isAbort(scenarioError))throw scenarioError;
         log(session,'warn','Prüfplan','Browser-Szenario konnte nicht erstellt werden: '+scenarioError.message);
       }
+    }
+    if(testPlan.fallback){
+      var ready=v.runtime.readyPath||'/';
+      if(!testPlan.tests.length)testPlan.tests=normalizeTestPlan({apiTests:[{name:'Startseite erreichbar',method:'GET',path:ready,expect:{status:[200,301,302,304]}}]}).tests;
+      if(!testPlan.browser)testPlan.browser={name:'Seite lädt ohne Fehler',steps:[{action:'goto',path:ready},{action:'expectVisible',selector:'body'}]};
     }
     round.tests=v.options.api?testPlan.tests:[];
     round.browser=v.options.browser&&capabilities.browserAvailable&&testPlan.browser?{name:testPlan.browser.name,steps:testPlan.browser.steps}:null;
