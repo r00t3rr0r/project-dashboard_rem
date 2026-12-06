@@ -419,6 +419,15 @@ und am Ende „Review“ (mit Pull Request) oder „Erledigt“. Im Dashboard un
 Aufgabe den laufenden Prozess live (Phase/Schritt, Prozent, Laufzeit, Schrittliste, letzte Protokollzeilen) für
 alle angemeldeten Nutzer, ohne Lauf den Grund (pausiert, Fehler mit Schritt, Plan wartet auf Freigabe).
 
+Fokussierte Prompts: Das Projektwissen wird beim Planen in Abschnitte zerlegt (doppelte Abschnitte der Rohdatei nur
+einmal). Jeder Umsetzungsschritt erhält nur die Abschnitte, die zu seinen Dateien, Bezeichnern und Fachbegriffen
+passen. Seltene, spezifische Begriffe zählen mehr als allgemeine, deutsche Komposita werden erkannt, lange Abschnitte
+auf die passenden Zeilen reduziert, dazu höchstens ein kurzer Abschnitt mit Code-Konventionen (Standard: bis
+ca. 2.800 Zeichen statt eines festen Auszugs des gesamten Wissens). Betrifft kein Abschnitt den Schritt, wird kein
+Projektwissen mitgesendet. Das Protokoll nennt je Schritt die gewählten Abschnitte. Analyse, Plan und
+Plan-Überarbeitung nutzen dieselbe Auswahl bezogen auf Auftrag bzw. Änderungswunsch; der Gesamtauftrag erscheint in
+Schritt-Prompts nur gekürzt als Hintergrund.
+
 Robuste KI-Antworten: Jeder KI-Aufruf hat ein Kontextbudget (Ausgabe höchstens 45 % des eingestellten
 Kontextfensters, Rest für den Prompt). Zu lange Prompts werden vor dem Senden abschnittsweise gekürzt (die längsten
 Abschnitte zuerst, die Ausgabe-Anweisungen bleiben immer erhalten). Passen die Dateien eines Schritts nicht gemeinsam

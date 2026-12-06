@@ -526,3 +526,36 @@ test('empty or think-only answers are retried once instead of failing the step',
   assert.match(lastPrompt,/^PROMPT\n\nDeine vorige Antwort war leer\./);
   assert.equal(result.edits.length,1);
 });
+
+test('implementation prompts only carry the project knowledge relevant to the step',()=>{
+  const {api}=load();
+  const session=api.createSession({id:'p1',title:'S',github:{owner:'a',repo:'b'}});
+  session.request='Login absichern';
+  const filler=Array.from({length:30},(_,i)=>'- Allgemeiner Hinweis '+i+' zur Kundenbetreuung und Abrechnung.').join('\n');
+  const knowledge=[
+    '# Projektwissen','## Authentifizierung','Die Anmeldung läuft über `AuthService.login` in src/auth/service.js.\n'+filler+'\n- Sessions verfallen nach 30 Minuten (SESSION_TTL).',
+    '## Abrechnung','Rechnungen werden monatlich als PDF erzeugt und per E-Mail versendet.',
+    '## Marketing','Newsletter erscheinen quartalsweise.',
+    '## Code-Konventionen','- Zwei Leerzeichen Einrückung, keine Semikolons.',
+    '## Bereitstellung','Deployment über Docker Compose.'
+  ].join('\n');
+  session.analysis={knowledgeSections:api.knowledgeSectionsFromDocuments([{name:'Rohdatei',text:knowledge},{name:'Kopie',text:knowledge}]),knowledgeDigest:'VOLLSTÄNDIGER DIGEST'};
+  assert.equal(session.analysis.knowledgeSections.length,5);
+  session.plan=api.normalizePlan({steps:[{title:'Sitzungsablauf in AuthService prüfen',description:'AuthService.login soll abgelaufene Sessions (SESSION_TTL) ablehnen.',files:['src/auth/service.js']}]});
+  const step=session.plan.steps[0];
+  const selected=api.stepKnowledge(session,step);
+  assert.deepEqual(Array.from(selected.sections),['Authentifizierung','Code-Konventionen']);
+  assert.match(selected.text,/AuthService\.login/);
+  assert.match(selected.text,/SESSION_TTL/);
+  assert.doesNotMatch(selected.text,/Rechnungen|Newsletter|Docker|Allgemeiner Hinweis 1\b/);
+  const prompt=api.buildStepPrompt(session,step,{files:[],missing:[],snippets:[],snippetsText:'',filesText:''});
+  assert.match(prompt,/## Projektwissen zu diesem Schritt\n### Authentifizierung/);
+  assert.doesNotMatch(prompt,/VOLLSTÄNDIGER DIGEST|Newsletter/);
+  session.plan.steps[0]=step;
+  const unrelated=api.normalizePlan({steps:[{title:'Farbschema anpassen',description:'Primärfarbe auf Blau setzen.',files:['styles/theme.css']}]}).steps[0];
+  session.plan.steps.push(unrelated);
+  const unrelatedKnowledge=api.stepKnowledge(session,unrelated);
+  assert.deepEqual(Array.from(unrelatedKnowledge.sections),['Code-Konventionen']);
+  session.analysis.knowledgeSections=api.knowledgeSectionsFromDocuments([{name:'R',text:'## Marketing\nNewsletter erscheinen quartalsweise.'}]);
+  assert.doesNotMatch(api.buildStepPrompt(session,unrelated,{files:[],missing:[],snippets:[],snippetsText:'',filesText:''}),/Projektwissen/);
+});

@@ -549,7 +549,7 @@ function normalizeStep(raw,index,keepState){
     status:'pending'
   };
   if(keepState){
-    ['status','startedAt','finishedAt','summary','lastError','attempts','commit','diff','edits','phases','output','note'].forEach(function(key){
+    ['status','startedAt','finishedAt','summary','lastError','attempts','commit','diff','edits','phases','output','note','knowledge'].forEach(function(key){
       if(raw[key]!==undefined)step[key]=raw[key];
     });
     if(step.status==='running')step.status='pending';
@@ -647,6 +647,163 @@ function buildKnowledgeDigest(session,documents){
   return {text:parts.join('\n\n'),stats:stats};
 }
 
+/* ---------- focused project knowledge ---------- */
+
+// Prompts only carry the knowledge sections that concern the current work: sections are scored against the
+// identifiers, paths and terms of the step (or request) and long sections are reduced to their matching lines.
+var KNOWLEDGE_STOPWORDS=('aber alle allem allen aller alles also auch auf aus bei beim bereits bitte damit dann darf dass dabei daher dazu denn dessen diese diesem diesen dieser dieses doch dort durch eine einem einen einer eines einfach etwa falls ganz gibt hier ihre immer jede jedem jeden jeder jedes kann kein keine keinen können könnte machen mehr muss müssen nach neue neuen neuer neues noch nicht nur oder ohne sein sich sind sollen soll sollte sowie über unter viel vom von vor wenn werden wird wobei wurde wurden zum zur zwischen '
+  +'about after also been before being both each from have into just like make more must need only other over should some such than that their them then there these they this those very what when where which while will with would your '
+  +'datei dateien schritt schritte schritts umsetzen umsetzung implementieren implementierung hinzufügen ergänzen anpassen ändern erstellen neu neue neuen bestehende bestehenden vorhandene vorhandenen werden wird sollen gemäß entsprechend jeweils beispiel '
+  +'file files step steps implement implementation update create change existing function value data').split(/\s+/);
+
+function normalizeTerm(word){
+  var value=String(word||'').toLowerCase().replace(/ä/g,'ae').replace(/ö/g,'oe').replace(/ü/g,'ue').replace(/ß/g,'ss');
+  return value.length>5?value.replace(/(?:ungen|ung|en|er|es|e|n|s)$/,''):value;
+}
+
+var STOP_TERMS=KNOWLEDGE_STOPWORDS.map(normalizeTerm);
+
+function relevanceTerms(texts){
+  var terms={};
+  function add(term,weight){
+    var key=normalizeTerm(term);
+    if(key.length<3||STOP_TERMS.indexOf(key)!==-1||/^\d+$/.test(key))return;
+    terms[key]=Math.max(terms[key]||0,weight);
+  }
+  texts.forEach(function(text){
+    text=String(text||'');
+    (text.match(/[\w@.\-]+\/[\w@.\-\/]+|[\w\-]+\.[a-z0-9]{1,6}\b/gi)||[]).forEach(function(path){
+      var segments=path.split('/'),name=segments.pop().replace(/\.[^.]+$/,'');
+      add(name,3);
+      name.replace(/([a-z0-9])([A-Z])/g,'$1 $2').split(/[\s_\-.]+/).forEach(function(part){if(part.length>=4)add(part,1);});
+      segments.forEach(function(segment){add(segment,0.5);});
+    });
+    (text.match(/\b[A-Za-z_$][a-z0-9_$]*(?:[A-Z_][A-Za-z0-9_$]*)+\b|`[^`]{3,40}`|\/api\/[\w\/\-]+/g)||[]).forEach(function(identifier){
+      identifier=identifier.replace(/`/g,'');
+      add(identifier,3);
+      identifier.replace(/([a-z0-9])([A-Z])/g,'$1 $2').split(/[\s_\/\-.]+/).forEach(function(part){if(part.length>=4)add(part,1);});
+    });
+    (text.match(/[A-Za-zÄÖÜäöüß][A-Za-zÄÖÜäöüß0-9]{3,}/g)||[]).forEach(function(word){add(word,1);});
+  });
+  return terms;
+}
+
+// Normalized tokens of a text as " token token " string, so terms can be counted as words or inside compounds.
+function termString(text){
+  var out=[];
+  (String(text||'').match(/[A-Za-zÄÖÜäöüß0-9_$]+/g)||[]).forEach(function(word){
+    var parts=String(word).replace(/([a-z0-9])([A-Z])/g,'$1 $2').split(/[\s_]+/);
+    if(parts.length>1)out.push(normalizeTerm(word));
+    parts.forEach(function(part){var key=normalizeTerm(part);if(key.length>=3)out.push(key);});
+  });
+  return ' '+out.join(' ')+' ';
+}
+
+// Terms of five or more characters also match inside German compounds ("zaehl" in "dossierzaehler").
+function termHits(haystack,term){
+  var needle=term.length>=5?term:' '+term+' ',count=0,index=haystack.indexOf(needle);
+  while(index!==-1&&count<5){count++;index=haystack.indexOf(needle,index+needle.length);}
+  return count;
+}
+
+function knowledgeSectionsFromDocuments(documents){
+  var sections=[],seen={},total=0;
+  documents.forEach(function(doc){
+    splitSections(doc.text).forEach(function(section){
+      var body=section.body.trim();
+      if(total>=400000||!body)return;
+      // Raw knowledge files repeat chunks; identical sections are indexed once.
+      var key=termString(body).slice(0,600);
+      if(seen[key])return;
+      seen[key]=true;
+      var text=clip(body,6000);
+      sections.push({source:doc.name,heading:section.heading||doc.name,text:text});
+      total+=text.length;
+    });
+  });
+  return sections;
+}
+
+// Sessions saved before the section index existed fall back to the stored digest.
+function knowledgeIndex(session){
+  var analysis=session.analysis||{};
+  if(Array.isArray(analysis.knowledgeSections)&&analysis.knowledgeSections.length)return analysis.knowledgeSections;
+  if(!analysis.knowledgeDigest)return [];
+  var source='Projektwissen';
+  return splitSections(analysis.knowledgeDigest).map(function(section){
+    if(!section.body.trim()){source=section.heading||source;return null;}
+    return {source:source,heading:section.heading||source,text:section.body};
+  }).filter(Boolean);
+}
+
+var CONVENTION_HEADING=/(?:code|coding|programmier|entwicklungs)[\s-]*(?:konvention|stil|style|richtlinie|guideline)|konventionen|coding[\s-]*(?:standards?|conventions?)|styleguide|best practices?/i;
+
+function focusSectionText(text,terms,limit){
+  if(text.length<=limit)return text;
+  var keys=Object.keys(terms),keep=[],used=0;
+  text.split('\n').forEach(function(line,index){
+    var normalized=termString(line);
+    var hit=keys.some(function(term){return termHits(normalized,term);});
+    if((hit||index===0)&&line.trim()&&used+line.length<=limit){keep.push(line);used+=line.length+1;}
+  });
+  return keep.length>1?keep.join('\n'):clip(text,limit);
+}
+
+// Scores sections with term weight × rarity (IDF); only sections close to the best match are used.
+function selectKnowledge(session,texts,budget){
+  var terms=relevanceTerms(texts),keys=Object.keys(terms);
+  var index=knowledgeIndex(session);
+  var prepared=index.map(function(section){return {section:section,heading:termString(section.heading),body:termString(section.text)};});
+  var idf={};
+  keys.forEach(function(term){
+    var df=prepared.filter(function(item){return termHits(item.heading,term)||termHits(item.body,term);}).length;
+    idf[term]=df?Math.log(1+prepared.length/df):0;
+  });
+  var scored=prepared.map(function(item){
+    var score=0,distinct=0,strong=false;
+    keys.forEach(function(term){
+      var hits=Math.min(3,termHits(item.body,term))+(termHits(item.heading,term)?3:0);
+      if(!hits)return;
+      score+=hits*terms[term]*idf[term];distinct++;
+      if(terms[term]>=3)strong=true;
+    });
+    return {section:item.section,score:score,distinct:distinct,strong:strong,convention:CONVENTION_HEADING.test(item.section.heading)};
+  });
+  var best=scored.reduce(function(max,item){return Math.max(max,item.score);},0);
+  var threshold=Math.max(3,best*0.35);
+  var picked=[],used=0,perSection=Math.max(600,Math.floor(budget*0.5));
+  scored.filter(function(item){return item.score>=threshold&&(item.distinct>=2||item.strong);})
+    .sort(function(a,b){return b.score-a.score;}).forEach(function(item){
+      if(used>=budget-200)return;
+      var text=focusSectionText(item.section.text,terms,Math.min(perSection,budget-used));
+      if(text.length<40&&item.section.text.length>=40)return;
+      picked.push({source:item.section.source,heading:item.section.heading,score:item.score,text:text});
+      used+=text.length+item.section.heading.length+8;
+    });
+  // Coding conventions concern every implementation; one short convention section is added when there is room.
+  if(!picked.some(function(item){return CONVENTION_HEADING.test(item.heading);})){
+    var convention=scored.find(function(item){return item.convention;});
+    if(convention&&used+400<=budget){
+      var text=clip(convention.section.text,Math.min(800,budget-used));
+      picked.push({source:convention.section.source,heading:convention.section.heading,score:0,text:text});
+      used+=text.length;
+    }
+  }
+  return {
+    text:picked.map(function(item){return '### '+item.heading+(item.source&&item.source!==item.heading?' ('+item.source+')':'')+'\n'+item.text;}).join('\n\n'),
+    sections:picked.map(function(item){return item.heading;}),
+    chars:used,available:index.reduce(function(sum,section){return sum+section.text.length;},0)
+  };
+}
+
+function stepKnowledgeBudget(session){
+  return Math.max(800,Math.min(4000,Math.round((Number(session.settings.knowledgeChars)||14000)*0.2)));
+}
+
+function stepKnowledge(session,step){
+  return selectKnowledge(session,[step.title,step.description,step.files.join(' '),step.acceptance.join(' '),step.note||''],stepKnowledgeBudget(session));
+}
+
 function buildProjectContext(project){
   var tasks=(window.DataLayer&&typeof window.DataLayer.getTasks==='function'?window.DataLayer.getTasks():[]).filter(function(task){
     if(!task)return false;
@@ -691,6 +848,16 @@ function snippetsBlock(snippets){
 
 /* ---------- prompts ---------- */
 
+// Sections matching the request in full, plus a short overview of the rest for orientation.
+function analysisKnowledge(session){
+  var digest=session.analysis.knowledgeDigest||'';
+  if(!digest)return 'Kein Projektwissen vorhanden.';
+  var budget=Math.max(2000,Number(session.settings.knowledgeChars)||14000);
+  var selected=selectKnowledge(session,[session.request],Math.floor(budget*0.65));
+  var overview=clip(digest,Math.max(1500,Math.min(4000,budget-selected.chars)));
+  return (selected.text?'### Zum Auftrag passende Abschnitte\n'+selected.text+'\n\n':'')+'### Überblick (verdichtet)\n'+overview;
+}
+
 function buildAnalysisPrompt(session){
   var a=session.analysis;
   return [
@@ -698,7 +865,7 @@ function buildAnalysisPrompt(session){
     'Repository: '+session.repo.owner+'/'+session.repo.repo+' (Basis-Branch: '+session.settings.baseBranch+')',
     '','## Entwicklungsauftrag des Nutzers',session.request,
     '','## Projektdaten aus dem Dashboard',a.projectContext||'Keine',
-    '','## Projektwissen aus dem Dashboard',a.knowledgeDigest||'Kein Projektwissen vorhanden.',
+    '','## Projektwissen aus dem Dashboard',analysisKnowledge(session),
     '','## Dateibaum ('+(a.totalFiles||0)+' Dateien)',treeForPrompt(a.tree||[],14000),
     '','## Aufgabe',
     'Verstehe den Auftrag im Kontext des Projekts und bestimme, welche Teile des Codes betroffen sind.',
@@ -718,7 +885,8 @@ function buildPlanPrompt(session){
     '','## Analyse',a.understanding||'',
     a.affectedAreas&&a.affectedAreas.length?'Betroffene Bereiche: '+a.affectedAreas.join(', '):'',
     a.openQuestions&&a.openQuestions.length?'Offene Fragen/Annahmen:\n- '+a.openQuestions.join('\n- '):'',
-    '','## Projektwissen (Auszug)',clip(a.knowledgeDigest||'Keines',Math.floor((Number(session.settings.knowledgeChars)||14000)*0.6)),
+    knowledgeBlock(session,[session.request,a.understanding,(a.affectedAreas||[]).join(' '),(a.searchTerms||[]).join(' '),(a.relevantFiles||[]).join(' '),(a.newFiles||[]).join(' ')],
+      Math.floor((Number(session.settings.knowledgeChars)||14000)*0.5)),
     '','## Dateibaum (Auszug)',treeForPrompt(a.tree||[],6000),
     '','## Relevanter Code',a.codeContext||'Kein Code geladen.',
     '','## Aufgabe',
@@ -742,13 +910,19 @@ function planForPrompt(plan,onlyPending){
   },null,2);
 }
 
+// Relevant knowledge sections, or nothing at all when no section concerns the work.
+function knowledgeBlock(session,texts,budget){
+  var selected=selectKnowledge(session,texts,budget);
+  return selected.text?'\n## Relevantes Projektwissen\n'+selected.text:'';
+}
+
 function buildRevisePlanPrompt(session,instruction){
   var plan=session.plan;
   var done=plan.steps.filter(function(step){return step.status==='done'||step.status==='skipped';});
   return [
     'Du bist Tech-Lead und überarbeitest einen bestehenden Implementierungsplan nach den Anweisungen des Nutzers.',
     '','## Ursprünglicher Entwicklungsauftrag',session.request,
-    '','## Projektwissen (Auszug)',clip(session.analysis.knowledgeDigest||'',5000),
+    knowledgeBlock(session,[session.request,instruction,plan.steps.map(function(step){return step.title+' '+step.files.join(' ');}).join(' ')],4000),
     '','## Dateibaum (Auszug)',treeForPrompt(session.analysis.tree||[],4000),
     done.length?'\n## Bereits umgesetzte Schritte (nicht erneut aufführen)\n'+done.map(function(step){return '- '+step.title;}).join('\n'):'',
     '','## Aktueller Plan'+(done.length?' (offene Schritte)':''),planForPrompt(plan,done.length>0),
@@ -820,10 +994,11 @@ var EDIT_FORMAT_RULES=[
 
 function buildStepPrompt(session,step,context){
   var plan=session.plan,index=plan.steps.indexOf(step);
+  var knowledge=context.knowledge||stepKnowledge(session,step);
   return [
-    'Du bist ein erfahrener Senior-Softwareentwickler und setzt genau EINEN Schritt eines Implementierungsplans im Repository '+session.repo.owner+'/'+session.repo.repo+' um.',
-    '','## Gesamtauftrag',session.request,
-    '','## Plan: '+(plan.title||session.title),plan.summary,
+    'Du bist Senior-Softwareentwickler und setzt genau EINEN Schritt eines Implementierungsplans im Repository '+session.repo.owner+'/'+session.repo.repo+' um. Konzentriere dich ausschließlich auf diesen Schritt.',
+    '','## Gesamtauftrag (Hintergrund)',clip(session.request,1500),
+    '','## Plan: '+(plan.title||session.title),
     plan.steps.map(function(item,position){
       var mark=item===step?'▶':(item.status==='done'?'✓':(item.status==='skipped'?'–':'○'));
       return mark+' '+(position+1)+'. '+item.title;
@@ -834,7 +1009,7 @@ function buildStepPrompt(session,step,context){
     step.files.length?'Geplante Dateien: '+step.files.join(', '):'',
     step.acceptance.length?'Akzeptanzkriterien:\n- '+step.acceptance.join('\n- '):'',
     step.note?'Hinweis des Nutzers: '+step.note:'',
-    '','## Projektwissen (Auszug)',clip(session.analysis.knowledgeDigest||'Keines',Math.min(6000,Number(session.settings.knowledgeChars)||6000)),
+    knowledge.text?'\n## Projektwissen zu diesem Schritt\n'+knowledge.text:'',
     context.parts>1?'\n## Teil '+context.part+' von '+context.parts+' dieses Schritts\nBearbeite in diesem Teil ausschließlich: '+(context.files.map(function(file){return file.path;}).concat(context.missing).join(', ')||'neue Dateien')
       +'.\nDie übrigen Dateien des Schritts ('+context.otherFiles.join(', ')+') werden in eigenen Teilen bearbeitet – für sie hier keine Änderungen ausgeben.':'',
     '','## Aktueller Dateiinhalt im Arbeits-Branch',context.filesText||'Keine Dateien geladen.',
@@ -1027,7 +1202,7 @@ function fileBlockLength(file){return file.content.length+file.path.length+60;}
 
 // Splits a step into parts whose file contents fit the prompt budget; each part edits only its own files.
 function planStepParts(session,step,context,budget,repair){
-  var empty={files:[],missing:context.missing,snippets:[],snippetsText:'',filesText:''};
+  var empty={files:[],missing:context.missing,snippets:[],snippetsText:'',filesText:'',knowledge:context.knowledge};
   var base=(repair?buildRepairPrompt(session,step,empty,repair.problem,repair.output):buildStepPrompt(session,step,empty)).length+600;
   var available=Math.floor(budget.promptChars-base);
   if(available<3000)throw contextLimitError('Das Kontextfenster ('+budget.contextTokens+' Tokens) ist für diesen Schritt zu klein. Bitte unter „KI-Budget“ vergrößern.');
@@ -1048,7 +1223,7 @@ function planStepParts(session,step,context,budget,repair){
     var others=files.filter(function(file){return group.indexOf(file)===-1;}).map(function(file){return file.path;});
     return {files:group,filesText:filesBlock(group),missing:index===groups.length-1?context.missing:[],
       snippets:snippetsFit?context.snippets:[],snippetsText:snippetsFit?context.snippetsText:'',
-      part:index+1,parts:groups.length,otherFiles:others};
+      part:index+1,parts:groups.length,otherFiles:others,knowledge:context.knowledge};
   });
 }
 
@@ -1348,11 +1523,13 @@ async function runPlanning(session){
         log(session,'warn','Projektwissen','Kein Projektwissen vorhanden – die Planung stützt sich nur auf Code und Projektdaten. Empfehlung: zuerst „Projektwissen KI erzeugen“.');
         phase.detail='Kein Projektwissen vorhanden';
         session.analysis.knowledgeDigest='';
+        session.analysis.knowledgeSections=[];
         return;
       }
       var digest=buildKnowledgeDigest(session,documents);
       session.analysis.knowledgeDigest=digest.text;
       session.analysis.knowledgeFiles=digest.stats;
+      session.analysis.knowledgeSections=knowledgeSectionsFromDocuments(documents);
       digest.stats.forEach(function(stat){
         log(session,'file','Projektwissen',stat.name+': '+formatChars(stat.chars)+', '+stat.sections+' Abschnitte → '+formatChars(stat.used)+(stat.truncated?' (verdichtet)':' (vollständig)')+' im Kontext.');
       });
@@ -1525,7 +1702,7 @@ function stepSearchTerms(step){
 
 async function loadStepContext(session,step,extraPaths){
   var budget=Number(session.settings.contextChars)||60000;
-  var filesBudget=Math.max(6000,budget-Math.min(6000,Number(session.settings.knowledgeChars)||6000)-8000);
+  var filesBudget=Math.max(6000,budget-stepKnowledgeBudget(session)-8000);
   var paths=[];
   step.files.concat(extraPaths||[]).forEach(function(path){if(path&&paths.indexOf(path)===-1)paths.push(path);});
   var loaded=[],missing=[],used=0,snippets=[];
@@ -1546,7 +1723,11 @@ async function loadStepContext(session,step,extraPaths){
       snippets=(search.snippets||[]).filter(function(snippet){return !loaded.some(function(file){return file.path===snippet.path;});}).slice(0,6);
     }catch(error){log(session,'debug','Kontext','Codesuche übersprungen: '+error.message);}
   }
-  var context={files:loaded,missing:missing,filesText:filesBlock(loaded),snippetsText:snippetsBlock(snippets),snippets:snippets};
+  var knowledge=stepKnowledge(session,step);
+  var context={files:loaded,missing:missing,filesText:filesBlock(loaded),snippetsText:snippetsBlock(snippets),snippets:snippets,knowledge:knowledge};
+  step.knowledge={sections:knowledge.sections,chars:knowledge.chars};
+  if(knowledge.sections.length)log(session,'info','Kontext','Projektwissen für diesen Schritt: '+knowledge.sections.length+' relevante(r) Abschnitt(e) ('+knowledge.sections.join(', ')+') · '+formatChars(knowledge.chars)+' von '+formatChars(knowledge.available)+'.');
+  else if(knowledge.available)log(session,'info','Kontext','Kein Abschnitt des Projektwissens betrifft diesen Schritt – es wird nicht mitgesendet.');
   loaded.forEach(function(file){
     log(session,'file','Kontext',file.path+': '+file.lines+' Zeilen'+(file.truncated?' (gekürzt auf '+formatChars(file.content.length)+')':'')+(file.masked?' · Geheimnisse maskiert':''));
   });
@@ -1585,7 +1766,7 @@ async function executeStep(session,step){
   try{
     setStepPhase(session,step,'context','active');
     var context=await loadStepContext(session,step);
-    setStepPhase(session,step,'context','done',context.files.length+' Dateien, '+context.snippets.length+' Fundstellen');
+    setStepPhase(session,step,'context','done',context.files.length+' Dateien, '+context.snippets.length+' Fundstellen, '+context.knowledge.sections.length+' Wissensabschnitte');
     var attempt=0,maxRepair=Math.max(0,Number(session.settings.maxRepairAttempts)||0),problem='',output='';
     var previousSignature='',repeats=0,temperature=0.2;
     for(;;){
@@ -4083,7 +4264,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,ensureVerification:ensureVerification,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,ensureVerification:ensureVerification,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();
