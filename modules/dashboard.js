@@ -3320,7 +3320,28 @@
   }
 
   // --- Init ---
+  var sidebarFooterTimeInterval = null;
+
+  function initSidebarFooterTime() {
+    var footer = document.querySelector('.sidebar-footer');
+    if (!footer) return;
+    var el = footer.querySelector('.sidebar-footer-time');
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'sidebar-footer-time';
+      el.id = 'sidebar-footer-time';
+      footer.appendChild(el);
+    }
+    function tick() {
+      el.textContent = new Date().toLocaleTimeString('de-DE');
+    }
+    tick();
+    if (sidebarFooterTimeInterval) window.clearInterval(sidebarFooterTimeInterval);
+    sidebarFooterTimeInterval = window.setInterval(tick, 1000);
+  }
+
   document.addEventListener('DOMContentLoaded', function() {
+    initSidebarFooterTime();
     restoreBlockerFilterState();
     var invitesHost = document.getElementById('dashboard-invites');
     if (invitesHost) invitesHost.addEventListener('click', handleInviteClick);
