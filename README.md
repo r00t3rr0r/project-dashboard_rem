@@ -419,6 +419,17 @@ und am Ende „Review“ (mit Pull Request) oder „Erledigt“. Im Dashboard un
 Aufgabe den laufenden Prozess live (Phase/Schritt, Prozent, Laufzeit, Schrittliste, letzte Protokollzeilen) für
 alle angemeldeten Nutzer, ohne Lauf den Grund (pausiert, Fehler mit Schritt, Plan wartet auf Freigabe).
 
+Robuste KI-Antworten: Jeder KI-Aufruf hat ein Kontextbudget (Ausgabe höchstens 45 % des eingestellten
+Kontextfensters, Rest für den Prompt). Zu lange Prompts werden vor dem Senden abschnittsweise gekürzt (die längsten
+Abschnitte zuerst, die Ausgabe-Anweisungen bleiben immer erhalten). Passen die Dateien eines Schritts nicht gemeinsam
+in den Kontext, wird der Schritt in Teile mit eigenen Dateigruppen zerlegt. Der Antwortstrom wird laufend auf
+Wiederholungsschleifen geprüft (gleiche Zeile, gleicher Block, gleicher Abschnitt) und bei einer Schleife sofort
+abgebrochen. Abgeschnittene oder abgebrochene Antworten werden in Teilen fortgesetzt: Vollständige Änderungsblöcke
+bleiben erhalten, die Fortsetzung erhält die Liste der bereits gelieferten Änderungen und liefert nur den Rest
+(bis zu 6 Teile, Abbruch ohne Fortschritt). Doppelte Änderungen werden zusammengeführt, identische fehlerhafte
+Antworten nicht erneut angewendet. Meldet das Modell eine Kontextüberschreitung, wird der Prompt verkleinert und
+erneut gesendet. Alle Eingriffe stehen im Protokoll.
+
 Das Fenster lässt sich minimieren: Läufe arbeiten im Hintergrund weiter, eine Leiste unten rechts zeigt Phase und
 Fortschritt. Sitzungen (Auftrag, Analyse, Plan, Notizen, vollständiges Protokoll) werden automatisch unter
 `data/dev-sessions/` gespeichert und lassen sich über „Gespeicherte Entwicklungen“ wieder öffnen und fortsetzen.

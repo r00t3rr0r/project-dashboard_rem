@@ -402,6 +402,10 @@ function parseEditBlocks(text){
     result.warnings.push('Änderung ohne Dateipfad wurde verworfen.');
     return false;
   });
+  var unique=[];
+  mergeEdits(unique,result.edits,result.warnings);
+  if(unique.length<result.edits.length)result.warnings.push((result.edits.length-unique.length)+' doppelte Änderung(en) in der Antwort zusammengeführt.');
+  result.edits=unique;
   if(result.edits.length)result.noChanges=false;
   return result;
 }
@@ -692,6 +696,8 @@ function buildStepPrompt(session,step,context){
     step.acceptance.length?'Akzeptanzkriterien:\n- '+step.acceptance.join('\n- '):'',
     step.note?'Hinweis des Nutzers: '+step.note:'',
     '','## Projektwissen (Auszug)',clip(session.analysis.knowledgeDigest||'Keines',Math.min(6000,Number(session.settings.knowledgeChars)||6000)),
+    context.parts>1?'\n## Teil '+context.part+' von '+context.parts+' dieses Schritts\nBearbeite in diesem Teil ausschließlich: '+(context.files.map(function(file){return file.path;}).concat(context.missing).join(', ')||'neue Dateien')
+      +'.\nDie übrigen Dateien des Schritts ('+context.otherFiles.join(', ')+') werden in eigenen Teilen bearbeitet – für sie hier keine Änderungen ausgeben.':'',
     '','## Aktueller Dateiinhalt im Arbeits-Branch',context.filesText||'Keine Dateien geladen.',
     context.missing.length?'\nNoch nicht vorhandene Dateien (bei Bedarf als NEUE DATEI anlegen): '+context.missing.join(', '):'',
     context.snippetsText?'\n## Weitere Fundstellen aus der Codesuche\n'+context.snippetsText:'',
@@ -706,6 +712,204 @@ function buildRepairPrompt(session,step,context,problem,previousOutput){
     '','## Deine vorige Antwort (gekürzt)',clip(previousOutput,6000),
     '','Korrigiere die Antwort. Die Dateiinhalte oben zeigen den aktuellen Stand. Gib ALLE Änderungen dieses Schritts erneut vollständig im Ausgabeformat aus.'
   ].join('\n');
+}
+
+/* ---------- AI robustness: context budget, loop detection, chunked answers ---------- */
+
+// Code tokenizes worse than prose, so budgets assume ~3 characters per token.
+var CHARS_PER_TOKEN=3;
+var CONTEXT_RESERVE_TOKENS=768;
+var MAX_CONTINUATION_PARTS=6;
+
+function aiBudget(session,requestedTokens){
+  var contextTokens=Math.max(4096,Number(session.settings.contextTokens)||32768);
+  var outputTokens=Math.max(1024,Math.min(Number(requestedTokens)||Number(session.settings.maxOutputTokens)||8192,Math.floor(contextTokens*0.45)));
+  return {contextTokens:contextTokens,outputTokens:outputTokens,promptChars:(contextTokens-outputTokens-CONTEXT_RESERVE_TOKENS)*CHARS_PER_TOKEN};
+}
+
+function contextLimitError(message){
+  var error=new Error(message);
+  error.code='AI_CONTEXT_LIMIT';
+  return error;
+}
+
+function isContextError(error){
+  return !!error&&(error.code==='AI_CONTEXT_LIMIT'||/context.{0,30}(?:length|window|limit)|exceeds?.{0,40}context|maximum context|prompt.{0,20}too long|too many tokens/i.test(String(error.message||'')));
+}
+
+// Shortens the longest "## " sections until the prompt fits; the last section (task and format rules) stays intact.
+function fitPromptToBudget(prompt,maxChars){
+  if(prompt.length<=maxChars)return {prompt:prompt,trimmed:0};
+  var parts=prompt.split(/\n(?=## )/);
+  var tail=parts.length>1?parts.pop():'';
+  var excess=prompt.length-maxChars+120*parts.length,trimmed=0;
+  while(excess>0){
+    var longest=0;
+    for(var index=1;index<parts.length;index++)if(parts[index].length>parts[longest].length)longest=index;
+    if(parts[longest].length<800)break;
+    var cut=Math.min(excess,parts[longest].length-600);
+    parts[longest]=parts[longest].slice(0,parts[longest].length-cut)+'\n[… '+cut+' Zeichen aus Platzgründen gekürzt …]';
+    excess-=cut;trimmed+=cut;
+  }
+  var result=parts.concat(tail?[tail]:[]).join('\n');
+  if(result.length>maxChars)throw contextLimitError('Der Prompt passt auch gekürzt nicht in das Kontextfenster ('+formatChars(result.length)+' > '+formatChars(maxChars)+').');
+  return {prompt:result,trimmed:trimmed};
+}
+
+// Detects degenerate streams: one line, a block of lines or a long passage repeating at the end of the output.
+// Returns the text up to the first repetition so complete content before the loop can still be used.
+function detectRepetition(text){
+  text=String(text||'');
+  if(text.length<400)return null;
+  var lines=text.slice(-12000).split('\n');
+  lines.pop();
+  for(var period=1;period<=12;period++){
+    var needed=period===1?10:4;
+    if(lines.length<period*needed)continue;
+    var block=lines.slice(lines.length-period).join('\n');
+    if(block.replace(/[\s{}()[\];,.]/g,'').length<(period===1?10:30))continue;
+    var count=1;
+    for(;;){
+      var start=lines.length-period*(count+1);
+      if(start<0||lines.slice(start,start+period).join('\n')!==block)break;
+      count++;
+    }
+    if(count>=needed){
+      // Keep the first copy of the repeated run and drop every further copy plus the unfinished last line.
+      var removed=lines.slice(lines.length-period*(count-1)).join('\n')+'\n'+text.slice(text.lastIndexOf('\n')+1);
+      return {reason:(period===1?'Zeile':'Block aus '+period+' Zeilen')+' '+count+'-mal wiederholt',clean:text.slice(0,text.length-removed.length)};
+    }
+  }
+  var probe=text.slice(-260);
+  if(probe.trim().length>=150){
+    var first=text.indexOf(probe),occurrences=0,cursor=first;
+    while(cursor!==-1&&occurrences<4){occurrences++;cursor=text.indexOf(probe,cursor+probe.length);}
+    if(occurrences>=4)return {reason:'Abschnitt '+occurrences+'-mal wiederholt',clean:text.slice(0,first+probe.length)};
+  }
+  return null;
+}
+
+function editIdentity(edit){
+  return edit.op+'\u0000'+edit.path+'\u0000'+(edit.op==='replace'?edit.search:'');
+}
+
+// Adds edits that are not yet present; identical repeats are dropped silently, conflicting duplicates with a warning.
+function mergeEdits(target,edits,warnings){
+  var added=0;
+  edits.forEach(function(edit){
+    var identity=editIdentity(edit);
+    var existing=target.find(function(item){return editIdentity(item)===identity;});
+    if(existing){
+      if(JSON.stringify(existing)!==JSON.stringify(edit)&&warnings)warnings.push('Doppelte Änderung für '+edit.path+' verworfen – die erste Fassung bleibt.');
+      return;
+    }
+    target.push(edit);added++;
+  });
+  return added;
+}
+
+function continuationPrompt(basePrompt,delivered,reason){
+  var verbs={replace:'Ersetzen',write:'Neue Datei',delete:'Löschen'};
+  return basePrompt+'\n\n## Fortsetzung\n'
+    +(reason==='loop'?'Deine vorige Antwort hat sich wiederholt und wurde abgebrochen.':'Deine vorige Antwort wurde am Ausgabelimit abgeschnitten.')
+    +(delivered.length?' Diese Änderungen sind bereits vollständig übernommen – NICHT wiederholen:\n'+delivered.map(function(edit){
+      var first=edit.op==='replace'?String(edit.search||'').split('\n').find(function(line){return line.trim();})||'':'';
+      return '- '+verbs[edit.op]+' '+edit.path+(first?' (SEARCH beginnt mit: '+clip(first.trim(),80)+')':'');
+    }).join('\n'):' Bisher wurde keine Änderung vollständig übermittelt.')
+    +'\nGib ausschließlich die noch FEHLENDEN Änderungen dieses Teils im Ausgabeformat aus – knapp, ohne Zusammenfassung, ohne Wiederholungen, mit möglichst kleinen SEARCH-Blöcken. Wenn nichts mehr fehlt, antworte nur: FERTIG';
+}
+
+// Requests edit blocks in as many parts as needed: complete blocks of a truncated or looping answer are kept and the
+// AI continues with the missing changes only. Stops when a continuation brings no new change.
+async function generateEditsChunked(session,label,prompt,options){
+  var edits=[],warnings=[],outputs=[],summary='',noChanges=false,noChangesReason='',idle=0;
+  var current=prompt;
+  for(var part=1;part<=MAX_CONTINUATION_PARTS;part++){
+    var text,stop=null;
+    try{
+      text=(await ai(session,label+(part>1?' · Fortsetzung '+(part-1):''),current,options)).text;
+    }catch(error){
+      if(!(isTruncated(error)||error.code==='AI_LOOP')||!error.partial)throw error;
+      text=error.partial;stop=error.code==='AI_LOOP'?'loop':'length';
+    }
+    outputs.push(text);
+    var parsed=parseEditBlocks(text);
+    if(!summary)summary=parsed.summary;
+    if(part===1){noChanges=parsed.noChanges;noChangesReason=parsed.noChangesReason;}
+    parsed.warnings.forEach(function(warning){if(!(stop&&/Unvollständiger Block/.test(warning)))warnings.push(warning);});
+    var added=mergeEdits(edits,parsed.edits,warnings);
+    if(!stop||/^\s*FERTIG\s*$/m.test(text))break;
+    idle=added?0:idle+1;
+    if(idle>=2){warnings.push('Fortsetzungen ohne neue Änderungen – Antwort wird mit '+edits.length+' Änderung(en) abgeschlossen.');break;}
+    if(part===MAX_CONTINUATION_PARTS){warnings.push('Maximale Anzahl von '+MAX_CONTINUATION_PARTS+' Antwortteilen erreicht.');break;}
+    log(session,'warn',label,(stop==='loop'?'Antwort wiederholte sich':'Antwort erreichte das Ausgabelimit')+' – '+added+' vollständige Änderung(en) übernommen, Teil '+(part+1)+' wird angefordert.');
+    current=continuationPrompt(prompt,edits,stop);
+  }
+  return {edits:edits,warnings:warnings,summary:summary,noChanges:noChanges&&!edits.length,noChangesReason:noChangesReason,
+    output:outputs.join('\n\n--- Fortsetzung ---\n\n'),parts:outputs.length};
+}
+
+function fileBlockLength(file){return file.content.length+file.path.length+60;}
+
+// Splits a step into parts whose file contents fit the prompt budget; each part edits only its own files.
+function planStepParts(session,step,context,budget,repair){
+  var empty={files:[],missing:context.missing,snippets:[],snippetsText:'',filesText:''};
+  var base=(repair?buildRepairPrompt(session,step,empty,repair.problem,repair.output):buildStepPrompt(session,step,empty)).length+600;
+  var available=Math.floor(budget.promptChars-base);
+  if(available<3000)throw contextLimitError('Das Kontextfenster ('+budget.contextTokens+' Tokens) ist für diesen Schritt zu klein. Bitte unter „KI-Budget“ vergrößern.');
+  var files=context.files.map(function(file){
+    if(fileBlockLength(file)<=available)return file;
+    var keep=Math.max(1000,available-file.path.length-200);
+    return Object.assign({},file,{content:file.content.slice(0,keep),truncated:true});
+  });
+  var groups=[],current=[],used=0;
+  files.forEach(function(file){
+    var size=fileBlockLength(file);
+    if(current.length&&used+size>available){groups.push(current);current=[];used=0;}
+    current.push(file);used+=size;
+  });
+  if(current.length||!groups.length)groups.push(current);
+  var snippetsFit=context.snippetsText&&(groups.length===1&&used+context.snippetsText.length<=available);
+  return groups.map(function(group,index){
+    var others=files.filter(function(file){return group.indexOf(file)===-1;}).map(function(file){return file.path;});
+    return {files:group,filesText:filesBlock(group),missing:index===groups.length-1?context.missing:[],
+      snippets:snippetsFit?context.snippets:[],snippetsText:snippetsFit?context.snippetsText:'',
+      part:index+1,parts:groups.length,otherFiles:others};
+  });
+}
+
+async function generateStepEdits(session,step,context,label,repair,temperature){
+  var shrink=1,lastError=null;
+  for(var round=0;round<3;round++){
+    var budget=aiBudget(session,session.settings.maxOutputTokens);
+    budget.promptChars=Math.floor(budget.promptChars*shrink);
+    try{
+      var parts=planStepParts(session,step,context,budget,repair);
+      if(parts.length>1)log(session,'info',label,'Dateien passen nicht in ein Kontextfenster – der Schritt wird in '+parts.length+' Teilen generiert: '
+        +parts.map(function(part){return part.files.map(function(file){return file.path;}).join(', ')||'neue Dateien';}).join(' | '));
+      var merged={edits:[],warnings:[],summary:'',noChanges:true,noChangesReason:'',outputs:[]};
+      for(var index=0;index<parts.length;index++){
+        var part=parts[index];
+        var prompt=repair?buildRepairPrompt(session,step,part,repair.problem,repair.output):buildStepPrompt(session,step,part);
+        var result=await generateEditsChunked(session,label+(parts.length>1?' · Teil '+part.part+'/'+parts.length:''),prompt,
+          {maxTokens:budget.outputTokens,temperature:temperature,promptChars:budget.promptChars});
+        mergeEdits(merged.edits,result.edits,merged.warnings);
+        merged.warnings=merged.warnings.concat(result.warnings);
+        merged.summary=merged.summary||result.summary;
+        if(!result.noChanges)merged.noChanges=false;
+        merged.noChangesReason=merged.noChangesReason||result.noChangesReason;
+        merged.outputs.push(result.output);
+      }
+      merged.noChanges=merged.noChanges&&!merged.edits.length;
+      merged.output=merged.outputs.join('\n\n=== Nächster Teil ===\n\n');
+      return merged;
+    }catch(error){
+      if(!isContextError(error)||round===2)throw error;
+      lastError=error;shrink*=0.6;
+      log(session,'warn',label,'Kontextfenster überschritten ('+error.message+') – neuer Versuch mit '+Math.round(shrink*100)+' % des Kontextbudgets.');
+    }
+  }
+  throw lastError;
 }
 
 /* ---------- runners & AI calls ---------- */
@@ -786,30 +990,67 @@ async function ai(session,purpose,prompt,options){
   checkAbort(session);
   var runner=runners[session.id];
   var started=Date.now();
-  log(session,'ai',purpose,'KI-Anfrage an '+providerLabel()+': '+formatChars(prompt.length)+' Prompt (~'+estimateTokens(prompt).toLocaleString('de-DE')+' Tokens), max. '+(opts.maxTokens||session.settings.maxOutputTokens)+' Ausgabe-Tokens.');
+  var budget=aiBudget(session,opts.maxTokens);
+  var fitted=fitPromptToBudget(prompt,Math.min(budget.promptChars,opts.promptChars||Infinity));
+  if(fitted.trimmed)log(session,'warn',purpose,'Prompt an das Kontextfenster angepasst: '+formatChars(fitted.trimmed)+' aus den längsten Abschnitten gekürzt.');
+  prompt=fitted.prompt;
+  log(session,'ai',purpose,'KI-Anfrage an '+providerLabel()+': '+formatChars(prompt.length)+' Prompt (~'+Math.ceil(prompt.length/CHARS_PER_TOKEN).toLocaleString('de-DE')+' Tokens), max. '+budget.outputTokens+' Ausgabe-Tokens, Kontextfenster '+budget.contextTokens+'.');
   log(session,'debug',purpose,'Vollständiger Prompt',prompt);
   session.live={purpose:purpose,text:'',startedAt:started,chars:0};
   renderLive(session);
-  var result=await window.LocalOllama.generate(AI_PATH,{
-    devPrompt:prompt,
-    maxTokens:opts.maxTokens||session.settings.maxOutputTokens,
-    contextTokens:session.settings.contextTokens,
-    temperature:opts.temperature===undefined?0.2:opts.temperature
-  },{
-    signal:runner&&runner.controller?runner.controller.signal:undefined,
-    onProgress:function(text){
-      if(!session.live)return;
-      session.live.text=text;session.live.chars=text.length;
-      scheduleLive(session);
-    }
-  });
+  // A per-call controller lets loop detection cancel only this request; stopping the runner cancels it as well.
+  var call=typeof AbortController!=='undefined'?new AbortController():null;
+  var runnerSignal=runner&&runner.controller?runner.controller.signal:null;
+  if(call&&runnerSignal){
+    if(runnerSignal.aborted)call.abort();
+    else runnerSignal.addEventListener('abort',function(){call.abort();},{once:true});
+  }
+  var loop=null,checkedAt=0;
+  var result;
+  try{
+    result=await window.LocalOllama.generate(AI_PATH,{
+      devPrompt:prompt,
+      maxTokens:budget.outputTokens,
+      contextTokens:budget.contextTokens,
+      temperature:opts.temperature===undefined?0.2:opts.temperature
+    },{
+      signal:call?call.signal:undefined,
+      onProgress:function(text){
+        if(!session.live)return;
+        session.live.text=text;session.live.chars=text.length;
+        scheduleLive(session);
+        if(!loop&&text.length-checkedAt>=400){
+          checkedAt=text.length;
+          loop=detectRepetition(text);
+          if(loop&&call){
+            log(session,'warn',purpose,'Wiederholungsschleife erkannt ('+loop.reason+') – Anfrage wird abgebrochen, vollständige Inhalte davor bleiben erhalten.');
+            call.abort();
+          }
+        }
+      }
+    });
+  }catch(error){
+    if(loop&&!(runnerSignal&&runnerSignal.aborted))throw loopFailure(loop);
+    if(isTruncated(error))error.partial=session.live&&session.live.text||'';
+    if(isContextError(error)&&!error.code)error.code='AI_CONTEXT_LIMIT';
+    throw error;
+  }
   var text=String(result&&result.text||'');
+  // The stream may finish before the abort lands; a looping answer is still not accepted as a whole.
+  if(!loop&&text.length>=400)loop=detectRepetition(text);
+  if(loop){if(session.live)session.live.done=true;throw loopFailure(loop);}
   if(session.live){session.live.text=text;session.live.done=true;}
   renderLive(session);
   log(session,'ai',purpose,'KI-Antwort erhalten: '+formatChars(text.length)+' in '+formatDuration(Date.now()-started)+(result&&result.model?' · Modell '+result.model:'')+'.');
   log(session,'debug',purpose,'Vollständige KI-Antwort',text);
   if(!text.trim())throw new Error('Die KI hat eine leere Antwort geliefert.');
   return {text:text,model:result&&result.model||''};
+}
+
+function loopFailure(loop){
+  var error=new Error('Die KI-Antwort hat sich wiederholt ('+loop.reason+').');
+  error.code='AI_LOOP';error.partial=loop.clean;
+  return error;
 }
 
 function isTruncated(error){return !!error&&(error.code==='AI_OUTPUT_TRUNCATED'||/abgeschnitten/i.test(String(error.message||'')));}
@@ -825,10 +1066,10 @@ async function aiJson(session,purpose,prompt,options){
     }catch(error){
       if(isAbort(error)||attempt>=2)throw error;
       opts.temperature=0;
-      if(isTruncated(error)){
+      if(isTruncated(error)||error.code==='AI_LOOP'){
         opts.maxTokens=Math.min(16384,Math.round((opts.maxTokens||session.settings.maxOutputTokens)*2));
         suffix='\n\nWICHTIG: Antworte kompakt (kurze Sätze, keine Wiederholungen, keine Gedankengänge) und ausschließlich mit EINEM vollständigen JSON-Objekt.';
-        log(session,'warn',purpose,'Antwort wurde abgeschnitten – neuer Versuch mit '+opts.maxTokens+' Ausgabe-Tokens und kompakter Formatvorgabe.');
+        log(session,'warn',purpose,(error.code==='AI_LOOP'?'Antwort wiederholte sich':'Antwort wurde abgeschnitten')+' – neuer Versuch mit '+opts.maxTokens+' Ausgabe-Tokens und kompakter Formatvorgabe.');
       }else if(/JSON/.test(String(error.message||''))){
         suffix='\n\nWICHTIG: Deine vorige Antwort war kein gültiges JSON. Gib ausschließlich EIN vollständiges, syntaktisch gültiges JSON-Objekt aus – ohne Code-Fences, ohne Text davor oder danach.';
         log(session,'warn',purpose,'Antwort war kein gültiges JSON ('+error.message+') – neuer Versuch mit strikter Formatvorgabe.');
@@ -1094,7 +1335,8 @@ async function loadStepContext(session,step,extraPaths){
   step.files.concat(extraPaths||[]).forEach(function(path){if(path&&paths.indexOf(path)===-1)paths.push(path);});
   var loaded=[],missing=[],used=0,snippets=[];
   if(paths.length){
-    var perFile=Math.max(3000,Math.min(60000,Math.floor(filesBudget*0.85/paths.length)));
+    // Files are read up to the context budget; planStepParts splits the step when they do not fit together.
+    var perFile=Math.max(3000,Math.min(60000,Math.floor(aiBudget(session).promptChars*0.8)));
     var data=await api('POST','/api/dev/files',{sessionId:session.id,paths:paths.slice(0,30),maxChars:perFile});
     (data.files||[]).forEach(function(file){
       if(file.exists){loaded.push(file);used+=file.content.length;}
@@ -1150,25 +1392,26 @@ async function executeStep(session,step){
     var context=await loadStepContext(session,step);
     setStepPhase(session,step,'context','done',context.files.length+' Dateien, '+context.snippets.length+' Fundstellen');
     var attempt=0,maxRepair=Math.max(0,Number(session.settings.maxRepairAttempts)||0),problem='',output='';
+    var previousSignature='',repeats=0,temperature=0.2;
     for(;;){
       checkAbort(session);
       setStepPhase(session,step,'generate','active',attempt?'Korrekturversuch '+attempt+'/'+maxRepair:'Code wird generiert …');
-      var prompt=attempt?buildRepairPrompt(session,step,context,problem,output):buildStepPrompt(session,step,context);
-      var response;
-      try{
-        response=await ai(session,label+(attempt?' · Korrektur '+attempt:''),prompt,{maxTokens:session.settings.maxOutputTokens});
-      }catch(aiError){
-        if(!isTruncated(aiError)||attempt>=maxRepair)throw aiError;
-        problem='Deine vorige Antwort wurde wegen des Ausgabelimits abgeschnitten. Gib nur die nötigen SEARCH/REPLACE-Blöcke mit minimalem Kontext aus, ohne Erklärungen.';
-        setStepPhase(session,step,'generate','error','Antwort abgeschnitten');
-        attempt++;
-        log(session,'warn',label,'KI-Antwort abgeschnitten – Korrekturversuch '+attempt+'/'+maxRepair+' mit kompakter Ausgabe.');
+      var parsed=await generateStepEdits(session,step,context,label+(attempt?' · Korrektur '+attempt:''),attempt?{problem:problem,output:output}:null,temperature);
+      output=parsed.output;
+      step.output=clip(output,30000);
+      parsed.warnings.forEach(function(warning){log(session,'warn',label,warning);});
+      // The same answer as in the failed attempt would fail again: vary the generation and stop on a second repeat.
+      var signature=JSON.stringify(parsed.edits.map(editIdentity).sort());
+      if(attempt&&signature===previousSignature&&parsed.edits.length){
+        repeats++;
+        if(repeats>=2||attempt>=maxRepair)throw new Error('Die KI liefert wiederholt dieselben fehlerhaften Änderungen.');
+        temperature=0.5;attempt++;
+        problem+='\n\nACHTUNG: Deine letzte Antwort war identisch mit der fehlgeschlagenen. Liefere eine andere, korrigierte Lösung.';
+        setStepPhase(session,step,'generate','error','Identische Antwort');
+        log(session,'warn',label,'Die KI hat dieselben fehlerhaften Änderungen erneut geliefert – sie werden nicht erneut angewendet; Korrekturversuch '+attempt+'/'+maxRepair+' mit mehr Variation.');
         continue;
       }
-      output=response.text;
-      step.output=clip(output,30000);
-      var parsed=parseEditBlocks(output);
-      parsed.warnings.forEach(function(warning){log(session,'warn',label,warning);});
+      previousSignature=signature;
       if(!parsed.edits.length){
         if(parsed.noChanges){
           step.status='skipped';step.summary='Keine Änderungen nötig'+(parsed.noChangesReason?': '+parsed.noChangesReason:'.');
@@ -1886,8 +2129,8 @@ async function runVerificationRound(session){
       try{
         analysisText=(await ai(session,'Prüfauswertung',buildAnalysisFindingsPrompt(session,round,codeText),{maxTokens:session.settings.maxOutputTokens})).text;
       }catch(aiError){
-        if(!isTruncated(aiError)||!session.live||!session.live.text)throw aiError;
-        analysisText=session.live.text;truncated=true;
+        if(!(isTruncated(aiError)||aiError.code==='AI_LOOP')||!(aiError.partial||session.live&&session.live.text))throw aiError;
+        analysisText=aiError.partial||session.live.text;truncated=true;
       }
       var parsed=parseFindings(analysisText);
       if(truncated){
@@ -3644,7 +3887,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,ensureVerification:ensureVerification,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,ensureVerification:ensureVerification,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

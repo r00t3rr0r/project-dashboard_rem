@@ -381,3 +381,89 @@ test('a verification round runs AI tests on the isolated server and approved fix
   assert.ok(calls.some(call=>call.url==='/api/dev/runtime/stop'));
   assert.equal(session.execution.commits.length,1);
 });
+
+test('repetition detection catches looping output but not ordinary code',()=>{
+  const {api}=load();
+  const head='DATEI: a.js\n<<<<<<< SEARCH\nconst a = 1;\n=======\nconst a = 2;\n>>>>>>> REPLACE\n';
+  const line=api.detectRepetition(head+'console.log("wiederholt sich");\n'.repeat(12)+'cons');
+  assert.match(line.reason,/Zeile 12-mal/);
+  assert.equal(line.clean,head+'console.log("wiederholt sich");\n');
+  const unit='if (value) {\n  doSomethingImportant(value, other, third);\n}\n';
+  const block=api.detectRepetition(head+unit.repeat(8));
+  assert.match(block.reason,/Block aus 3 Zeilen 8-mal/);
+  assert.equal(block.clean,head+unit);
+  const code=['function a() {','  return 1;','}','','function b() {','  return 2;','}',''].join('\n').repeat(1)+Array.from({length:40},(_,i)=>'  const value'+i+' = compute('+i+');\n  }\n').join('');
+  assert.equal(api.detectRepetition(head+code+'x'),null);
+});
+
+test('prompts are fitted to the context window, keeping the final instructions',()=>{
+  const {api}=load();
+  const prompt='Intro\n## Wissen\n'+'w'.repeat(5000)+'\n## Code\n'+'c'.repeat(2000)+'\n## Ausgabeformat\nREGELN';
+  const fitted=api.fitPromptToBudget(prompt,4000);
+  assert.ok(fitted.prompt.length<=4000);
+  assert.ok(fitted.trimmed>0);
+  assert.match(fitted.prompt,/## Ausgabeformat\nREGELN$/);
+  assert.match(fitted.prompt,/## Wissen\nw+\n\[… \d+ Zeichen aus Platzgründen gekürzt …\]/);
+  assert.throws(()=>api.fitPromptToBudget('## A\n'+'x'.repeat(100)+'\n## B\n'+'y'.repeat(5000),1000),error=>error.code==='AI_CONTEXT_LIMIT');
+  const session=api.createSession({id:'p1',title:'S',github:{owner:'a',repo:'b'}});
+  Object.assign(session.settings,{contextTokens:8192,maxOutputTokens:16000});
+  const budget=api.aiBudget(session);
+  assert.equal(budget.outputTokens,3686);
+  assert.equal(budget.promptChars,(8192-3686-768)*3);
+});
+
+test('truncated and looping answers are continued in chunks without duplicate edits',async()=>{
+  const prompts=[];
+  const block=(file,from,to)=>'DATEI: '+file+'\n<<<<<<< SEARCH\n'+from+'\n=======\n'+to+'\n>>>>>>> REPLACE\n';
+  const answers=[
+    {partial:'ZUSAMMENFASSUNG: drei Dateien\n'+block('a.js','a1','a2')+'DATEI: b.js\n<<<<<<< SEARCH\nb1',code:'AI_OUTPUT_TRUNCATED'},
+    {loop:block('b.js','b1','b2')+'// wiederholt diese Zeile endlos\n'.repeat(14)},
+    {text:block('a.js','a1','a2')+block('c.js','c1','c2')}
+  ];
+  const {api}=load({LocalOllama:{generate:async(_path,payload,options)=>{
+    prompts.push(payload.devPrompt);
+    const answer=answers[prompts.length-1];
+    if(answer.code){options.onProgress(answer.partial);const error=new Error('Die KI-Antwort wurde abgeschnitten.');error.code=answer.code;throw error;}
+    if(answer.loop){
+      let text='';
+      for(const part of answer.loop.match(/[\s\S]{1,200}/g)){text+=part;options.onProgress(text);if(options.signal.aborted)break;}
+      assert.ok(options.signal.aborted,'Schleife wurde nicht abgebrochen');
+      const error=new Error('aborted');error.name='AbortError';throw error;
+    }
+    options.onProgress(answer.text);
+    return {text:answer.text,model:'m'};
+  }}});
+  const session=api.createSession({id:'p1',title:'S',github:{owner:'a',repo:'b'}});
+  api.sessions[session.id]=session;
+  const result=await api.generateEditsChunked(session,'Schritt 1/1','BASIS-PROMPT',{});
+  assert.deepEqual(Array.from(result.edits,edit=>edit.path),['a.js','b.js','c.js']);
+  assert.equal(result.summary,'drei Dateien');
+  assert.equal(result.parts,3);
+  assert.match(prompts[1],/abgeschnitten\. Diese Änderungen sind bereits vollständig übernommen – NICHT wiederholen:\n- Ersetzen a\.js \(SEARCH beginnt mit: a1\)/);
+  assert.match(prompts[2],/hat sich wiederholt[\s\S]*- Ersetzen b\.js/);
+  assert.ok(session.log.some(entry=>/Wiederholungsschleife erkannt/.test(entry.msg)));
+  assert.ok(!result.warnings.some(warning=>/Doppelte/.test(warning)));
+});
+
+test('steps whose files exceed the context are split into parts that each edit only their own files',()=>{
+  const {api}=load();
+  const session=api.createSession({id:'p1',title:'S',github:{owner:'a',repo:'b'}});
+  Object.assign(session,{request:'r'});
+  Object.assign(session.settings,{contextTokens:8192,maxOutputTokens:2000,knowledgeChars:2000});
+  session.analysis={knowledgeDigest:''};
+  session.plan=api.normalizePlan({steps:[{title:'Großer Schritt',files:['a.js','b.js','c.js','new.js']}]});
+  const step=session.plan.steps[0];
+  const file=(path,size)=>({path,lines:10,chars:size,content:'x'.repeat(size)});
+  const context={files:[file('a.js',7000),file('b.js',7000),file('c.js',40000)],missing:['new.js'],snippets:[],snippetsText:''};
+  const budget=api.aiBudget(session);
+  const parts=api.planStepParts(session,step,context,budget,null);
+  assert.equal(parts.length,3);
+  assert.deepEqual(Array.from(parts,part=>Array.from(part.files,item=>item.path).join(',')),['a.js','b.js','c.js']);
+  assert.equal(parts[2].files[0].truncated,true);
+  assert.deepEqual(Array.from(parts[2].missing),['new.js']);
+  assert.deepEqual(Array.from(parts[0].missing),[]);
+  assert.deepEqual(Array.from(parts[0].otherFiles),['b.js','c.js']);
+  const prompt=api.buildStepPrompt(session,step,parts[0]);
+  assert.match(prompt,/## Teil 1 von 3 dieses Schritts\nBearbeite in diesem Teil ausschließlich: a\.js\./);
+  parts.forEach(part=>assert.ok(api.buildStepPrompt(session,step,part).length<=budget.promptChars));
+});
