@@ -101,7 +101,7 @@ for(const prFails of [false,true])test('executes a step, repairs a non-applicabl
   const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop',url:'https://github.com/acme/shop'}});
   api.sessions[session.id]=session;
   Object.assign(session,{request:'Wert erhöhen',title:'Wert',status:'planned'});
-  Object.assign(session.settings,{baseBranch:'main',workBranch:'ki/test'});
+  Object.assign(session.settings,{baseBranch:'main',workBranch:'ki/test',verify:false});
   session.analysis={knowledgeDigest:'Wissen',tree:['src/app.js']};
   session.plan=api.normalizePlan({title:'Wert',summary:'s',steps:[{title:'Wert ändern',description:'In `src/app.js` den Wert ändern',files:['src/app.js'],commitMessage:'feat: raise value'}]});
   await api.runExecution(session);
@@ -380,6 +380,50 @@ test('a verification round runs AI tests on the isolated server and approved fix
   assert.equal(calls.find(call=>call.url==='/api/dev/apply').body.edits[0].replace,'if (b === 0) throw new RangeError();\nreturn a / b;');
   assert.ok(calls.some(call=>call.url==='/api/dev/runtime/stop'));
   assert.equal(session.execution.commits.length,1);
+});
+
+test('the verification stage is never skipped and stays usable after completion',async()=>{
+  const calls=[];
+  const fetch=async(url,init)=>{
+    const body=init&&init.body?JSON.parse(init.body):{};
+    calls.push({url,body});
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url==='/api/dev/capabilities')return reply({runtimeEnabled:false,browserAvailable:false,checksEnabled:false});
+    if(url==='/api/dev/workspace')return reply({action:'reused',baseBranch:'main',currentBranch:'ki/x',head:'a',files:[],totalFiles:0});
+    return reply({ok:true});
+  };
+  const {api}=load({fetch,LocalOllama:{generate:async()=>{throw new Error('AI aus');}}});
+  const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'X',title:'X'});
+  Object.assign(session.settings,{baseBranch:'main',workBranch:'ki/x',docsCommit:false,createPullRequest:false,autoPush:false});
+  session.plan=api.normalizePlan({steps:[{title:'a',files:['a.js']}]});
+  session.plan.steps[0].status='done';
+  assert.equal(api.stageReachable(session,'verify'),false);
+  await api.runExecution(session);
+  assert.equal(session.status,'verifying');
+  assert.ok(api.stageReachable(session,'verify'));
+  assert.ok(session.log.some(entry=>/PROJECT_DASHBOARD_DEV_CHECKS/.test(entry.msg)&&entry.level==='warn'));
+
+  const done=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  Object.assign(done,{status:'completed',execution:{commits:[]}});
+  assert.ok(api.stageReachable(done,'verify'));
+});
+
+test('a new verification round reopens a completed or skipped verification',async()=>{
+  const fetch=async(url)=>({ok:true,status:200,json:async()=>url==='/api/dev/capabilities'?{runtimeEnabled:true,browserAvailable:false}:{ok:true}});
+  const {api}=load({fetch,LocalOllama:{generate:async()=>{throw new Error('KI nicht erreichbar');}}});
+  const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'X',title:'X',status:'completed',execution:{commits:[]},analysis:{tree:[]}});
+  session.plan=api.normalizePlan({steps:[{title:'a',files:['a.js']}]});
+  session.verification={finishedAt:'2026-01-01T00:00:00Z',skipped:true};
+  await api.runVerificationRound(session);
+  assert.equal(session.verification.rounds.length,1);
+  assert.equal(session.verification.rounds[0].status,'failed');
+  assert.equal(session.verification.finishedAt,null);
+  assert.equal(session.verification.skipped,false);
+  assert.equal(session.status,'verifying');
 });
 
 test('repetition detection catches looping output but not ordinary code',()=>{

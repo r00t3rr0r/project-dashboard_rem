@@ -52,6 +52,7 @@ die Versionierung folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 - Storage-Server: Behebt das Hängen aller angemeldeten Anfragen (z. B. Login, Daten laden), während die Health-Prüfung weiter antwortet. Ursache war ein Deadlock in SQLite 3.51 (unix-VFS), wenn ein Thread eine Datenbankverbindung öffnet, während ein anderer eine schließt; betroffen waren u. a. die tägliche Sicherung (verwaiste leere `.backup.*.sqlite.tmp`-Dateien). Öffnen und Schließen von Verbindungen werden jetzt prozessweit serialisiert, Abfragen laufen weiter parallel (`storage_server.py`)
+- KI-Entwicklung: Der Schritt „Prüfung“ wird nach der Umsetzung nicht mehr stillschweigend übersprungen, wenn der Server das Ausführen von Projektcode nicht erlaubt; die Sitzung wechselt immer in die Prüfung (mit Hinweis auf `PROJECT_DASHBOARD_DEV_CHECKS=1` und Option „Prüfung überspringen“). Der Stepper-Schritt „Prüfung“ ist nach abgeschlossener Umsetzung jederzeit erreichbar – auch bei bereits abgeschlossenen Sitzungen („Prüfung öffnen“ im Abschluss); neue Prüfrunden („Erneut prüfen“) öffnen eine abgeschlossene oder übersprungene Prüfung wieder (`modules/dev-studio.js`)
 - KI-Entwicklung: Von Tests oder Prüfbefehlen erzeugte Artefakte (`__pycache__`, `*.pyc`, `.pytest_cache`, `node_modules` …) landen nicht mehr in Schritt-Commits; sie werden in der Arbeitskopie lokal über `.git/info/exclude` ausgeschlossen (`dev_workspace.py`)
 
 ### Added

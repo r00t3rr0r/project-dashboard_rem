@@ -213,7 +213,7 @@ async function loadCopilotStatus(force){
 function usesCopilot(session){return session.settings.engine==='copilot';}
 
 async function loadCapabilities(){
-  if(capabilities)return capabilities;
+  if(capabilities&&!capabilities.unavailable)return capabilities;
   try{capabilities=await api('GET','/api/dev/capabilities');}
   catch(_err){capabilities={checksEnabled:false,maxEdits:60,unavailable:true};}
   return capabilities;
@@ -2330,13 +2330,13 @@ async function runExecution(session){
       if(step.status==='failed')break;
     }
     var remaining=steps.filter(function(step){return step.status!=='done'&&step.status!=='skipped';});
-    if(!remaining.length&&!runners[session.id].pauseRequested&&session.settings.verify!==false&&capabilities&&capabilities.runtimeEnabled){
+    if(!remaining.length&&!runners[session.id].pauseRequested&&session.settings.verify!==false){
       session.status='verifying';
       ensureVerification(session);
       log(session,'success','Umsetzung','Alle Schritte umgesetzt – jetzt folgt die Prüfung: Funktionen am isolierten Server testen, Live-Browser beobachten, Befunde freigeben.');
+      if(!capabilities||!capabilities.runtimeEnabled)log(session,'warn','Umsetzung','Das Ausführen von Projektcode ist auf dem Server deaktiviert (PROJECT_DASHBOARD_DEV_CHECKS=1) – Prüfrunden sind erst nach dem Freischalten möglich.');
       toast('KI-Entwicklung „'+session.title+'“: Umsetzung fertig – bitte die Prüfung starten.');
     }else if(!remaining.length&&!runners[session.id].pauseRequested){
-      if(session.settings.verify!==false)log(session,'warn','Umsetzung','Prüfung übersprungen: Das Ausführen von Projektcode ist auf dem Server deaktiviert (PROJECT_DASHBOARD_DEV_CHECKS=1).');
       await finalize(session);
       session.status='completed';
       log(session,'success','Umsetzung','Entwicklung abgeschlossen: '+session.execution.commits.length+' Commits auf '+session.settings.workBranch+'.');
@@ -2701,6 +2701,8 @@ async function runVerificationRound(session){
   var round={id:uid(),n:v.rounds.length+1,startedAt:nowIso(),status:'running',tests:[],browser:null,findings:[],summary:'',
     phases:VERIFY_PHASES.map(function(phase){return {id:phase.id,title:phase.title,icon:phase.icon,status:'pending'};})};
   v.rounds.push(round);
+  // A new round reopens a finished/skipped verification; finishing it runs the (idempotent) completion again.
+  v.finishedAt=null;v.skipped=false;
   session.status='verifying';
   ui.stageView='';
   startRunner(session,'verify');
@@ -3557,12 +3559,17 @@ function renderHeader(session){
     +'</div></header>';
 }
 
+function executionFinished(session){
+  return !!(session.execution&&session.plan&&session.plan.steps.length
+    &&session.plan.steps.every(function(step){return step.status==='done'||step.status==='skipped';}));
+}
+
 function stageReachable(session,stage){
   if(stage==='request')return true;
   if(stage==='analysis')return session.phases.length>0;
   if(stage==='plan')return !!session.plan;
   if(stage==='execution')return !!session.execution;
-  if(stage==='verify')return !!session.verification;
+  if(stage==='verify')return !!session.verification||session.status==='completed'||executionFinished(session);
   return session.status==='completed';
 }
 
@@ -3934,6 +3941,7 @@ function renderVerifyStage(session){
   var round=currentRound(session);
   var running=isRunning(session);
   var verifying=running&&runners[session.id].kind==='verify';
+  if(!capabilities)loadCapabilities().then(function(){render();});
   var caps=capabilities||{};
   var rt=v.runtimeState||{state:'unknown'};
   var stateLabels={running:'läuft',starting:'startet',installing:'installiert',failed:'Fehler',stopped:'gestoppt',unknown:'unbekannt'};
@@ -3961,7 +3969,7 @@ function renderVerifyStage(session){
     +'<label class="ds-field"><span>Browser-Tempo zum Zuschauen</span><select data-ds-field="verify-opt-slowMo">'
     +[[900,'Langsam'],[350,'Normal'],[0,'Schnell']].map(function(item){return '<option value="'+item[0]+'"'+(Number(v.options.slowMo)===item[0]?' selected':'')+'>'+item[1]+'</option>';}).join('')+'</select></label>'
     +'<div class="ds-actions-inline">'+(verifying?'<button type="button" class="btn btn-secondary ds-danger" data-ds-action="verify-stop">'+icon('stop_circle')+'Prüfung stoppen</button>'
-      :'<button type="button" class="btn btn-primary" data-ds-action="verify-start"'+(running||finished||caps.runtimeEnabled===false?' disabled':'')+'>'+icon('play_arrow')+'Prüfung starten (Runde '+(v.rounds.length+1)+')</button>')+'</div>'
+      :'<button type="button" class="btn btn-primary" data-ds-action="verify-start"'+(running||caps.runtimeEnabled===false?' disabled':'')+'>'+icon('play_arrow')+(finished?'Erneut prüfen':'Prüfung starten')+' (Runde '+(v.rounds.length+1)+')</button>')+'</div>'
     +'</section></div>'
     +(round?'<section class="ds-card"><h4>'+icon('fact_check')+'Prüfrunde '+round.n+(round.status==='running'?'':' · '+esc(round.status==='done'?'abgeschlossen':round.status==='stopped'?'gestoppt':'fehlgeschlagen'))+'</h4>'
       +renderPhaseList(round.phases)+(round.error?'<p class="ds-error">'+icon('error')+esc(round.error)+'</p>':'')
@@ -4016,6 +4024,7 @@ function renderDoneStage(session){
     +'<section class="ds-card"><h4>'+icon('sticky_note_2')+'Erkenntnisse & Notizen</h4><textarea rows="4" data-ds-field="notes">'+esc(session.notes)+'</textarea></section>'
     +'<footer class="ds-actions"><button type="button" class="btn btn-secondary" data-ds-action="download-report">'+icon('download')+'Bericht (Markdown)</button>'
     +'<button type="button" class="btn btn-secondary" data-ds-action="stage" data-stage="execution">'+icon('construction')+'Schritte ansehen</button>'
+    +'<button type="button" class="btn btn-secondary" data-ds-action="stage" data-stage="verify">'+icon('bug_report')+'Prüfung öffnen</button>'
     +'<button type="button" class="btn btn-primary" data-ds-action="new">'+icon('add')+'Neue Entwicklung</button></footer>';
 }
 
@@ -4537,7 +4546,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,ensureVerification:ensureVerification,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,ensureVerification:ensureVerification,stageReachable:stageReachable,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

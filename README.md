@@ -398,8 +398,13 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    Netzwerkfehler erscheinen live im Prüfbereich. Ein optionaler Prüfauftrag lenkt die KI, eine Anfrage-Konsole
    erlaubt eigene Requests. Die KI wertet Fehler aus und schlägt Befunde mit Korrekturen vor (Schwere, Beleg,
    bearbeitbarer Code). Freigegebene Korrekturen werden committet und gepusht, der Prüfserver startet neu und eine
-   neue Runde prüft erneut. „Prüfung abschließen“ führt zum Abschluss. Erfordert `PROJECT_DASHBOARD_DEV_CHECKS=1`;
-   der Live-Browser zusätzlich `pip install playwright && playwright install chromium`.
+   neue Runde prüft erneut. „Prüfung abschließen“ führt zum Abschluss. Die Prüfung bleibt nach der Umsetzung
+   jederzeit über den Stepper erreichbar, auch nach dem Abschluss („Erneut prüfen“). Erfordert `PROJECT_DASHBOARD_DEV_CHECKS=1`;
+   der Live-Browser zusätzlich das Python-Paket: `pip install playwright` und
+   `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright python3 -m playwright install --with-deps chromium`
+   (`PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright` auch in `/etc/projekt-dashboard.env`, damit der Dienst-User den
+   Browser findet). Nicht die Ubuntu-CLI `/usr/bin/playwright` (Paket `node-playwright`) verwenden – sie ist
+   veraltet und bricht mit `TypeError: … is not a function` ab.
 6. **Abschluss** – Kennzahlen, Commits, Branch-Vergleich, Pull Request und Entwicklungsprotokoll
    (`docs/ki-entwicklung/<datum>-<titel>.md` im Branch). Zusätzlich vergleicht die KI die umgesetzten Änderungen
    mit dem Projektwissen (Rohdatei und Wissensbereiche) und schlägt je Dokument und Abschnitt vor, Fakten zu
