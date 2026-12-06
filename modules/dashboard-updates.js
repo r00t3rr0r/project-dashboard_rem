@@ -22,7 +22,21 @@ function api(path,options){
   });
 }
 
+function renderFooterTime(){
+  var footer=document.querySelector('.sidebar-footer');
+  if(!footer)return;
+  var el=document.getElementById('sidebar-footer-time');
+  if(!el){
+    el=document.createElement('div');
+    el.className='sidebar-footer-time';
+    el.id='sidebar-footer-time';
+    footer.appendChild(el);
+  }
+  el.textContent=new Date().toLocaleTimeString('de-DE');
+}
+
 function render(update){
+  renderFooterTime();
   var host=document.getElementById('dashboard-updates');
   if(!host)return;
   if(!update){host.hidden=true;host.innerHTML='';return;}
