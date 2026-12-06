@@ -426,7 +426,13 @@ in den Kontext, wird der Schritt in Teile mit eigenen Dateigruppen zerlegt. Der 
 Wiederholungsschleifen geprüft (gleiche Zeile, gleicher Block, gleicher Abschnitt) und bei einer Schleife sofort
 abgebrochen. Abgeschnittene oder abgebrochene Antworten werden in Teilen fortgesetzt: Vollständige Änderungsblöcke
 bleiben erhalten, die Fortsetzung erhält die Liste der bereits gelieferten Änderungen und liefert nur den Rest
-(bis zu 6 Teile, Abbruch ohne Fortschritt). Doppelte Änderungen werden zusammengeführt, identische fehlerhafte
+(bis zu 6 Teile, Abbruch ohne Fortschritt). Abweichende Antwortformate werden toleriert: Code-Fences, Dateipfade ohne „DATEI:“ (z. B. als Überschrift oder
+auf der Folgezeile), andere Markierungswörter (ORIGINAL/UPDATED), fehlende Endmarkierungen am Ende einer
+vollständigen Antwort, Unified-Diffs und Code-Blöcke für neue Dateien. Enthält eine Antwort trotzdem keine
+Änderungsblöcke, überträgt die KI sie zuerst in einem kurzen Formatkorrektur-Aufruf (Temperatur 0) in das
+Änderungsformat; erst danach wird der Schritt neu generiert, dann mit den Formatregeln am Ende des Prompts.
+Leere oder reine <think>-Antworten werden einmal direkt wiederholt.
+Doppelte Änderungen werden zusammengeführt, identische fehlerhafte
 Antworten nicht erneut angewendet. Meldet das Modell eine Kontextüberschreitung, wird der Prompt verkleinert und
 erneut gesendet. Alle Eingriffe stehen im Protokoll.
 

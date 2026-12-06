@@ -331,17 +331,36 @@ function logAsText(session){
 
 /* ---------- AI output parsing ---------- */
 
-var EDIT_HEADER=/^\s*[#>*`_\s]*(NEUE DATEI|NEW FILE|DATEI LÖSCHEN|DATEI LOESCHEN|DELETE FILE|DATEI|FILE)\s*:\s*(.+?)\s*$/i;
-var SEARCH_START=/^\s*<{5,}\s*SEARCH\s*$/i;
-var DIVIDER=/^\s*={5,}\s*$/;
-var REPLACE_END=/^\s*>{5,}\s*REPLACE\s*$/i;
-var CONTENT_START=/^\s*<{5,}\s*CONTENT\s*$/i;
-var CONTENT_END=/^\s*>{5,}\s*END\s*$/i;
+var EDIT_HEADER=/^\s*(?:\d+[.)]\s*)?[#>*`_\s-]*(NEUE DATEI|NEW FILE|DATEI LÖSCHEN|DATEI LOESCHEN|DELETE FILE|DATEI|FILE|PFAD|PATH)\s*[*_`]*\s*:\s*(.*?)\s*$/i;
+// Inside a code block only an unmistakable header closes a block whose end marker the model forgot.
+var STRICT_HEADER=/^(NEUE DATEI|DATEI LÖSCHEN|DATEI):\s*\S+\s*$/;
+var SEARCH_START=/^\s*<{4,}\s*(?:SEARCH|SUCHEN|SUCHE|ORIGINAL|ALT|OLD|FIND)\b[\s:]*(.*?)\s*$/i;
+var DIVIDER=/^\s*={5,}\s*(?:REPLACE|ERSETZEN|UPDATED|NEU|NEW)?\s*$/i;
+var REPLACE_END=/^\s*>{4,}\s*(?:REPLACE|ERSETZEN|UPDATED|NEU|NEW|END|ENDE)?\s*$/i;
+var CONTENT_START=/^\s*<{4,}\s*(?:CONTENT|INHALT)\b.*$/i;
+var CONTENT_END=/^\s*>{4,}\s*(?:END|ENDE|CONTENT|INHALT|REPLACE)?\s*$/i;
+var FENCE=/^\s*(?:```|~~~)/;
 var SUMMARY_LINE=/^\s*[*_]*\s*(?:ZUSAMMENFASSUNG|SUMMARY)\s*[*_]*\s*:\s*(.*)$/i;
 var NO_CHANGES=/^\s*[*_]*\s*(?:KEINE\s+(?:ÄNDERUNGEN|AENDERUNGEN)|NO\s+CHANGES)\b(.*)$/i;
 
 function cleanPath(value){
-  return String(value||'').replace(/[`*"']/g,'').replace(/\s+\(.*\)\s*$/,'').trim().replace(/^\.\//,'');
+  return String(value||'').replace(/[`*"']/g,'').replace(/\s+\(.*\)\s*$/,'').replace(/:\s*$/,'').trim().replace(/^\.\//,'').replace(/^[ab]\/(?=\S+\/)/,'');
+}
+
+function looksLikePath(value){
+  return /^[\w@~+.\-]+(?:\/[\w@~+.\-\[\]]+)*$/.test(value)&&(/\//.test(value)||/\.[A-Za-z0-9]{1,10}$/.test(value)||/^(?:Dockerfile|Makefile|Procfile|LICENSE|README)$/i.test(value));
+}
+
+// A line that consists only of a (decorated) file path, e.g. "### `src/app.js`", "**src/app.js:**" or "1. src/app.js".
+function pathOnlyLine(line){
+  var value=cleanPath(String(line).replace(/^\s*(?:\d+[.)]\s*)?[#>*_\-\s]*/,'').replace(/[*_\s]+$/,''));
+  return value&&looksLikePath(value)?value:'';
+}
+
+function fencePath(line){
+  var match=String(line).match(/^\s*(?:```|~~~)[\w+#.-]*[\s:]+(\S+)\s*$/);
+  var value=match?cleanPath(match[1]):'';
+  return value&&looksLikePath(value)?value:'';
 }
 
 // Models sometimes copy the "   12| " prefixes of the code-search snippets; strip them when every line has one.
@@ -352,51 +371,155 @@ function stripLineNumbers(text){
   return lines.map(function(line){return line.replace(/^\s*\d+\| ?/,'');}).join('\n');
 }
 
-// Parses the SEARCH/REPLACE answer format of the implementation prompt into server edits.
-function parseEditBlocks(text){
+// Drops code fences that models put directly inside a SEARCH/REPLACE/CONTENT section.
+function blockText(lines){
+  var copy=lines.slice();
+  if(copy.length&&FENCE.test(copy[0]))copy.shift();
+  if(copy.length&&FENCE.test(copy[copy.length-1]))copy.pop();
+  return stripLineNumbers(copy.join('\n'));
+}
+
+// Fallback for answers given as unified diff ("--- a/x", "+++ b/x", "@@ … @@"): each hunk becomes a SEARCH/REPLACE edit.
+function parseUnifiedDiff(lines,defaultPath,warnings){
+  var edits=[],path=defaultPath||'',fromNull=false,toNull=false,index=0;
+  function hunk(header){
+    var counts=header.match(/^@@\s*-\d+(?:,(\d+))?\s+\+\d+(?:,(\d+))?\s*@@/);
+    var oldLeft=counts?(counts[1]===undefined?1:Number(counts[1])):Infinity,newLeft=counts?(counts[2]===undefined?1:Number(counts[2])):Infinity;
+    var search=[],replace=[];
+    for(index++;index<lines.length&&(oldLeft>0||newLeft>0);index++){
+      var line=lines[index];
+      if(/^@@/.test(line)||/^(?:---|\+\+\+) /.test(line)||FENCE.test(line))break;
+      if(/^\\ /.test(line))continue;
+      var mark=line.charAt(0),body=line.slice(1);
+      if(line==='')mark=' ',body='';
+      if(mark===' '){search.push(body);replace.push(body);oldLeft--;newLeft--;}
+      else if(mark==='-'){search.push(body);oldLeft--;}
+      else if(mark==='+'){replace.push(body);newLeft--;}
+      else break;
+    }
+    index--;
+    if(!path){warnings.push('Diff-Abschnitt ohne Dateipfad wurde ignoriert.');return;}
+    if(fromNull){edits.push({op:'write',path:path,content:replace.join('\n')+'\n'});return;}
+    if(toNull){edits.push({op:'delete',path:path});return;}
+    while(search.length&&replace.length&&search[search.length-1]===''&&replace[replace.length-1]===''){search.pop();replace.pop();}
+    if(!search.join('').trim()){warnings.push('Diff-Abschnitt für '+path+' ohne Kontextzeilen wurde ignoriert.');return;}
+    edits.push({op:'replace',path:path,search:search.join('\n'),replace:replace.join('\n')});
+  }
+  for(;index<lines.length;index++){
+    var line=lines[index],match;
+    if((match=line.match(/^---\s+(\S+)/))&&index+1<lines.length&&/^\+\+\+\s+/.test(lines[index+1])){
+      var from=cleanPath(match[1]),to=cleanPath(lines[index+1].replace(/^\+\+\+\s+/,'').split(/\t/)[0]);
+      fromNull=from==='/dev/null';toNull=to==='/dev/null';
+      path=toNull?from:to;index++;
+    }else if((match=line.match(/^diff --git a\/(\S+) b\/(\S+)/))){path=match[2];fromNull=toNull=false;}
+    else if(/^@@/.test(line))hunk(line);
+  }
+  return edits;
+}
+
+// Parses the SEARCH/REPLACE answer format of the implementation prompt into server edits. Common deviations of
+// smaller models are accepted as well: code fences, paths without "DATEI:", other marker words, missing end
+// markers at the end of a complete answer, unified diffs and fenced contents of new files.
+// options.complete: the answer ended normally (an open block at the end was just not closed).
+// options.newFiles: paths that do not exist yet; a fenced block under such a path becomes the new file.
+function parseEditBlocks(text,options){
+  var opts=options||{};
+  var newFiles=(opts.newFiles||[]).map(cleanPath);
   var lines=stripThink(text).replace(/\r\n/g,'\n').split('\n');
-  var result={summary:'',edits:[],warnings:[],noChanges:false,noChangesReason:''};
-  var current=null,mode=null,buffer=[],search='';
-  lines.forEach(function(line){
-    if(mode==='search'){
-      if(DIVIDER.test(line)){search=buffer.join('\n');buffer=[];mode='replace';}
-      else buffer.push(line);
-      return;
-    }
-    if(mode==='replace'){
-      if(REPLACE_END.test(line)){result.edits.push({op:'replace',path:current.path,search:stripLineNumbers(search),replace:stripLineNumbers(buffer.join('\n'))});buffer=[];mode=null;}
-      else buffer.push(line);
-      return;
-    }
-    if(mode==='content'){
-      if(CONTENT_END.test(line)){result.edits.push({op:'write',path:current.path,content:stripLineNumbers(buffer.join('\n'))+'\n'});buffer=[];mode=null;}
-      else buffer.push(line);
-      return;
+  var result={summary:'',edits:[],warnings:[],noChanges:false,noChangesReason:'',recovered:[]};
+  var current=null,pending='',mode=null,buffer=[],search='';
+  function recovered(note){if(result.recovered.indexOf(note)===-1)result.recovered.push(note);}
+  function target(){
+    if(pending){current={path:pending,isNew:newFiles.indexOf(pending)!==-1};pending='';}
+    return current;
+  }
+  function closeBlock(implicit){
+    if(mode==='search'){result.warnings.push('SEARCH-Block ohne Trennlinie (=======) für '+(current&&current.path||'unbekannte Datei')+' wurde verworfen.');}
+    else if(mode==='replace'){
+      var searchText=blockText(search.split('\n'));
+      if(!searchText.trim()&&current&&current.isNew)result.edits.push({op:'write',path:current.path,content:blockText(buffer)+'\n'});
+      else result.edits.push({op:'replace',path:current.path,search:searchText,replace:blockText(buffer)});
+    }else if(mode==='content')result.edits.push({op:'write',path:current.path,content:blockText(buffer)+'\n'});
+    if(implicit&&mode!=='search')recovered('fehlende Endmarkierung ergänzt');
+    buffer=[];mode=null;
+  }
+  for(var index=0;index<lines.length;index++){
+    var line=lines[index],match;
+    if(mode){
+      var strict=STRICT_HEADER.test(line)||SEARCH_START.test(line)&&mode!=='search';
+      if(mode==='search'){
+        if(DIVIDER.test(line)){search=buffer.join('\n');buffer=[];mode='replace';continue;}
+        if(!STRICT_HEADER.test(line)){buffer.push(line);continue;}
+      }else if(mode==='replace'){
+        if(REPLACE_END.test(line)){closeBlock(false);continue;}
+        if(!strict){buffer.push(line);continue;}
+      }else if(mode==='content'){
+        if(CONTENT_END.test(line)){closeBlock(false);continue;}
+        if(!strict){buffer.push(line);continue;}
+      }
+      closeBlock(true);
     }
     var header=line.match(EDIT_HEADER);
     if(header){
       var kind=header[1].toUpperCase(),path=cleanPath(header[2]);
-      if(/LÖSCHEN|LOESCHEN|DELETE/.test(kind)){result.edits.push({op:'delete',path:path});current=null;}
-      else current={path:path,isNew:/NEU|NEW/.test(kind)};
-      return;
+      if(path&&!looksLikePath(path)&&/\s/.test(path))path='';
+      pending='';
+      if(/LÖSCHEN|LOESCHEN|DELETE/.test(kind)){if(path)result.edits.push({op:'delete',path:path});current=null;}
+      else current={path:path,isNew:/NEU|NEW/.test(kind)||newFiles.indexOf(path)!==-1};
+      continue;
     }
-    if(SEARCH_START.test(line)){
-      if(!current){result.warnings.push('SEARCH-Block ohne vorherige DATEI-Zeile wurde ignoriert.');mode='search';current={path:''};}
-      else mode='search';
-      buffer=[];
-      return;
+    if((match=line.match(SEARCH_START))){
+      var inline=cleanPath(match[1]);
+      if(inline&&looksLikePath(inline))pending=inline;
+      target();
+      if(!current||!current.path){result.warnings.push('SEARCH-Block ohne Dateiangabe wurde ignoriert.');current={path:''};}
+      mode='search';buffer=[];
+      continue;
     }
     if(CONTENT_START.test(line)){
-      if(!current)result.warnings.push('CONTENT-Block ohne NEUE DATEI-Zeile wurde ignoriert.');
-      mode='content';buffer=[];current=current||{path:''};
-      return;
+      target();
+      if(!current||!current.path){result.warnings.push('CONTENT-Block ohne NEUE DATEI-Zeile wurde ignoriert.');current={path:''};}
+      mode='content';buffer=[];
+      continue;
+    }
+    if(FENCE.test(line)){
+      var close=index+1;
+      while(close<lines.length&&!FENCE.test(lines[close]))close++;
+      var inner=lines.slice(index+1,close);
+      var hasBlocks=inner.some(function(item){return SEARCH_START.test(item)||CONTENT_START.test(item)||EDIT_HEADER.test(item);});
+      if(hasBlocks)continue;
+      var infoPath=fencePath(line);
+      if(infoPath)pending=infoPath;
+      var file=pending||(current&&current.path)||'';
+      var isNew=file&&(newFiles.indexOf(file)!==-1||(!pending&&current&&current.isNew));
+      if(isNew&&inner.join('').trim()&&!inner.some(function(item){return /^@@/.test(item);})&&close<lines.length){
+        target();
+        result.edits.push({op:'write',path:file,content:stripLineNumbers(inner.join('\n'))+'\n'});
+        recovered('Code-Block als neue Datei übernommen');
+      }
+      index=Math.min(close,lines.length-1);
+      continue;
+    }
+    var only=pathOnlyLine(line);
+    if(only){
+      // "DATEI:" with the path on the next line, otherwise the path announces the following block.
+      if(current&&!current.path){current.path=only;current.isNew=current.isNew||newFiles.indexOf(only)!==-1;}
+      else pending=only;
+      continue;
     }
     var summary=line.match(SUMMARY_LINE);
-    if(summary&&!result.summary){result.summary=summary[1].trim();return;}
+    if(summary&&!result.summary){result.summary=summary[1].trim();continue;}
     var none=line.match(NO_CHANGES);
     if(none){result.noChanges=true;result.noChangesReason=none[1].replace(/^[\s:–-]+/,'').trim();}
-  });
-  if(mode)result.warnings.push('Unvollständiger Block'+(current&&current.path?' für '+current.path:'')+' (Antwort abgeschnitten?).');
+  }
+  if(mode){
+    if(opts.complete&&mode!=='search')closeBlock(true);
+    else result.warnings.push('Unvollständiger Block'+(current&&current.path?' für '+current.path:'')+' (Antwort abgeschnitten?).');
+  }
+  if(!result.edits.length){
+    var diffEdits=parseUnifiedDiff(lines,pending||(current&&current.path)||'',result.warnings);
+    if(diffEdits.length){result.edits=diffEdits;recovered('Unified-Diff umgewandelt');}
+  }
   result.edits=result.edits.filter(function(edit){
     if(edit.path)return true;
     result.warnings.push('Änderung ohne Dateipfad wurde verworfen.');
@@ -676,7 +799,23 @@ var EDIT_FORMAT_RULES=[
   '- Setze nur den aktuellen Schritt um; spätere Schritte des Plans folgen separat.',
   '- Zeilen mit *** sind maskierte Geheimnisse: nicht verändern und nicht in SEARCH verwenden.',
   '- Keine Code-Fences (```) um die Blöcke und keine Erklärungen außerhalb des Formats.',
-  '- Wenn nichts zu ändern ist, antworte nur: KEINE ÄNDERUNGEN – <Begründung>'
+  '- Gib den Code NICHT als Markdown, Diff oder vollständige Datei aus, sondern ausschließlich als Blöcke wie oben.',
+  '- Wenn nichts zu ändern ist, antworte nur: KEINE ÄNDERUNGEN – <Begründung>',
+  '',
+  'Beispiel einer korrekten Antwort (nur zur Form, Inhalt nicht übernehmen):',
+  'ZUSAMMENFASSUNG: Begrüßung mit Ausrufezeichen',
+  'DATEI: src/beispiel.js',
+  '<<<<<<< SEARCH',
+  'function greet(name) {',
+  "  return 'Hallo ' + name;",
+  '}',
+  '=======',
+  'function greet(name) {',
+  "  return 'Hallo ' + name + '!';",
+  '}',
+  '>>>>>>> REPLACE',
+  '',
+  'Beginne deine Antwort direkt mit "ZUSAMMENFASSUNG:".'
 ].join('\n');
 
 function buildStepPrompt(session,step,context){
@@ -705,13 +844,35 @@ function buildStepPrompt(session,step,context){
   ].filter(function(line){return line!=='';}).join('\n');
 }
 
+// The format rules stay at the very end: small models follow the last instructions most reliably.
+function withoutFormatRules(prompt){
+  return prompt.slice(-EDIT_FORMAT_RULES.length)===EDIT_FORMAT_RULES?prompt.slice(0,-EDIT_FORMAT_RULES.length).replace(/\n+$/,''):prompt;
+}
+
 function buildRepairPrompt(session,step,context,problem,previousOutput){
   return [
-    buildStepPrompt(session,step,context),
+    withoutFormatRules(buildStepPrompt(session,step,context)),
     '','## Problem beim letzten Versuch',problem,
     '','## Deine vorige Antwort (gekürzt)',clip(previousOutput,6000),
-    '','Korrigiere die Antwort. Die Dateiinhalte oben zeigen den aktuellen Stand. Gib ALLE Änderungen dieses Schritts erneut vollständig im Ausgabeformat aus.'
+    '',EDIT_FORMAT_RULES,
+    'Korrigiere die Antwort. Die Dateiinhalte oben zeigen den aktuellen Stand. Gib ALLE Änderungen dieses Schritts erneut vollständig im Ausgabeformat aus.'
   ].join('\n');
+}
+
+// Converts an answer that ignored the edit format into it, without re-solving the step (short prompt, temperature 0).
+function buildFormatFixPrompt(session,step,context,previousOutput){
+  var files=context.files.map(function(file){return file.path;}).concat(context.missing||[]);
+  return [
+    'Du bist ein Formatkonverter für Codeänderungen. Eine KI hat für den Schritt "'+step.title+'" Änderungen beschrieben, aber nicht im geforderten Format.',
+    'Übertrage GENAU diese Änderungen in das Ausgabeformat – nichts hinzufügen, nichts weglassen, keine eigene Lösung entwerfen.',
+    'Vollständige Dateien, Markdown-Code-Blöcke oder Diffs wandelst du in SEARCH/REPLACE-Blöcke um, deren SEARCH-Teil exakt aus dem aktuellen Dateiinhalt stammt.',
+    'Enthält die Antwort tatsächlich keine Änderungen, antworte nur: KEINE ÄNDERUNGEN – <Begründung>',
+    files.length?'Dateien dieses Schritts: '+files.join(', '):'',
+    context.missing&&context.missing.length?'Noch nicht vorhanden (als NEUE DATEI anlegen): '+context.missing.join(', '):'',
+    '','## Aktueller Dateiinhalt',context.filesText||'Keine Dateien geladen.',
+    '','## Umzuwandelnde Antwort',clip(stripThink(previousOutput),24000),
+    '',EDIT_FORMAT_RULES
+  ].filter(function(line){return line!=='';}).join('\n');
 }
 
 /* ---------- AI robustness: context budget, loop detection, chunked answers ---------- */
@@ -744,9 +905,12 @@ function fitPromptToBudget(prompt,maxChars){
   var tail=parts.length>1?parts.pop():'';
   var excess=prompt.length-maxChars+120*parts.length,trimmed=0;
   while(excess>0){
-    var longest=0;
-    for(var index=1;index<parts.length;index++)if(parts[index].length>parts[longest].length)longest=index;
-    if(parts[longest].length<800)break;
+    var longest=-1;
+    for(var index=1;index<parts.length;index++){
+      if(/^## Ausgabeformat/.test(parts[index]))continue;
+      if(longest===-1||parts[index].length>parts[longest].length)longest=index;
+    }
+    if(longest===-1||parts[longest].length<800)break;
     var cut=Math.min(excess,parts[longest].length-600);
     parts[longest]=parts[longest].slice(0,parts[longest].length-cut)+'\n[… '+cut+' Zeichen aus Platzgründen gekürzt …]';
     excess-=cut;trimmed+=cut;
@@ -822,18 +986,27 @@ function continuationPrompt(basePrompt,delivered,reason){
 // Requests edit blocks in as many parts as needed: complete blocks of a truncated or looping answer are kept and the
 // AI continues with the missing changes only. Stops when a continuation brings no new change.
 async function generateEditsChunked(session,label,prompt,options){
-  var edits=[],warnings=[],outputs=[],summary='',noChanges=false,noChangesReason='',idle=0;
+  var edits=[],warnings=[],outputs=[],recovered=[],summary='',noChanges=false,noChangesReason='',idle=0,emptyRetried=false;
   var current=prompt;
   for(var part=1;part<=MAX_CONTINUATION_PARTS;part++){
     var text,stop=null;
     try{
       text=(await ai(session,label+(part>1?' · Fortsetzung '+(part-1):''),current,options)).text;
     }catch(error){
+      if(error.code==='AI_EMPTY'&&!emptyRetried){
+        emptyRetried=true;part--;
+        log(session,'warn',label,error.message+' Neuer Versuch mit direkter Formatvorgabe.');
+        current=current.replace(/\n\nDeine vorige Antwort war leer\.[^\n]*$/,'')+'\n\nDeine vorige Antwort war leer. Antworte jetzt direkt, beginnend mit "ZUSAMMENFASSUNG:".';
+        options=Object.assign({},options,{temperature:Math.max(0.4,Number(options&&options.temperature)||0)});
+        continue;
+      }
+      if(error.code==='AI_EMPTY'&&part>1)break;
       if(!(isTruncated(error)||error.code==='AI_LOOP')||!error.partial)throw error;
       text=error.partial;stop=error.code==='AI_LOOP'?'loop':'length';
     }
     outputs.push(text);
-    var parsed=parseEditBlocks(text);
+    var parsed=parseEditBlocks(text,{complete:!stop,newFiles:options&&options.newFiles});
+    parsed.recovered.forEach(function(note){if(recovered.indexOf(note)===-1)recovered.push(note);});
     if(!summary)summary=parsed.summary;
     if(part===1){noChanges=parsed.noChanges;noChangesReason=parsed.noChangesReason;}
     parsed.warnings.forEach(function(warning){if(!(stop&&/Unvollständiger Block/.test(warning)))warnings.push(warning);});
@@ -845,6 +1018,7 @@ async function generateEditsChunked(session,label,prompt,options){
     log(session,'warn',label,(stop==='loop'?'Antwort wiederholte sich':'Antwort erreichte das Ausgabelimit')+' – '+added+' vollständige Änderung(en) übernommen, Teil '+(part+1)+' wird angefordert.');
     current=continuationPrompt(prompt,edits,stop);
   }
+  if(recovered.length)log(session,'info',label,'Abweichendes Antwortformat automatisch verarbeitet: '+recovered.join(', ')+'.');
   return {edits:edits,warnings:warnings,summary:summary,noChanges:noChanges&&!edits.length,noChangesReason:noChangesReason,
     output:outputs.join('\n\n--- Fortsetzung ---\n\n'),parts:outputs.length};
 }
@@ -878,6 +1052,22 @@ function planStepParts(session,step,context,budget,repair){
   });
 }
 
+// Second chance before a full regeneration: the existing answer is converted into the edit format.
+async function fixEditFormat(session,step,part,label,result,callOptions){
+  if(!stripThink(result.output).trim())return result;
+  setStepPhase(session,step,'generate','active','Antwortformat wird korrigiert …');
+  log(session,'warn',label,'Die Antwort enthält keine erkennbaren Änderungsblöcke – sie wird von der KI in das Änderungsformat übertragen.');
+  var fixed=await generateEditsChunked(session,label+' · Formatkorrektur',buildFormatFixPrompt(session,step,part,result.output),
+    Object.assign({},callOptions,{temperature:0}));
+  if(!fixed.edits.length&&!fixed.noChanges){
+    log(session,'warn',label,'Auch die Formatkorrektur enthielt keine Änderungsblöcke.');
+    return result;
+  }
+  log(session,'success',label,fixed.edits.length?'Formatkorrektur erfolgreich: '+fixed.edits.length+' Änderung(en) erkannt.':'Formatkorrektur: laut KI sind keine Änderungen nötig.');
+  return Object.assign({},fixed,{summary:fixed.summary||result.summary,warnings:result.warnings.concat(fixed.warnings),
+    output:result.output+'\n\n--- Formatkorrektur ---\n\n'+fixed.output});
+}
+
 async function generateStepEdits(session,step,context,label,repair,temperature){
   var shrink=1,lastError=null;
   for(var round=0;round<3;round++){
@@ -891,8 +1081,10 @@ async function generateStepEdits(session,step,context,label,repair,temperature){
       for(var index=0;index<parts.length;index++){
         var part=parts[index];
         var prompt=repair?buildRepairPrompt(session,step,part,repair.problem,repair.output):buildStepPrompt(session,step,part);
-        var result=await generateEditsChunked(session,label+(parts.length>1?' · Teil '+part.part+'/'+parts.length:''),prompt,
-          {maxTokens:budget.outputTokens,temperature:temperature,promptChars:budget.promptChars});
+        var partLabel=label+(parts.length>1?' · Teil '+part.part+'/'+parts.length:'');
+        var callOptions={maxTokens:budget.outputTokens,temperature:temperature,promptChars:budget.promptChars,newFiles:part.missing};
+        var result=await generateEditsChunked(session,partLabel,prompt,callOptions);
+        if(!result.edits.length&&!result.noChanges)result=await fixEditFormat(session,step,part,partLabel,result,callOptions);
         mergeEdits(merged.edits,result.edits,merged.warnings);
         merged.warnings=merged.warnings.concat(result.warnings);
         merged.summary=merged.summary||result.summary;
@@ -1043,7 +1235,10 @@ async function ai(session,purpose,prompt,options){
   renderLive(session);
   log(session,'ai',purpose,'KI-Antwort erhalten: '+formatChars(text.length)+' in '+formatDuration(Date.now()-started)+(result&&result.model?' · Modell '+result.model:'')+'.');
   log(session,'debug',purpose,'Vollständige KI-Antwort',text);
-  if(!text.trim())throw new Error('Die KI hat eine leere Antwort geliefert.');
+  if(!stripThink(text).trim()){
+    var empty=new Error(text.trim()?'Die KI hat nur Überlegungen (<think>) und keine Antwort geliefert.':'Die KI hat eine leere Antwort geliefert.');
+    empty.code='AI_EMPTY';throw empty;
+  }
   return {text:text,model:result&&result.model||''};
 }
 
@@ -1070,7 +1265,7 @@ async function aiJson(session,purpose,prompt,options){
         opts.maxTokens=Math.min(16384,Math.round((opts.maxTokens||session.settings.maxOutputTokens)*2));
         suffix='\n\nWICHTIG: Antworte kompakt (kurze Sätze, keine Wiederholungen, keine Gedankengänge) und ausschließlich mit EINEM vollständigen JSON-Objekt.';
         log(session,'warn',purpose,(error.code==='AI_LOOP'?'Antwort wiederholte sich':'Antwort wurde abgeschnitten')+' – neuer Versuch mit '+opts.maxTokens+' Ausgabe-Tokens und kompakter Formatvorgabe.');
-      }else if(/JSON/.test(String(error.message||''))){
+      }else if(/JSON/.test(String(error.message||''))||error.code==='AI_EMPTY'){
         suffix='\n\nWICHTIG: Deine vorige Antwort war kein gültiges JSON. Gib ausschließlich EIN vollständiges, syntaktisch gültiges JSON-Objekt aus – ohne Code-Fences, ohne Text davor oder danach.';
         log(session,'warn',purpose,'Antwort war kein gültiges JSON ('+error.message+') – neuer Versuch mit strikter Formatvorgabe.');
       }else throw error;
@@ -1420,10 +1615,11 @@ async function executeStep(session,step){
           log(session,'warn',label,'Die KI sieht für diesen Schritt keine Änderungen vor: '+(parsed.noChangesReason||'ohne Begründung')+'.');
           return;
         }
-        problem='Deine Antwort enthielt keine Änderungen im geforderten Format (DATEI/SEARCH/REPLACE bzw. NEUE DATEI/CONTENT).';
+        problem='Deine vorige Antwort enthielt keine verwertbaren Änderungsblöcke. Gib jede Änderung als Block aus: Zeile "DATEI: <pfad>", dann "<<<<<<< SEARCH", die exakt vorhandenen Zeilen, "=======", die neuen Zeilen, ">>>>>>> REPLACE" (neue Dateien: "NEUE DATEI: <pfad>", "<<<<<<< CONTENT", Inhalt, ">>>>>>> END").';
         setStepPhase(session,step,'generate','error','Kein verwertbares Format');
-        if(attempt>=maxRepair)throw new Error('Die KI-Antwort enthielt keine anwendbaren Änderungen.');
-        attempt++;log(session,'warn',label,problem+' Neuer Versuch.');
+        if(attempt>=maxRepair)throw new Error('Die KI-Antwort enthielt auch nach Formatkorrektur und '+maxRepair+' Neuversuch(en) keine anwendbaren Änderungen. Bitte Modell/KI-Budget prüfen oder den Schritt präzisieren.');
+        attempt++;temperature=Math.min(0.6,temperature+0.15);
+        log(session,'warn',label,'Keine verwertbaren Änderungsblöcke – Schritt wird neu generiert (Versuch '+attempt+'/'+maxRepair+').');
         continue;
       }
       step.summary=parsed.summary||step.summary||'';
@@ -3887,7 +4083,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,ensureVerification:ensureVerification,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,ensureVerification:ensureVerification,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

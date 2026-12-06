@@ -467,3 +467,62 @@ test('steps whose files exceed the context are split into parts that each edit o
   assert.match(prompt,/## Teil 1 von 3 dieses Schritts\nBearbeite in diesem Teil ausschließlich: a\.js\./);
   parts.forEach(part=>assert.ok(api.buildStepPrompt(session,step,part).length<=budget.promptChars));
 });
+
+test('edit parser accepts common format deviations of smaller models',()=>{
+  const {api}=load();
+  const fenced=api.parseEditBlocks([
+    'Hier die Änderungen:','','### `src/app.js`','```javascript','<<<<<<< SEARCH','const a = 1;','=======','const a = 2;','>>>>>>> REPLACE','```',
+    '**lib/util.js:**','<<<< ORIGINAL','x();','=======','y();','>>>> UPDATED'
+  ].join('\n'));
+  assert.deepEqual(Array.from(fenced.edits,edit=>[edit.op,edit.path,edit.search,edit.replace].join('|')),['replace|src/app.js|const a = 1;|const a = 2;','replace|lib/util.js|x();|y();']);
+  const pathNextLine=api.parseEditBlocks('DATEI:\nsrc/a.js\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE');
+  assert.equal(pathNextLine.edits[0].path,'src/a.js');
+  const missingEnd=api.parseEditBlocks('DATEI: a.js\n<<<<<<< SEARCH\nold\n=======\nnew\nDATEI: b.js\n<<<<<<< SEARCH\nb\n=======\nc',{complete:true});
+  assert.deepEqual(Array.from(missingEnd.edits,edit=>edit.path+':'+edit.replace),['a.js:new','b.js:c']);
+  assert.match(missingEnd.recovered.join(),/Endmarkierung/);
+  assert.equal(api.parseEditBlocks('DATEI: a.js\n<<<<<<< SEARCH\nold\n=======\nne').edits.length,0);
+  const diff=api.parseEditBlocks(['```diff','--- a/src/app.js','+++ b/src/app.js','@@ -1,3 +1,3 @@',' function a() {','-  return 1;','+  return 2;',' }','```'].join('\n'));
+  assert.deepEqual(Array.from(diff.edits,edit=>[edit.op,edit.path,edit.search,edit.replace].join('|')),['replace|src/app.js|function a() {\n  return 1;\n}|function a() {\n  return 2;\n}']);
+  const created=api.parseEditBlocks('NEUE DATEI: src/neu.js\n```js\nexport const x = 1;\n```\n\n`docs/a.md`\n```markdown\n# Titel\n```',{newFiles:['docs/a.md']});
+  assert.deepEqual(Array.from(created.edits,edit=>edit.op+'|'+edit.path+'|'+edit.content),['write|src/neu.js|export const x = 1;\n','write|docs/a.md|# Titel\n']);
+  assert.equal(api.parseEditBlocks('Ich würde die Funktion so ändern:\n```js\nfunction a(){}\n```').edits.length,0);
+});
+
+test('answers without edit blocks are converted by a format correction before regenerating',async()=>{
+  const prompts=[];
+  const answers=[
+    'Ich ändere die Rückgabe in a.js:\n```js\nfunction a() {\n  return 2;\n}\n```',
+    'ZUSAMMENFASSUNG: Rückgabe geändert\nDATEI: a.js\n<<<<<<< SEARCH\n  return 1;\n=======\n  return 2;\n>>>>>>> REPLACE'
+  ];
+  const {api}=load({LocalOllama:{generate:async(_path,payload,options)=>{
+    prompts.push(payload);
+    const text=answers[prompts.length-1];options.onProgress(text);return {text,model:'m'};
+  }}});
+  const session=api.createSession({id:'p1',title:'S',github:{owner:'a',repo:'b'}});
+  api.sessions[session.id]=session;session.request='r';session.analysis={knowledgeDigest:''};
+  session.plan=api.normalizePlan({steps:[{title:'Rückgabe',files:['a.js']}]});
+  const step=session.plan.steps[0];step.phases=[{id:'generate',title:'Code',status:'active'}];
+  const context={files:[{path:'a.js',lines:3,chars:30,content:'function a() {\n  return 1;\n}'}],missing:[],snippets:[],snippetsText:''};
+  context.filesText='DATEI a.js\nfunction a() {\n  return 1;\n}';
+  const result=await api.generateStepEdits(session,step,context,'Schritt 1/1',null,0.2);
+  assert.equal(prompts.length,2);
+  assert.equal(prompts[1].temperature,0);
+  assert.match(prompts[1].devPrompt,/^Du bist ein Formatkonverter[\s\S]*## Umzuwandelnde Antwort\nIch ändere die Rückgabe[\s\S]*## Ausgabeformat/);
+  assert.deepEqual(Array.from(result.edits,edit=>edit.path+':'+edit.replace),['a.js:  return 2;']);
+  assert.ok(session.log.some(entry=>/Formatkorrektur erfolgreich: 1 Änderung/.test(entry.msg)));
+  const repair=api.buildRepairPrompt(session,step,context,'Problem','vorher');
+  assert.match(repair,/## Deine vorige Antwort \(gekürzt\)\nvorher\n\n## Ausgabeformat[\s\S]*Gib ALLE Änderungen[^\n]*$/);
+  assert.equal((repair.match(/## Ausgabeformat/g)||[]).length,1);
+});
+
+test('empty or think-only answers are retried once instead of failing the step',async()=>{
+  const answers=['<think>überlege lange</think>','DATEI: a.js\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE'];
+  let calls=0,lastPrompt='';
+  const {api}=load({LocalOllama:{generate:async(_path,payload)=>{lastPrompt=payload.devPrompt;return {text:answers[calls++],model:'m'};}}});
+  const session=api.createSession({id:'p1',title:'S',github:{owner:'a',repo:'b'}});
+  api.sessions[session.id]=session;
+  const result=await api.generateEditsChunked(session,'Schritt','PROMPT',{});
+  assert.equal(calls,2);
+  assert.match(lastPrompt,/^PROMPT\n\nDeine vorige Antwort war leer\./);
+  assert.equal(result.edits.length,1);
+});
