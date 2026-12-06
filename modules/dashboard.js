@@ -87,7 +87,7 @@
     if (!iso) return 'n/a';
     var date = new Date(iso);
     if (isNaN(date.getTime())) return 'n/a';
-    return date.toLocaleString('de-DE');
+    return date.toLocaleString('de-DE', { hour12: false });
   }
 
   function formatDate(iso) {
