@@ -7,6 +7,59 @@
     projectId: 'all',
     sort: 'newest'
   };
+  
+  // --- Module: Time Display ---
+  var timeDisplayModule = {
+    init: function(containerId) {
+      this.container = document.getElementById(containerId);
+      if (!this.container) return;
+      
+      this.updateTime();
+      this.attachEventListeners();
+      
+      // Initial render
+      this.render();
+    },
+    
+    updateTime: function() {
+      const now = new Date();
+      const timeString = now.toLocaleTimeString('de-DE', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false
+      });
+      this.container.textContent = timeString;
+    },
+    
+    render: function() {
+      if (this.container) {
+        this.container.textContent = this.getTimeString();
+      }
+    },
+    
+    getTimeString: function() {
+      const now = new Date();
+      const timeString = now.toLocaleTimeString('de-DE', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false
+      });
+      return timeString;
+    },
+    
+    attachEventListeners: function() {
+      // Event listeners for time updates
+      window.addEventListener('resize', this.updateTime);
+      window.addEventListener('scroll', this.updateTime);
+      window.addEventListener('mousemove', this.updateTime);
+      window.addEventListener('wheel', this.updateTime);
+      
+      // Initial call
+      this.updateTime();
+    },
+  };
   var BLOCKER_FILTER_STORAGE_KEY = 'pd_dashboard_blocker_filters';
   var teamChatReplyToId = '';
   var teamChatScrollToBottom = false;
