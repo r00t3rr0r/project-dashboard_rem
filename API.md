@@ -368,6 +368,11 @@ HTTP-Header des jeweiligen Befehls; er wird nie gespeichert. Jede Sitzung (`sess
 | `POST /api/dev/browser/run` | `{sessionId, steps[], slowMo?}` | Browser-Szenario in Headless-Chromium starten; Aktionen `goto`, `click`, `fill`, `press`, `select`, `check`, `waitFor`, `expectText`, `expectVisible`, `expectHidden`, `expectUrl`, `wait` |
 | `GET /api/dev/browser?sessionId=&sinceFrame=` | – | Live-Stand: Schritte mit Status/Fehler, aktueller Screenshot (JPEG, nur wenn neu), Konsole, JavaScript- und Netzwerkfehler |
 | `POST /api/dev/browser/stop` | `{sessionId}` | Szenario abbrechen |
+| `POST /api/dev/live/start` | `{sessionId, path?, viewport?}` | Interaktiven Live-Browser auf dem laufenden Prüfserver öffnen (`viewport`: `desktop`, `laptop`, `tablet`, `mobile`; max. 2 gleichzeitig, Leerlauf-Stopp 10 min); läuft er bereits, wird `path` geöffnet |
+| `GET /api/dev/live?sessionId=&sinceFrame=&sinceConsole=&sinceNetwork=` | – | Zustand, URL, Titel, Ansicht, Screencast-Bild (JPEG, nur wenn neu), neue Konsolen- und geänderte Netzwerkeinträge |
+| `POST /api/dev/live/input` | `{sessionId, events[]}` | Eingaben weiterreichen: `down`/`up`/`move` (`x`, `y`, `button`, `clickCount`, `modifiers`), `wheel` (`dx`, `dy`), `key` (`key`, `modifiers`), `text` (`text`) |
+| `POST /api/dev/live/command` | `{sessionId, command, args?}` | `goto` (`target`: Pfad der App), `back`, `forward`, `reload`, `viewport`, `inspect` (`x`, `y`, `full`), `select` (`selector`), `unhighlight`, `style` (`selector`, `property`, `value`), `evaluate` (`expression`), `network-body` (`id`), `storage`, `element-shot` (`selector`), `clear-console` |
+| `POST /api/dev/live/stop` | `{sessionId}` | Live-Browser beenden (auch beim Stoppen des Prüfservers) |
 | `POST /api/ai/dev-generate` | `{devPrompt, model?, maxTokens?, contextTokens?, temperature?}` | Ollama-Proxy (Remote-/Tailscale-Betrieb) als NDJSON-Stream `{"type":"delta"|"done"|"error"}`; `num_ctx` 4096–131072 (Standard 32768), Ausgabe bis 16384 Tokens |
 
 Änderungen (`edits[]`): `{"op":"replace","path","search","replace"}` ersetzt genau ein Vorkommen (Fallback:

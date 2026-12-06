@@ -391,17 +391,26 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
 4. **Umsetzung** – je Schritt: Kontext laden, Code mit KI erzeugen (SEARCH/REPLACE-Blöcke), atomar anwenden,
    optional prüfen, committen und pushen. Nicht anwendbare Änderungen, fehlgeschlagene Prüfungen und abgeschnittene
    Antworten werden automatisch korrigiert (einstellbare Versuche). Pausieren, Stoppen, Wiederholen, Überspringen.
-5. **Prüfung** – Startet nach der Umsetzung automatisch. Die Anwendung startet isoliert aus der Arbeitskopie (eigene Prozessgruppe, freier Port auf
-   127.0.0.1, Umgebung ohne Secrets und Dashboard-Variablen, Stopp bei Leerlauf oder Serverende). Die KI erstellt
-   aus Auftrag und Diffs der Umsetzung einen Prüfplan: Startbefehl (sonst aus dem Dateibaum abgeleitet und bei
-   Startfehlern anhand des Server-Logs korrigiert), HTTP-Funktionstests mit Erwartungen an Status, Inhalt und
-   JSON-Felder sowie – bei geänderter Oberfläche verpflichtend – ein Browser-Szenario, das die umgesetzte Funktion
-   bedient und ihr Ergebnis prüft.
-   Das Szenario läuft in einem Headless-Chromium (Playwright) auf dem Server; Screenshots, Schritte, Konsolen- und
-   Netzwerkfehler erscheinen live im Prüfbereich. Ein optionaler Prüfauftrag lenkt die KI, eine Anfrage-Konsole
-   erlaubt eigene Requests. Die KI wertet Fehler aus und schlägt Befunde mit Korrekturen vor (Schwere, Beleg,
-   bearbeitbarer Code). Freigegebene Korrekturen werden committet und gepusht, der Prüfserver startet neu und eine
-   neue Runde prüft erneut. „Prüfung abschließen“ führt zum Abschluss. Die Prüfung bleibt nach der Umsetzung
+5. **Prüfung** – Nach der Umsetzung startet die Anwendung automatisch isoliert aus der Arbeitskopie (eigene
+   Prozessgruppe, freier Port auf 127.0.0.1, Umgebung ohne Secrets und Dashboard-Variablen, Stopp bei Leerlauf oder
+   Serverende) und öffnet sich im **Live-Browser**: Ein Chromium auf dem Server zeigt die App als Live-Bild, Maus,
+   Mausrad und Tastatur werden weitergereicht – die umgesetzte Funktion lässt sich wie in einem normalen
+   Browserfenster ausprobieren (Adresszeile, Zurück/Vor/Neu laden, Geräteansichten Desktop bis Smartphone).
+   Daneben liegen Entwicklerwerkzeuge wie im Web-Inspektor: Der **Inspektor** hebt Elemente beim Überfahren mit
+   Margin/Border/Padding hervor und wählt sie per Klick (oder per CSS-Selektor) aus; **Elemente** zeigt Pfad,
+   Selektor, Box-Modell, Attribute, berechnete Stile (Inline-Stile live änderbar), Kindelemente und HTML;
+   **Konsole** listet Logs, Warnungen und JavaScript-Fehler und führt JavaScript im Seitenkontext aus (mit `await`
+   und Verlauf); **Netzwerk** zeigt alle Anfragen mit Status, Dauer, Größe, Headern und Body; **Speicher** zeigt
+   localStorage, sessionStorage und Cookies. Ausgewählte Elemente lassen sich mit einer Notiz **markieren**; auf
+   Wunsch erstellt die KI daraus Korrekturvorschläge (Code zu den Markierungen wird gesucht), die wie Befunde
+   freigegeben, committet und gepusht werden – danach öffnet sich der Live-Browser auf dem neu gestarteten Server.
+   Der Startbefehl wird von der KI vorgeschlagen, gegen den Dateibaum geprüft (Manifest-Dateien, `$PORT`) und sonst
+   aus dem Dateibaum abgeleitet; Startfehler werden anhand des Server-Logs korrigiert. Der Live-Browser erreicht nur
+   die geprüfte App und öffentliche Adressen, keine internen Dienste.
+   Optional gibt es weiterhin die **automatische KI-Prüfung**: Die KI erstellt aus Auftrag und Diffs HTTP-
+   Funktionstests und ein Browser-Szenario, wertet Fehler aus und schlägt Befunde mit Korrekturen vor (Schwere,
+   Beleg, bearbeitbarer Code); nach freigegebenen Korrekturen prüft eine neue Runde erneut. Eine Anfrage-Konsole
+   erlaubt eigene HTTP-Requests. „Prüfung abschließen“ führt zum Abschluss. Die Prüfung bleibt nach der Umsetzung
    jederzeit über den Stepper erreichbar, auch nach dem Abschluss („Erneut prüfen“). Erfordert `PROJECT_DASHBOARD_DEV_CHECKS=1`;
    der Live-Browser zusätzlich das Python-Paket: `pip install playwright` und
    `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright python3 -m playwright install --with-deps chromium`

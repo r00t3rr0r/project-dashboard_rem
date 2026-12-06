@@ -2401,7 +2401,7 @@ async function runExecution(session){
     scheduleSave(session,true);
     render();
   }
-  if(autoVerify)await runVerificationRound(session);
+  if(autoVerify)await openLiveVerification(session);
 }
 
 /* ---------- verification (Prüfung) ---------- */
@@ -2427,6 +2427,7 @@ function ensureVerification(session){
   if(typeof v.focus!=='string')v.focus='';
   if(!Array.isArray(v.rounds))v.rounds=[];
   if(!Array.isArray(v.runtimeLogs))v.runtimeLogs=[];
+  if(!Array.isArray(v.marks))v.marks=[];
   return v;
 }
 
@@ -2556,8 +2557,55 @@ function guessRuntime(session){
   if(has('manage.py'))return {installCommand:has('requirements.txt')?'pip install -r requirements.txt':'',startCommand:'python3 manage.py runserver 127.0.0.1:$PORT',readyPath:'/'};
   var entry=['app.py','main.py','server.py'].find(has);
   if(entry)return {installCommand:has('requirements.txt')?'pip install -r requirements.txt':'',startCommand:'python3 '+entry,readyPath:'/'};
-  if(tree.some(function(path){return /(?:^|\/)index\.html?$/i.test(path);}))return {installCommand:'',startCommand:'python3 -m http.server $PORT --bind 127.0.0.1',readyPath:'/'};
+  var page=tree.find(function(path){return /(?:^|\/)index\.html?$/i.test(path);})||tree.find(function(path){return /^[^/]+\.html?$/i.test(path);});
+  if(page)return {installCommand:'',startCommand:'python3 -m http.server $PORT --bind 127.0.0.1',readyPath:/(?:^|\/)index\.html?$/i.test(page)?'/'+page.replace(/index\.html?$/i,''):'/'+page};
   return null;
+}
+
+// Checks a proposed start against the repository: installs need their manifest files, the server has to listen on
+// $PORT (fixed ports would collide and never pass the readiness probe) and start files must exist.
+function sanitizeRuntime(session,runtime){
+  var tree=session.analysis&&session.analysis.tree||[];
+  function has(name){return tree.indexOf(name)!==-1;}
+  var notes=[],result=Object.assign({installCommand:'',startCommand:'',readyPath:'/'},runtime||{});
+  var installs=String(result.installCommand||'').split(/\s*(?:&&|;)\s*/).filter(Boolean).map(function(part){
+    if(/^(?:npm|yarn|pnpm)\b/.test(part)&&!has('package.json')){notes.push('„'+part+'“ entfernt (keine package.json)');return '';}
+    if(/^npm\s+(?:ci|clean-install)\b/.test(part)&&!has('package-lock.json')&&!has('npm-shrinkwrap.json')){notes.push('„npm ci“ → „npm install“ (keine package-lock.json)');return 'npm install';}
+    var requirement=part.match(/^pip3?\s+install\b.*?-r\s+(\S+)/);
+    if(requirement&&!has(requirement[1])){notes.push('„'+part+'“ entfernt ('+requirement[1]+' fehlt)');return '';}
+    return part;
+  }).filter(Boolean);
+  result.installCommand=installs.join(' && ');
+  var start=String(result.startCommand||'').trim();
+  var script=start.match(/^python3?\s+(?!-)(\S+\.py)\b/);
+  if(/^(?:npm|yarn|pnpm)\b/.test(start)&&!has('package.json')||script&&!has(script[1])){notes.push('Startbefehl „'+start+'“ verworfen (Datei fehlt)');start='';}
+  if(start&&!/\$\{?PORT\b/.test(start)){
+    var fixed=start
+      .replace(/(http\.server)(?:\s+\d{2,5})?(?=\s|$)/,'$1 $PORT')
+      .replace(/(--port(?:=|\s+))\d{2,5}\b/g,'$1$PORT')
+      .replace(/(\s-p\s+)\d{2,5}\b/g,'$1$PORT')
+      .replace(/\b(?:127\.0\.0\.1|0\.0\.0\.0|localhost):\d{2,5}\b/g,'127.0.0.1:$PORT');
+    if(fixed!==start)notes.push('Startbefehl nutzt jetzt $PORT');
+    start=fixed;
+  }
+  if(/http\.server/.test(start)&&!/--bind\b|\s-b\s/.test(start))start+=' --bind 127.0.0.1';
+  result.startCommand=start;
+  result.readyPath=/^\//.test(String(result.readyPath||''))?result.readyPath:'/';
+  return {runtime:result,notes:notes};
+}
+
+function adoptRuntime(session,runtime,source){
+  var v=session.verification,checked=sanitizeRuntime(session,runtime);
+  if(!checked.runtime.startCommand){
+    var guessed=guessRuntime(session);
+    if(!guessed)return false;
+    checked=sanitizeRuntime(session,guessed);
+    checked.notes.push('Start aus dem Dateibaum abgeleitet');
+  }
+  v.runtime=Object.assign({},v.runtime,checked.runtime);
+  log(session,'info','Prüfserver',source+': '+(v.runtime.installCommand?v.runtime.installCommand+' → ':'')+v.runtime.startCommand+' (bereit: '+v.runtime.readyPath+')'
+    +(checked.notes.length?' · Angepasst: '+checked.notes.join('; '):'')+'.');
+  return true;
 }
 
 var BROWSER_RULES='- browser: 3 bis 12 Schritte. Beginne mit goto auf die Seite, auf der die Änderung sichtbar ist (relativer Pfad). Bediene genau die umgesetzte Funktion (click, fill, press, select, check) und prüfe danach ihr Ergebnis mit expectText, expectVisible, expectHidden oder expectUrl – mindestens eine Prüfung je sichtbarer Änderung. Schritt-Felder: action, selector, value, text, path, key, ms. Aktionen: goto, click, fill, press, select, check, waitFor, expectText, expectVisible, expectHidden, expectUrl, wait. Selektoren in Playwright-Syntax (CSS, text=…, role=button[name="…"]) und nur mit IDs, Klassen und Texten, die im gezeigten Code vorkommen.';
@@ -2588,19 +2636,26 @@ function buildRuntimeRepairPrompt(session,error,manifestText){
   ].filter(function(line){return line!=='';}).join('\n');
 }
 
-// One AI-guided retry: the AI sees the failing configuration and server log and proposes a corrected start.
+// One repair attempt: the AI sees the failing configuration and server log and proposes a corrected start; without a
+// usable AI answer the start derived from the repository files is tried instead.
 async function startRuntimeWithRepair(session,manifestText){
   var v=session.verification;
   try{return await startRuntime(session);}
   catch(error){
     if(isAbort(error))throw error;
-    log(session,'warn','Prüfserver','Start fehlgeschlagen – die KI korrigiert die Startkonfiguration: '+clip(error.message,300));
-    var answer=await aiJson(session,'Prüfserver-Korrektur',buildRuntimeRepairPrompt(session,error,manifestText),{maxTokens:1500});
-    var repaired=normalizeTestPlan({runtime:answer.data}).runtime;
-    var unchanged=repaired.startCommand===v.runtime.startCommand&&repaired.installCommand===v.runtime.installCommand&&repaired.readyPath===v.runtime.readyPath;
-    if(!repaired.startCommand||unchanged)throw error;
-    v.runtime=Object.assign({},v.runtime,repaired);
-    log(session,'info','Prüfserver','Korrigierter Start: '+(v.runtime.installCommand?v.runtime.installCommand+' → ':'')+v.runtime.startCommand+' (bereit: '+v.runtime.readyPath+').');
+    var before=JSON.stringify(v.runtime),repaired=null;
+    log(session,'warn','Prüfserver','Start fehlgeschlagen – die Startkonfiguration wird korrigiert: '+clip(error.message,300));
+    try{
+      var answer=await aiJson(session,'Prüfserver-Korrektur',buildRuntimeRepairPrompt(session,error,manifestText),{maxTokens:1500});
+      repaired=normalizeTestPlan({runtime:answer.data}).runtime;
+    }catch(aiError){
+      if(isAbort(aiError))throw aiError;
+      log(session,'warn','Prüfserver','KI-Korrektur nicht verfügbar ('+clip(aiError.message,200)+') – nutze den aus dem Dateibaum abgeleiteten Start.');
+    }
+    if(!(repaired&&repaired.startCommand&&adoptRuntime(session,repaired,'Korrigierter Start'))||JSON.stringify(v.runtime)===before){
+      var guessed=guessRuntime(session);
+      if(!guessed||!adoptRuntime(session,guessed,'Abgeleiteter Start')||JSON.stringify(v.runtime)===before)throw error;
+    }
     return await startRuntime(session);
   }
 }
@@ -2731,6 +2786,10 @@ async function pollRuntime(session,until){
 
 async function startRuntime(session){
   var v=ensureVerification(session);
+  var checked=sanitizeRuntime(session,v.runtime);
+  if(JSON.stringify(checked.runtime)!==JSON.stringify(Object.assign({installCommand:'',startCommand:'',readyPath:'/'},v.runtime))){
+    if(!adoptRuntime(session,checked.runtime,'Startkonfiguration geprüft'))throw new Error('Kein gültiger Startbefehl für den Prüfserver. Bitte im Bereich „Isolierter Prüfserver“ eintragen.');
+  }
   if(!v.runtime.startCommand.trim())throw new Error('Kein Startbefehl für den Prüfserver angegeben.');
   log(session,'info','Prüfserver','Starte isoliert: '+(v.runtime.installCommand?v.runtime.installCommand+' && ':'')+v.runtime.startCommand);
   v.runtimeLogs=[];v.runtimeLogSeq=0;
@@ -2854,15 +2913,11 @@ async function runVerificationRound(session){
       testPlan=normalizeTestPlan({});
       testPlan.fallback=true;
     }
-    if(!v.runtime.startCommand&&testPlan.runtime.startCommand){
-      v.runtime=Object.assign({},v.runtime,testPlan.runtime);
-      log(session,'info','Prüfplan','Start vorgeschlagen: '+(v.runtime.installCommand?v.runtime.installCommand+' → ':'')+v.runtime.startCommand+' (bereit: '+v.runtime.readyPath+'). In den Prüfserver-Einstellungen änderbar.');
-    }
+    if(!v.runtime.startCommand&&testPlan.runtime.startCommand)adoptRuntime(session,testPlan.runtime,'Start vorgeschlagen');
     if(!v.runtime.startCommand){
       var guessed=guessRuntime(session);
       if(!guessed)throw new Error('Kein Startbefehl für den Prüfserver ermittelbar. Bitte im Bereich „Isolierter Prüfserver“ eintragen.');
-      v.runtime=Object.assign({},v.runtime,guessed);
-      log(session,'info','Prüfplan','Start aus dem Dateibaum abgeleitet: '+(v.runtime.installCommand?v.runtime.installCommand+' → ':'')+v.runtime.startCommand+'.');
+      adoptRuntime(session,guessed,'Start aus dem Dateibaum abgeleitet');
     }
     if(v.options.browser&&capabilities.browserAvailable&&!testPlan.browser&&touchesUi(session)){
       setVerifyPhase(session,round,'plan','active','Browser-Szenario für die geänderte Oberfläche erstellen …');
@@ -3007,7 +3062,10 @@ async function applyFindings(session){
   }finally{
     endRunner(session);syncTask(session);scheduleSave(session,true);render();
   }
-  if(applied.length&&session.verification.options.autoRecheck)runVerificationRound(session);
+  if(!applied.length)return;
+  // Corrections from live marks reopen the live browser on the restarted server; AI rounds re-check if enabled.
+  if(round.kind==='marks'||session.verification.liveUsed&&!session.verification.options.autoRecheck)openLiveVerification(session);
+  else if(session.verification.options.autoRecheck)runVerificationRound(session);
 }
 
 async function sendManualRequest(session){
@@ -3048,7 +3106,7 @@ async function finishVerification(session,skipped){
   if(!skipped&&round&&round.findings.some(function(finding){return finding.decision==='pending';})&&!window.confirm('Es gibt noch nicht entschiedene Befunde. Prüfung trotzdem abschließen?'))return;
   v.finishedAt=nowIso();v.skipped=!!skipped;
   await stopRuntime(session);
-  log(session,'info','Prüfung',skipped?'Prüfung übersprungen.':'Prüfung abgeschlossen nach '+v.rounds.length+' Runde(n).');
+  log(session,'info','Prüfung',skipped?'Prüfung übersprungen.':'Prüfung abgeschlossen'+(v.liveUsed?' (Live-Browser genutzt'+(v.marks.length?', '+v.marks.length+' Markierung(en)':'')+')':'')+' nach '+v.rounds.length+' KI-Runde(n).');
   await completeDevelopment(session);
 }
 
@@ -3657,14 +3715,14 @@ function render(){
 function focusKey(element){
   if(element.id)return {id:element.id};
   if(element.getAttribute('data-ds-field'))return {field:element.getAttribute('data-ds-field'),step:element.getAttribute('data-step-id')||'',kp:element.getAttribute('data-kp-id')||'',
-    finding:element.getAttribute('data-finding-id')||'',edit:element.getAttribute('data-edit-index')||''};
+    finding:element.getAttribute('data-finding-id')||'',edit:element.getAttribute('data-edit-index')||'',mark:element.getAttribute('data-mark-id')||''};
   return null;
 }
 function findByKey(root,key){
   if(!key)return null;
   if(key.id)return document.getElementById(key.id);
   return root.querySelector('[data-ds-field="'+key.field+'"]'+(key.step?'[data-step-id="'+key.step+'"]':'')+(key.kp?'[data-kp-id="'+key.kp+'"]':'')
-    +(key.finding?'[data-finding-id="'+key.finding+'"]':'')+(key.edit?'[data-edit-index="'+key.edit+'"]':''));
+    +(key.finding?'[data-finding-id="'+key.finding+'"]':'')+(key.edit?'[data-edit-index="'+key.edit+'"]':'')+(key.mark?'[data-mark-id="'+key.mark+'"]':''));
 }
 
 function renderNow(){
@@ -3681,6 +3739,7 @@ function renderNow(){
   var openDetails={};
   Array.prototype.forEach.call(root.querySelectorAll('details[data-ds-keep]'),function(item){openDetails[item.getAttribute('data-ds-keep')]=item.open;});
   var session=currentSession();
+  if(session&&liveControllers[session.id])liveControllers[session.id].saveView();
   root.innerHTML=ui.view==='list'||!session?renderListView():renderSessionView(session);
   Array.prototype.forEach.call(root.querySelectorAll('details[data-ds-keep]'),function(item){
     var id=item.getAttribute('data-ds-keep');
@@ -3697,6 +3756,7 @@ function renderNow(){
   }
   if(window.LocalOllama&&typeof window.LocalOllama.bindProviderSelect==='function')window.LocalOllama.bindProviderSelect(root);
   if(session)renderLive(session);
+  if(session&&ui.view!=='list')mountLive(session);
 }
 
 function renderHeader(session){
@@ -3783,7 +3843,7 @@ function renderRequestStage(session){
     +'<label class="ds-field"><span>Arbeits-Branch</span><input type="text" id="ds-workbranch" data-ds-field="setting-workBranch" value="'+esc(s.workBranch||defaultWorkBranch(session))+'"'+(locked?' disabled':'')+'></label>'
     +'<label class="ds-check"><input type="checkbox" data-ds-field="setting-autoPush"'+(s.autoPush?' checked':'')+'><span>Nach jedem Schritt pushen</span></label>'
     +'<label class="ds-check"><input type="checkbox" data-ds-field="setting-createPullRequest"'+(s.createPullRequest?' checked':'')+'><span>Am Ende Pull Request erstellen</span></label>'
-    +'<label class="ds-check"><input type="checkbox" data-ds-field="setting-verify"'+(s.verify!==false?' checked':'')+'><span>Nach der Umsetzung prüfen (isolierter Server, Funktionstests, Live-Browser)</span></label>'
+    +'<label class="ds-check"><input type="checkbox" data-ds-field="setting-verify"'+(s.verify!==false?' checked':'')+'><span>Nach der Umsetzung prüfen (isolierter Server im Live-Browser öffnen)</span></label>'
     +'<label class="ds-check"><input type="checkbox" data-ds-field="setting-docsCommit"'+(s.docsCommit?' checked':'')+'><span>Entwicklungsprotokoll in <code>docs/ki-entwicklung/</code> committen</span></label>'
     +'<label class="ds-field"><span>Prüfbefehl nach jedem Schritt (optional)</span><input type="text" data-ds-field="setting-checkCommand" value="'+esc(s.checkCommand)+'" placeholder="z. B. npm test oder python3 -m unittest"></label>'
     +'</div></details>'
@@ -4095,6 +4155,193 @@ function renderFindings(session,round){
     +'</section>';
 }
 
+/* ---------- live browser & marks ---------- */
+
+var liveControllers={};
+
+function liveController(session){
+  if(typeof window==='undefined'||!window.DevLiveBrowser||typeof document==='undefined')return null;
+  if(!liveControllers[session.id]){
+    liveControllers[session.id]=window.DevLiveBrowser.create({
+      sessionId:session.id,
+      onStartRequest:function(){openLiveVerification(session);},
+      onError:function(message){toast('Live-Browser: '+message,true);},
+      onState:function(status,error){
+        if(status==='failed'&&error)log(session,'error','Live-Browser',error);
+        if(status==='running'){ensureVerification(session).liveUsed=true;scheduleSave(session);}
+      },
+      onMark:function(mark){addMark(session,mark);}
+    });
+  }
+  return liveControllers[session.id];
+}
+
+function mountLive(session){
+  var host=document.getElementById('ds-live-host');
+  var controller=host&&liveController(session);
+  if(controller){controller.attach(host);controller.restoreView();}
+}
+
+function renderLiveCard(session,caps){
+  var v=ensureVerification(session);
+  var available=caps.liveAvailable!==false&&caps.runtimeEnabled!==false;
+  return '<section class="ds-card ds-live-card"><h4>'+icon('travel_explore')+'Live-Browser'
+    +'<span class="ds-hint">'+(v.runtime.startCommand?esc(clip(v.runtime.startCommand,70)):'Startbefehl wird beim Öffnen ermittelt')+'</span></h4>'
+    +(available?'<div id="ds-live-host" class="ds-live-host"></div>'
+      :'<p class="ds-hint">'+icon('info')+(caps.runtimeEnabled===false?'Nicht verfügbar, solange das Ausführen von Projektcode deaktiviert ist.':'Playwright ist auf dem Server nicht installiert (pip install playwright && python3 -m playwright install --with-deps chromium).')+'</p>')
+    +'</section>';
+}
+
+function addMark(session,mark){
+  var v=ensureVerification(session);
+  if(v.marks.length>=20){toast('Höchstens 20 Markierungen – bitte erledigte entfernen.',true);return;}
+  v.marks.push(Object.assign({id:uid(),at:nowIso(),status:'open'},mark));
+  log(session,'info','Live-Browser','Markiert: '+mark.label+' ('+mark.selector+')'+(mark.note?' – '+clip(mark.note,160):'')+' auf '+(mark.url||'/')+'.');
+  scheduleSave(session);
+  render();
+}
+
+function renderMarks(session){
+  var v=ensureVerification(session);
+  if(!v.marks.length)return '';
+  var open=v.marks.filter(function(mark){return mark.status!=='done';});
+  var busy=isRunning(session);
+  return '<section class="ds-card ds-marks"><h4>'+icon('flag')+'Markierte Elemente <span class="ds-count">'+open.length+' offen</span></h4><ul class="ds-mark-list">'
+    +v.marks.map(function(mark){
+      return '<li class="is-'+esc(mark.status)+'">'+(mark.shot?'<img src="'+esc(mark.shot)+'" alt="">':'<span class="ds-mark-noshot">'+icon('crop_free')+'</span>')
+        +'<div><div class="ds-mark-head"><code>'+esc(mark.label)+'</code><small>'+esc(mark.url||'/')+' · '+esc(mark.viewport||'')+(mark.status==='done'?' · an die KI übergeben':'')+'</small>'
+        +iconButton('mark-remove','delete','Markierung entfernen',' data-mark-id="'+esc(mark.id)+'"')+'</div>'
+        +'<small class="ds-mono">'+esc(clip(mark.selector,160))+'</small>'
+        +'<textarea rows="2" data-ds-field="mark-note" data-mark-id="'+esc(mark.id)+'" placeholder="Was soll sich ändern?">'+esc(mark.note||'')+'</textarea></div></li>';
+    }).join('')+'</ul>'
+    +'<div class="ds-actions-inline"><button type="button" class="btn btn-primary" data-ds-action="marks-fix"'+(busy||!open.length?' disabled':'')+'>'+icon('auto_fix_high')+'KI-Korrekturen für '+open.length+' Markierung(en) vorschlagen</button></div>'
+    +'</section>';
+}
+
+// Starts (or reuses) the isolated server and opens the live browser on its ready path. Without a configured start the
+// AI proposes one from the repository; if the AI is not reachable the start derived from the files is used.
+async function openLiveVerification(session){
+  if(isRunning(session))return;
+  await loadCapabilities();
+  if(!capabilities.runtimeEnabled){toast('Das Ausführen von Projektcode ist auf dem Server deaktiviert (PROJECT_DASHBOARD_DEV_CHECKS=1).',true);return;}
+  var v=ensureVerification(session);
+  session.status=session.status==='completed'?'verifying':session.status;
+  v.finishedAt=null;v.skipped=false;
+  ui.stageView='verify';
+  startRunner(session,'verify');
+  render();
+  try{
+    var tree=session.analysis.tree||[];
+    var manifests=MANIFEST_FILES.filter(function(name){return tree.indexOf(name)!==-1;}).slice(0,6);
+    var manifestText=manifests.length?await readFilesBlock(session,manifests,8000):'';
+    if(!v.runtime.startCommand){
+      try{
+        var answer=await aiJson(session,'Prüfserver-Start',buildRuntimeRepairPrompt(session,new Error('Für diese Anwendung ist noch kein Startbefehl konfiguriert. Schlage Installation, Start und Bereit-Pfad vor.'),manifestText),{maxTokens:1500});
+        var proposed=normalizeTestPlan({runtime:answer.data}).runtime;
+        if(proposed.startCommand)adoptRuntime(session,proposed,'Start vorgeschlagen');
+      }catch(aiError){
+        if(isAbort(aiError))throw aiError;
+        log(session,'warn','Prüfserver','KI-Vorschlag für den Start nicht verfügbar ('+clip(aiError.message,200)+').');
+      }
+      if(!v.runtime.startCommand){
+        var guessed=guessRuntime(session);
+        if(!guessed)throw new Error('Kein Startbefehl ermittelbar. Bitte im Bereich „Isolierter Prüfserver“ eintragen.');
+        adoptRuntime(session,guessed,'Start aus dem Dateibaum abgeleitet');
+      }
+    }
+    var runtime=v.runtimeState&&v.runtimeState.state==='running'?await pollRuntime(session):null;
+    if(!runtime||runtime.state!=='running')await startRuntimeWithRepair(session,manifestText);
+    var controller=liveController(session);
+    if(controller){
+      await controller.start(v.runtime.readyPath||'/');
+      log(session,'success','Live-Browser','Geöffnet auf '+(v.runtime.readyPath||'/')+' – die Anwendung kann jetzt live geprüft werden.');
+    }
+  }catch(error){
+    if(!isAbort(error)){log(session,'error','Live-Browser',error.message);toast('Live-Browser: '+error.message,true);}
+  }finally{
+    endRunner(session);updateProgress(session);syncTask(session);scheduleSave(session,true);render();
+  }
+}
+
+function buildMarksFixPrompt(session,marks,codeText,snippetsText){
+  return [
+    'Du bist Senior-Entwickler. Der Nutzer hat die umgesetzte Entwicklung live im Browser geprüft und Seitenelemente markiert, die nicht stimmen. Finde die Ursache im Code und schlage Korrekturen vor.',
+    '','## Auftrag',session.request,'','## Umgesetzte Schritte',implementationSummary(session),
+    '','## Markierungen des Nutzers',
+    marks.map(function(mark,index){
+      var styles=mark.styles?Object.keys(mark.styles).filter(function(key){return ['display','color','background-color','font-size','width','height','margin','padding','visibility','opacity'].indexOf(key)!==-1;})
+        .map(function(key){return key+': '+mark.styles[key];}).join('; '):'';
+      return '### '+(index+1)+'. '+mark.label+' auf '+(mark.url||'/')+' ('+(mark.viewport||'desktop')+')\nSelektor: '+mark.selector
+        +'\nNotiz: '+(mark.note||'(keine – Element prüfen)')+(mark.text?'\nSichtbarer Text: '+clip(mark.text,300):'')+(styles?'\nBerechnete Stile: '+styles:'')
+        +'\nHTML:\n'+clip(mark.html||'',1500);
+    }).join('\n\n'),
+    '','## Relevanter Code',(codeText||'')+(snippetsText?'\n'+snippetsText:'')||'Nicht verfügbar.',
+    '','## Ausgabeformat (strikt)',
+    'ZUSAMMENFASSUNG: <ein bis zwei Sätze>',
+    'Für jede Markierung mit nötiger Änderung ein Befund:',
+    'BEFUND: <kurzer Titel>','SCHWERE: hoch|mittel|niedrig','BESCHREIBUNG: <Ursache und Lösung>','BELEG: <Markierung Nr. und Selektor>',
+    'KORREKTUR:','DATEI: pfad/zur/datei.ext','<<<<<<< SEARCH','<exakt vorhandene Zeilen>','=======','<korrigierte Zeilen>','>>>>>>> REPLACE','ENDE',
+    'Regeln:',
+    '- SEARCH muss exakt aus dem gezeigten Code stammen und genau einmal vorkommen; Zeilennummern gehören nicht zum Code.',
+    '- Ändere nur, was die Notizen verlangen. Ist keine Änderung nötig, antworte nur: KEINE BEFUNDE'
+  ].filter(function(line){return line!=='';}).join('\n');
+}
+
+function markSearchTerms(marks){
+  var terms=[];
+  marks.forEach(function(mark){
+    (mark.selector.match(/#[\w-]+/g)||[]).forEach(function(id){terms.push(id.slice(1));});
+    (String(mark.label).match(/\.[\w-]+/g)||[]).forEach(function(cls){terms.push(cls.slice(1));});
+    var text=String(mark.text||'').trim().split('\n')[0];
+    if(text.length>=4&&text.length<=60)terms.push(text);
+  });
+  return terms.filter(function(term,index){return term&&terms.indexOf(term)===index;}).slice(0,12);
+}
+
+async function requestMarkFixes(session){
+  var v=ensureVerification(session);
+  var marks=v.marks.filter(function(mark){return mark.status!=='done';});
+  if(!marks.length||isRunning(session))return;
+  var round={id:uid(),n:v.rounds.length+1,kind:'marks',startedAt:nowIso(),status:'running',tests:[],browser:null,findings:[],summary:'',
+    phases:[{id:'analysis',title:'KI-Korrekturen zu Markierungen',icon:'auto_fix_high',status:'pending'}]};
+  v.rounds.push(round);
+  startRunner(session,'verify');
+  log(session,'info','Prüfung','Korrekturvorschläge für '+marks.length+' Markierung(en) angefordert.');
+  render();
+  try{
+    setVerifyPhase(session,round,'analysis','active','Code zu den markierten Elementen suchen …');
+    var budget=Math.floor((Number(session.settings.contextChars)||60000)*0.3);
+    var codeText=await readFilesBlock(session,changedFiles(session),budget);
+    var snippetsText='',terms=markSearchTerms(marks);
+    if(terms.length){
+      try{snippetsText=snippetsBlock(((await api('POST','/api/dev/search',{sessionId:session.id,terms:terms,maxBytes:12000})).snippets||[]).slice(0,8));}
+      catch(searchError){log(session,'debug','Prüfung','Codesuche übersprungen: '+searchError.message);}
+    }
+    setVerifyPhase(session,round,'analysis','active','KI erstellt Korrekturen …');
+    var text,truncated=false;
+    try{text=(await ai(session,'Korrekturen zu Markierungen',buildMarksFixPrompt(session,marks,codeText,snippetsText),{maxTokens:session.settings.maxOutputTokens})).text;}
+    catch(aiError){
+      if(!(isTruncated(aiError)||aiError.code==='AI_LOOP')||!aiError.partial)throw aiError;
+      text=aiError.partial;truncated=true;
+    }
+    var parsed=parseFindings(text);
+    if(truncated)parsed.findings=parsed.findings.filter(function(finding){return finding.complete;});
+    round.findings=parsed.findings;
+    round.summary=parsed.summary||(parsed.findings.length?'':'Keine Änderungen nötig.');
+    round.findings.forEach(function(finding){if(finding.edits.length)finding.decision='accepted';});
+    marks.forEach(function(mark){mark.status='done';});
+    round.status='done';round.finishedAt=nowIso();
+    setVerifyPhase(session,round,'analysis','done',round.findings.length+' Vorschlag/Vorschläge');
+    log(session,round.findings.length?'warn':'success','Prüfung',round.findings.length+' Korrekturvorschlag/-vorschläge zu den Markierungen – bitte prüfen und anwenden.');
+  }catch(error){
+    round.status=isAbort(error)?'stopped':'failed';round.error=isAbort(error)?'Gestoppt':error.message;round.finishedAt=nowIso();
+    round.phases.forEach(function(phase){if(phase.status==='active')phase.status=isAbort(error)?'skipped':'error';});
+    if(!isAbort(error)){log(session,'error','Prüfung','Korrekturvorschläge fehlgeschlagen: '+error.message);toast('Korrekturvorschläge: '+error.message,true);}
+  }finally{
+    endRunner(session);updateProgress(session);syncTask(session);scheduleSave(session,true);render();
+  }
+}
+
 function renderVerifyStage(session){
   var v=ensureVerification(session);
   var round=currentRound(session);
@@ -4108,7 +4355,10 @@ function renderVerifyStage(session){
   var logs=(v.runtimeLogs||[]).slice(-150).map(function(entry){return (entry.source==='system'?'▸ ':'')+entry.text;}).join('\n');
   var consoleState=Object.assign({method:'GET',path:'/',body:''},v.console||{});
   var history=v.rounds.slice(0,-1).reverse();
-  return '<div class="ds-stage-intro">'+icon('bug_report')+'<div><h3>Implementierung prüfen</h3><p>Nach der Umsetzung startet die Prüfung automatisch: Die KI leitet aus Auftrag und Diffs Startbefehl, Funktionstests und ein Browser-Szenario für die umgesetzte Funktion ab. Die Anwendung läuft isoliert auf dem Server, ein Browser bedient die Oberfläche live, und gefundene Fehler kommen als Korrekturvorschläge zur Freigabe. Nach dem Anwenden wird erneut geprüft.</p></div></div>'
+  return '<div class="ds-stage-intro">'+icon('bug_report')+'<div><h3>Implementierung prüfen</h3><p>Die Anwendung läuft isoliert auf dem Server und öffnet sich im Live-Browser: Klicke, tippe und scrolle wie gewohnt, um die umgesetzte Funktion selbst auszuprobieren. Der Inspektor markiert Seitenelemente; Konsole, Netzwerk und Speicher helfen beim Debuggen. Markierte Elemente mit Notiz werden auf Wunsch zu Korrekturvorschlägen der KI. Eine automatische KI-Prüfung ist optional.</p></div></div>'
+    +(caps.runtimeEnabled===false?'<p class="ds-error">'+icon('block')+'Das Ausführen von Projektcode ist auf dem Server deaktiviert. Freischalten mit PROJECT_DASHBOARD_DEV_CHECKS=1 – oder die Prüfung überspringen.</p>':'')
+    +renderLiveCard(session,caps)
+    +renderMarks(session)
     +(caps.runtimeEnabled===false?'<p class="ds-error">'+icon('block')+'Das Ausführen von Projektcode ist auf dem Server deaktiviert. Freischalten mit PROJECT_DASHBOARD_DEV_CHECKS=1 – oder die Prüfung überspringen.</p>':'')
     +'<div class="ds-verify-grid">'
     +'<section class="ds-card"><h4>'+icon('dns')+'Isolierter Prüfserver <span class="ds-runtime-state is-'+esc(rt.state)+'">'+esc(stateLabels[rt.state]||rt.state)+(rt.state==='running'&&rt.port?' · 127.0.0.1:'+rt.port:'')+'</span></h4>'
@@ -4120,7 +4370,7 @@ function renderVerifyStage(session){
     +'<button type="button" class="btn btn-secondary" data-ds-action="runtime-stop"'+(rt.state==='running'||rt.state==='starting'||rt.state==='installing'?'':' disabled')+'>'+icon('stop')+'Stoppen</button></div>'
     +'<details class="ds-diff-wrap" data-ds-keep="runtime-logs"><summary>'+icon('terminal')+'Server-Log ('+(v.runtimeLogs||[]).length+')</summary><pre class="ds-raw ds-runtime-log">'+esc(logs||'Noch keine Ausgabe.')+'</pre></details>'
     +'</section>'
-    +'<section class="ds-card"><h4>'+icon('tune')+'Prüfung</h4>'
+    +'<section class="ds-card"><h4>'+icon('smart_toy')+'Automatische KI-Prüfung (optional)</h4><p class="ds-hint">Die KI erstellt Funktionstests und ein Browser-Szenario und wertet Fehler aus.</p>'
     +'<label class="ds-field"><span>Prüfauftrag (optional) – was soll die KI besonders prüfen?</span><textarea rows="3" data-ds-field="verify-focus" placeholder="z. B. Liefert /api/login bei falschem Passwort 401? Funktioniert die Suche mit Umlauten?"'+(running?' disabled':'')+'>'+esc(v.focus)+'</textarea></label>'
     +'<label class="ds-check"><input type="checkbox" data-ds-field="verify-opt-api"'+(v.options.api?' checked':'')+'><span>Funktionstests (Verhalten & Antworten per HTTP)</span></label>'
     +'<label class="ds-check"><input type="checkbox" data-ds-field="verify-opt-browser"'+(v.options.browser?' checked':'')+(caps.browserAvailable?'':' disabled')+'><span>Live-Browser-Prüfung'+(caps.browserAvailable?'':' (Playwright auf dem Server nicht verfügbar)')+'</span></label>'
@@ -4128,9 +4378,9 @@ function renderVerifyStage(session){
     +'<label class="ds-field"><span>Browser-Tempo zum Zuschauen</span><select data-ds-field="verify-opt-slowMo">'
     +[[900,'Langsam'],[350,'Normal'],[0,'Schnell']].map(function(item){return '<option value="'+item[0]+'"'+(Number(v.options.slowMo)===item[0]?' selected':'')+'>'+item[1]+'</option>';}).join('')+'</select></label>'
     +'<div class="ds-actions-inline">'+(verifying?'<button type="button" class="btn btn-secondary ds-danger" data-ds-action="verify-stop">'+icon('stop_circle')+'Prüfung stoppen</button>'
-      :'<button type="button" class="btn btn-primary" data-ds-action="verify-start"'+(running||caps.runtimeEnabled===false?' disabled':'')+'>'+icon('play_arrow')+(finished?'Erneut prüfen':'Prüfung starten')+' (Runde '+(v.rounds.length+1)+')</button>')+'</div>'
+      :'<button type="button" class="btn btn-primary" data-ds-action="verify-start"'+(running||caps.runtimeEnabled===false?' disabled':'')+'>'+icon('play_arrow')+'KI-Prüfung starten (Runde '+(v.rounds.length+1)+')</button>')+'</div>'
     +'</section></div>'
-    +(round?'<section class="ds-card"><h4>'+icon('fact_check')+'Prüfrunde '+round.n+(round.status==='running'?'':' · '+esc(round.status==='done'?'abgeschlossen':round.status==='stopped'?'gestoppt':'fehlgeschlagen'))+'</h4>'
+    +(round?'<section class="ds-card"><h4>'+icon(round.kind==='marks'?'auto_fix_high':'fact_check')+(round.kind==='marks'?'Korrekturen zu Markierungen':'Prüfrunde '+round.n)+(round.status==='running'?'':' · '+esc(round.status==='done'?'abgeschlossen':round.status==='stopped'?'gestoppt':'fehlgeschlagen'))+'</h4>'
       +renderPhaseList(round.phases)+(round.error?'<p class="ds-error">'+icon('error')+esc(round.error)+'</p>':'')
       +(round.fixCommit?'<p class="ds-hint">'+icon('commit')+'Korrekturen: <a class="ds-sha" href="'+esc(round.fixCommit.url)+'" target="_blank" rel="noopener noreferrer">'+esc(round.fixCommit.sha.slice(0,7))+'</a></p>':'')+'</section>':'')
     +renderBrowserCard(session,round)
@@ -4152,8 +4402,8 @@ function renderVerifyStage(session){
       }).join('')+'</ul></details>':'')
     +'<footer class="ds-actions">'
     +(finished?'<button type="button" class="btn btn-primary" data-ds-action="stage" data-stage="done">'+icon('verified')+'Zum Abschluss</button>'
-      :(!v.rounds.length?'<button type="button" class="btn btn-secondary" data-ds-action="verify-skip"'+(running?' disabled':'')+'>'+icon('skip_next')+'Prüfung überspringen</button>':'')
-       +'<button type="button" class="btn btn-primary" data-ds-action="verify-finish"'+(running||!v.rounds.length?' disabled':'')+'>'+icon('verified')+'Prüfung abschließen & Abschluss starten</button>')
+      :(!v.rounds.length&&!v.marks.length&&!v.liveUsed?'<button type="button" class="btn btn-secondary" data-ds-action="verify-skip"'+(running?' disabled':'')+'>'+icon('skip_next')+'Prüfung überspringen</button>':'')
+       +'<button type="button" class="btn btn-primary" data-ds-action="verify-finish"'+(running?' disabled':'')+'>'+icon('verified')+'Prüfung abschließen & Abschluss starten</button>')
     +'</footer>';
 }
 
@@ -4461,6 +4711,14 @@ function handleAction(action,target){
     case 'retry-pr':retryPullRequest(session);return;
     case 'open-task':openTask(session);return;
     case 'verify-start':runVerificationRound(session);return;
+    case 'live-open':openLiveVerification(session);return;
+    case 'marks-fix':requestMarkFixes(session);return;
+    case 'mark-remove':{
+      var marks=ensureVerification(session).marks,markId=target.getAttribute('data-mark-id');
+      var markIndex=marks.findIndex(function(item){return item.id===markId;});
+      if(markIndex!==-1)marks.splice(markIndex,1);
+      scheduleSave(session);render();return;
+    }
     case 'verify-stop':
       stopRunner(session);
       api('POST','/api/dev/browser/stop',{sessionId:session.id}).catch(function(){});
@@ -4585,9 +4843,13 @@ function handleField(target){
     }else session.settings[key]=typeof DEFAULT_SETTINGS[key]==='boolean'?!!value:String(value).trim();
     if(key==='workBranch')session.settings.workBranchManual=true;
     if(key==='engine'){render();if(value==='copilot')loadCopilotStatus(false);}
-  }else if(field.indexOf('runtime-')===0||field.indexOf('verify-')===0||field.indexOf('console-')===0||field==='finding-edit'){
+  }else if(field.indexOf('runtime-')===0||field.indexOf('verify-')===0||field.indexOf('console-')===0||field==='finding-edit'||field==='mark-note'){
     var v=ensureVerification(session);
-    if(field.indexOf('runtime-')===0)v.runtime[field.slice(8)]=String(value).trim();
+    if(field==='mark-note'){
+      var mark=v.marks.find(function(item){return item.id===target.getAttribute('data-mark-id');});
+      if(mark){mark.note=String(value);if(mark.status==='done'){mark.status='open';render();}}
+    }
+    else if(field.indexOf('runtime-')===0)v.runtime[field.slice(8)]=String(value).trim();
     else if(field==='verify-focus')v.focus=String(value);
     else if(field==='verify-opt-slowMo')v.options.slowMo=Number(value)||0;
     else if(field.indexOf('verify-opt-')===0)v.options[field.slice(11)]=!!value;
@@ -4705,7 +4967,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,ensureVerification:ensureVerification,stageReachable:stageReachable,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

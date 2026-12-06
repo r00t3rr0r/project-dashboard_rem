@@ -26,6 +26,7 @@ import repo_search
 import dev_workspace
 import dev_runtime
 import dev_browser
+import dev_live
 import dev_copilot
 import screenshot_capture
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
@@ -3118,7 +3119,8 @@ class StorageHandler(BaseHTTPRequestHandler):
         try:
             if parsed.path == '/api/dev/capabilities':
                 result = {'ok': True, 'checksEnabled': DEV_CHECKS_ENABLED, 'maxEdits': dev_workspace.MAX_EDITS,
-                          'runtimeEnabled': DEV_CHECKS_ENABLED, 'browserAvailable': DEV_CHECKS_ENABLED and dev_browser.available()}
+                          'runtimeEnabled': DEV_CHECKS_ENABLED, 'browserAvailable': DEV_CHECKS_ENABLED and dev_browser.available(),
+                          'liveAvailable': DEV_CHECKS_ENABLED and dev_live.available()}
             elif parsed.path == '/api/dev/sessions':
                 result = {'ok': True, 'sessions': dev_workspace.list_sessions(DEV_SESSIONS_DIR, param('projectId'))}
             elif parsed.path == '/api/dev/session':
@@ -3136,10 +3138,15 @@ class StorageHandler(BaseHTTPRequestHandler):
                 session_id = dev_workspace.validate_session_id(param('sessionId'))
                 dev_runtime.touch(session_id)
                 result = dev_browser.snapshot(session_id, int(param('sinceFrame') or -1))
+            elif parsed.path == '/api/dev/live':
+                session_id = dev_workspace.validate_session_id(param('sessionId'))
+                dev_runtime.touch(session_id)
+                result = dev_live.snapshot(session_id, int(param('sinceFrame') or -1), int(param('sinceConsole') or 0),
+                                           int(param('sinceNetwork') or 0))
             else:
                 self._send_json({'error': 'Nicht gefunden.'}, status=404)
                 return
-        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError, dev_copilot.CopilotError) as exc:
+        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError, dev_live.LiveError, dev_copilot.CopilotError) as exc:
             self._send_json({'error': str(exc)}, status=exc.status)
             return
         except ValueError:
@@ -3193,7 +3200,7 @@ class StorageHandler(BaseHTTPRequestHandler):
                     result['push'] = dev_workspace.push(DEV_WORKSPACE_DIR, session_id, token)
             elif path == '/api/dev/push':
                 result = dev_workspace.push(DEV_WORKSPACE_DIR, session_id, token)
-            elif path.startswith('/api/dev/runtime/') or path.startswith('/api/dev/browser/'):
+            elif path.startswith('/api/dev/runtime/') or path.startswith('/api/dev/browser/') or path.startswith('/api/dev/live/'):
                 result = self._handle_dev_verification(path, payload)
                 if result is None:
                     return
@@ -3206,7 +3213,7 @@ class StorageHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json({'error': 'Nicht gefunden.'}, status=404)
                 return
-        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError, dev_copilot.CopilotError) as exc:
+        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError, dev_live.LiveError, dev_copilot.CopilotError) as exc:
             self._send_json({'error': str(exc)}, status=exc.status)
             return
         except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
@@ -3263,7 +3270,12 @@ class StorageHandler(BaseHTTPRequestHandler):
     def _handle_dev_verification(self, path, payload):
         session_id = dev_workspace.validate_session_id(payload.get('sessionId'))
         if path.endswith('/stop'):
-            return dev_runtime.stop(session_id) if path.startswith('/api/dev/runtime/') else dev_browser.stop(session_id)
+            if path.startswith('/api/dev/live/'):
+                return dev_live.stop(session_id)
+            if path.startswith('/api/dev/runtime/'):
+                dev_live.stop(session_id)
+                return dev_runtime.stop(session_id)
+            return dev_browser.stop(session_id)
         if not DEV_CHECKS_ENABLED:
             self._send_json({'error': 'Das Ausfuehren von Projektcode ist deaktiviert. Setze PROJECT_DASHBOARD_DEV_CHECKS=1 nach eigener Pruefung.'}, status=403)
             return None
@@ -3276,6 +3288,14 @@ class StorageHandler(BaseHTTPRequestHandler):
                                        payload.get('body'), payload.get('timeout') or 20)
         if path == '/api/dev/browser/run':
             return dev_browser.start(session_id, dev_runtime.base_url(session_id), payload.get('steps'), payload.get('slowMo', 350))
+        if path == '/api/dev/live/start':
+            return dev_live.start(session_id, dev_runtime.base_url(session_id), payload.get('path') or '/', payload.get('viewport') or 'desktop')
+        if path == '/api/dev/live/input':
+            dev_runtime.touch(session_id)
+            return dev_live.send_input(session_id, payload.get('events'))
+        if path == '/api/dev/live/command':
+            dev_runtime.touch(session_id)
+            return dev_live.command(session_id, str(payload.get('command') or ''), payload.get('args'))
         raise dev_workspace.DevWorkspaceError('Nicht gefunden.', status=404)
 
     def _handle_dev_session_delete(self, parsed):
@@ -3283,6 +3303,7 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         params = parse_qs(parsed.query or '')
         try:
+            dev_live.stop(str((params.get('sessionId') or [''])[0]).strip())
             dev_runtime.stop(str((params.get('sessionId') or [''])[0]).strip())
             dev_copilot.close(str((params.get('sessionId') or [''])[0]).strip())
             result = dev_workspace.delete_session(DEV_SESSIONS_DIR, DEV_WORKSPACE_DIR,
@@ -4012,5 +4033,6 @@ if __name__ == '__main__':
     try:
         httpd.serve_forever()
     finally:
+        dev_live.stop_all()
         dev_runtime.stop_all()
         dev_copilot.stop_all()

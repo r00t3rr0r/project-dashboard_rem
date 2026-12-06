@@ -426,14 +426,14 @@ test('a new verification round reopens a completed or skipped verification',asyn
   assert.equal(session.status,'verifying');
 });
 
-test('after the implementation the verification starts by itself, repairs the server start and verifies the UI change in the browser',async()=>{
+test('after the implementation the server for the live check starts by itself; the AI check stays optional and verifies the UI change',async()=>{
   const calls=[];
   let starts=0;
   const fetch=async(url,init)=>{
     const body=init&&init.body?JSON.parse(init.body):{};
     calls.push({url,body});
     const reply=data=>({ok:true,status:200,json:async()=>data});
-    if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true,browserAvailable:true,checksEnabled:true});
+    if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true,browserAvailable:true,liveAvailable:true,checksEnabled:true});
     if(url==='/api/dev/workspace')return reply({action:'reused',baseBranch:'main',currentBranch:'ki/x',head:'a',files:[{path:'public/index.html'}],totalFiles:1});
     if(url==='/api/dev/files')return reply({files:body.paths.map(path=>({path,exists:true,lines:1,chars:40,content:'<button id="dark">Dunkel</button>'}))});
     if(url==='/api/dev/runtime/start'){starts++;return reply({ok:true,state:'starting'});}
@@ -443,9 +443,10 @@ test('after the implementation the verification starts by itself, repairs the se
   };
   const prompts=[];
   const answers=[
+    JSON.stringify({installCommand:'npm ci',startCommand:'npm start',readyPath:'/'}),
+    JSON.stringify({installCommand:'',startCommand:'python3 -m http.server $PORT --bind 127.0.0.1 --directory public',readyPath:'/'}),
     JSON.stringify({runtime:{startCommand:''},apiTests:[],browser:null}),
-    JSON.stringify({name:'Dunkelmodus',steps:[{action:'goto',path:'/'},{action:'click',selector:'#dark'},{action:'expectVisible',selector:'body.dark'}]}),
-    JSON.stringify({installCommand:'',startCommand:'python3 -m http.server $PORT --bind 127.0.0.1 --directory public',readyPath:'/'})
+    JSON.stringify({name:'Dunkelmodus',steps:[{action:'goto',path:'/'},{action:'click',selector:'#dark'},{action:'expectVisible',selector:'body.dark'}]})
   ];
   const {api}=load({fetch,LocalOllama:{generate:async(_path,payload)=>{prompts.push(payload.devPrompt||payload.prompt);return {text:answers[prompts.length-1],model:'m'};}}});
   const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
@@ -456,15 +457,66 @@ test('after the implementation the verification starts by itself, repairs the se
   session.plan=api.normalizePlan({steps:[{title:'Schalter einbauen',description:'Button #dark in public/index.html',files:['public/index.html']}]});
   Object.assign(session.plan.steps[0],{status:'done',diff:{files:[{path:'public/index.html',added:1,removed:0}],patch:'+<button id="dark">Dunkel</button>'}});
   await api.runExecution(session);
-  const round=session.verification.rounds[0];
-  assert.equal(round.status,'done',round.error);
-  assert.match(prompts[0],/Was die Umsetzung geändert hat[\s\S]*\+<button id="dark">[\s\S]*"browser" ist Pflicht/);
-  assert.equal(round.browser.name,'Dunkelmodus');
-  assert.equal(calls.find(call=>call.url==='/api/dev/browser/run').body.steps.length,3);
-  assert.equal(calls.filter(call=>call.url==='/api/dev/runtime/start')[0].body.startCommand,'python3 -m http.server $PORT --bind 127.0.0.1');
+  assert.equal(session.status,'verifying');
+  assert.equal(session.verification.rounds.length,0,'no automatic AI round');
+  const runtimeStarts=calls.filter(call=>call.url==='/api/dev/runtime/start');
+  assert.equal(runtimeStarts[0].body.startCommand,'python3 -m http.server $PORT --bind 127.0.0.1');
+  assert.equal(runtimeStarts[0].body.installCommand,'');
+  assert.equal(runtimeStarts[0].body.readyPath,'/public/');
   assert.equal(session.verification.runtime.startCommand,'python3 -m http.server $PORT --bind 127.0.0.1 --directory public');
   assert.equal(starts,2);
-  assert.equal(session.status,'verifying');
+  assert.ok(session.log.some(entry=>/Start aus dem Dateibaum abgeleitet/.test(entry.msg)));
+
+  await api.runVerificationRound(session);
+  const round=session.verification.rounds[0];
+  assert.equal(round.status,'done',round.error);
+  assert.match(prompts[2],/Was die Umsetzung geändert hat[\s\S]*\+<button id="dark">[\s\S]*"browser" ist Pflicht/);
+  assert.equal(round.browser.name,'Dunkelmodus');
+  assert.equal(calls.find(call=>call.url==='/api/dev/browser/run').body.steps.length,3);
+  assert.equal(starts,2,'the running server is reused');
+});
+
+test('marked elements become AI correction proposals that reopen the live check after applying',async()=>{
+  const calls=[];
+  const fetch=async(url,init)=>{
+    const body=init&&init.body?JSON.parse(init.body):{};
+    calls.push({url,body});
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true,liveAvailable:true});
+    if(url==='/api/dev/files')return reply({files:body.paths.map(path=>({path,exists:true,lines:1,chars:40,content:'<button id="save">Sichern</button>'}))});
+    if(url==='/api/dev/search')return reply({snippets:[{path:'app.html',line:3,text:'<button id="save">Sichern</button>'}]});
+    if(url==='/api/dev/apply')return reply({ok:true,files:[{path:'app.html',added:1,removed:1}],patch:'-Sichern\n+Speichern'});
+    if(url==='/api/dev/commit')return reply({ok:true,sha:'e'.repeat(40)});
+    if(url.startsWith('/api/dev/runtime?'))return reply({state:'running',port:4321,logs:[]});
+    return reply({ok:true});
+  };
+  const prompts=[];
+  const answer='ZUSAMMENFASSUNG: Beschriftung falsch.\nBEFUND: Button heißt Sichern statt Speichern\nSCHWERE: mittel\nBESCHREIBUNG: Text anpassen\nBELEG: Markierung 1\nKORREKTUR:\nDATEI: app.html\n<<<<<<< SEARCH\n<button id="save">Sichern</button>\n=======\n<button id="save">Speichern</button>\n>>>>>>> REPLACE\nENDE';
+  const {api}=load({fetch,LocalOllama:{generate:async(_path,payload)=>{prompts.push(payload.devPrompt);return {text:answer,model:'m'};}}});
+  const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'Speichern-Button',title:'Speichern',status:'verifying',execution:{commits:[]},analysis:{tree:['app.html']}});
+  Object.assign(session.settings,{workBranch:'ki/x',autoPush:false});
+  session.plan=api.normalizePlan({steps:[{title:'Button',files:['app.html']}]});
+  session.plan.steps[0].status='done';
+  const v=api.ensureVerification(session);
+  v.runtime.startCommand='python3 -m http.server $PORT --bind 127.0.0.1';
+  v.runtimeState={state:'running',port:4321};
+  v.marks.push({id:'m1',status:'open',selector:'#save',label:'button#save',text:'Sichern',html:'<button id="save">Sichern</button>',url:'/app.html',note:'Soll „Speichern“ heißen'});
+  await api.requestMarkFixes(session);
+  const round=v.rounds[0];
+  assert.equal(round.kind,'marks');
+  assert.equal(round.status,'done',round.error);
+  assert.match(prompts[0],/Markierungen des Nutzers[\s\S]*Selektor: #save[\s\S]*Notiz: Soll „Speichern“ heißen/);
+  assert.deepEqual(calls.find(call=>call.url==='/api/dev/search').body.terms,['save','Sichern']);
+  assert.equal(round.findings[0].decision,'accepted');
+  assert.equal(v.marks[0].status,'done');
+  await api.applyFindings(session);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(round.findings[0].applied,true);
+  assert.ok(calls.some(call=>call.url==='/api/dev/runtime/stop'));
+  assert.equal(v.rounds.length,1,'no automatic AI round after mark corrections');
+  assert.equal(calls.filter(call=>call.url==='/api/dev/runtime/start').length,1,'server restarted for the live check');
 });
 
 test('a looping test plan keeps its complete part and a failed plan falls back to a basic check instead of failing the round',async()=>{
@@ -509,6 +561,23 @@ test('a looping test plan keeps its complete part and a failed plan falls back t
   assert.equal(fallback.tests[0].name,'Startseite erreichbar');
   assert.equal(fallback.browser.steps[0].action,'goto');
   assert.ok(second.session.log.some(entry=>/Basis-Prüfplan/.test(entry.msg)));
+});
+
+test('proposed server starts are checked against the repository and use $PORT',()=>{
+  const {api}=load();
+  const session=api.createSession({id:'p1',title:'Dashboard',github:{owner:'acme',repo:'dash'}});
+  session.analysis={tree:['app.html','storage_server.py','modules/app.js']};
+  const broken=api.sanitizeRuntime(session,{installCommand:'npm ci',startCommand:'python3 -m http.server 8766',readyPath:'/app.html'});
+  assert.equal(broken.runtime.installCommand,'');
+  assert.equal(broken.runtime.startCommand,'python3 -m http.server $PORT --bind 127.0.0.1');
+  assert.equal(broken.runtime.readyPath,'/app.html');
+  assert.equal(api.sanitizeRuntime(session,{startCommand:'python3 -m http.server $PORT --bind 127.0.0.1'}).notes.length,0);
+  assert.equal(api.sanitizeRuntime(session,{startCommand:'python3 manage.py runserver 0.0.0.0:8000'}).runtime.startCommand,'');
+  assert.equal(api.sanitizeRuntime(session,{startCommand:'uvicorn app:api --port 8000'}).runtime.startCommand,'uvicorn app:api --port $PORT');
+  session.analysis.tree.push('package.json');
+  assert.equal(api.sanitizeRuntime(session,{installCommand:'npm ci',startCommand:'npm start'}).runtime.installCommand,'npm install');
+  session.analysis.tree=['app.html'];
+  assert.deepEqual(JSON.parse(JSON.stringify(api.guessRuntime(session))),{installCommand:'',startCommand:'python3 -m http.server $PORT --bind 127.0.0.1',readyPath:'/app.html'});
 });
 
 test('repetition detection catches looping output but not ordinary code',()=>{
