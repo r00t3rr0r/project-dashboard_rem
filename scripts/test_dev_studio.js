@@ -426,6 +426,47 @@ test('a new verification round reopens a completed or skipped verification',asyn
   assert.equal(session.status,'verifying');
 });
 
+test('after the implementation the verification starts by itself, repairs the server start and verifies the UI change in the browser',async()=>{
+  const calls=[];
+  let starts=0;
+  const fetch=async(url,init)=>{
+    const body=init&&init.body?JSON.parse(init.body):{};
+    calls.push({url,body});
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true,browserAvailable:true,checksEnabled:true});
+    if(url==='/api/dev/workspace')return reply({action:'reused',baseBranch:'main',currentBranch:'ki/x',head:'a',files:[{path:'public/index.html'}],totalFiles:1});
+    if(url==='/api/dev/files')return reply({files:body.paths.map(path=>({path,exists:true,lines:1,chars:40,content:'<button id="dark">Dunkel</button>'}))});
+    if(url==='/api/dev/runtime/start'){starts++;return reply({ok:true,state:'starting'});}
+    if(url.startsWith('/api/dev/runtime?'))return reply(starts===1?{state:'failed',error:'Port nicht erreichbar',logs:[]}:{state:'running',port:4321,logs:[]});
+    if(url.startsWith('/api/dev/browser?'))return reply({state:'done',url:'/',steps:[{index:0,action:'goto',target:'/',status:'passed'},{index:1,action:'click',target:'#dark',status:'passed'}],console:[],pageErrors:[],network:[]});
+    return reply({ok:true});
+  };
+  const prompts=[];
+  const answers=[
+    JSON.stringify({runtime:{startCommand:''},apiTests:[],browser:null}),
+    JSON.stringify({name:'Dunkelmodus',steps:[{action:'goto',path:'/'},{action:'click',selector:'#dark'},{action:'expectVisible',selector:'body.dark'}]}),
+    JSON.stringify({installCommand:'',startCommand:'python3 -m http.server $PORT --bind 127.0.0.1 --directory public',readyPath:'/'})
+  ];
+  const {api}=load({fetch,LocalOllama:{generate:async(_path,payload)=>{prompts.push(payload.devPrompt||payload.prompt);return {text:answers[prompts.length-1],model:'m'};}}});
+  const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'Dunkelmodus-Schalter',title:'Dunkelmodus'});
+  Object.assign(session.settings,{baseBranch:'main',workBranch:'ki/x',docsCommit:false,createPullRequest:false,autoPush:false});
+  session.analysis={tree:['public/index.html']};
+  session.plan=api.normalizePlan({steps:[{title:'Schalter einbauen',description:'Button #dark in public/index.html',files:['public/index.html']}]});
+  Object.assign(session.plan.steps[0],{status:'done',diff:{files:[{path:'public/index.html',added:1,removed:0}],patch:'+<button id="dark">Dunkel</button>'}});
+  await api.runExecution(session);
+  const round=session.verification.rounds[0];
+  assert.equal(round.status,'done',round.error);
+  assert.match(prompts[0],/Was die Umsetzung geändert hat[\s\S]*\+<button id="dark">[\s\S]*"browser" ist Pflicht/);
+  assert.equal(round.browser.name,'Dunkelmodus');
+  assert.equal(calls.find(call=>call.url==='/api/dev/browser/run').body.steps.length,3);
+  assert.equal(calls.filter(call=>call.url==='/api/dev/runtime/start')[0].body.startCommand,'python3 -m http.server $PORT --bind 127.0.0.1');
+  assert.equal(session.verification.runtime.startCommand,'python3 -m http.server $PORT --bind 127.0.0.1 --directory public');
+  assert.equal(starts,2);
+  assert.equal(session.status,'verifying');
+});
+
 test('repetition detection catches looping output but not ordinary code',()=>{
   const {api}=load();
   const head='DATEI: a.js\n<<<<<<< SEARCH\nconst a = 1;\n=======\nconst a = 2;\n>>>>>>> REPLACE\n';

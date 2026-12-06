@@ -391,9 +391,12 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
 4. **Umsetzung** – je Schritt: Kontext laden, Code mit KI erzeugen (SEARCH/REPLACE-Blöcke), atomar anwenden,
    optional prüfen, committen und pushen. Nicht anwendbare Änderungen, fehlgeschlagene Prüfungen und abgeschnittene
    Antworten werden automatisch korrigiert (einstellbare Versuche). Pausieren, Stoppen, Wiederholen, Überspringen.
-5. **Prüfung** – Die Anwendung startet isoliert aus der Arbeitskopie (eigene Prozessgruppe, freier Port auf
+5. **Prüfung** – Startet nach der Umsetzung automatisch. Die Anwendung startet isoliert aus der Arbeitskopie (eigene Prozessgruppe, freier Port auf
    127.0.0.1, Umgebung ohne Secrets und Dashboard-Variablen, Stopp bei Leerlauf oder Serverende). Die KI erstellt
-   einen Prüfplan: HTTP-Funktionstests mit Erwartungen an Status, Inhalt und JSON-Felder sowie ein Browser-Szenario.
+   aus Auftrag und Diffs der Umsetzung einen Prüfplan: Startbefehl (sonst aus dem Dateibaum abgeleitet und bei
+   Startfehlern anhand des Server-Logs korrigiert), HTTP-Funktionstests mit Erwartungen an Status, Inhalt und
+   JSON-Felder sowie – bei geänderter Oberfläche verpflichtend – ein Browser-Szenario, das die umgesetzte Funktion
+   bedient und ihr Ergebnis prüft.
    Das Szenario läuft in einem Headless-Chromium (Playwright) auf dem Server; Screenshots, Schritte, Konsolen- und
    Netzwerkfehler erscheinen live im Prüfbereich. Ein optionaler Prüfauftrag lenkt die KI, eine Anfrage-Konsole
    erlaubt eigene Requests. Die KI wertet Fehler aus und schlägt Befunde mit Korrekturen vor (Schwere, Beleg,

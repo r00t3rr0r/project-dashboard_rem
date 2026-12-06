@@ -2293,7 +2293,7 @@ async function retryPullRequest(session){
 async function runExecution(session){
   if(!session.plan||!session.plan.steps.length){toast('Es gibt keinen Plan zum Umsetzen.',true);return;}
   if(isRunning(session))return;
-  var token=githubToken();
+  var token=githubToken(),autoVerify=false;
   if(!token&&(session.settings.autoPush||session.settings.createPullRequest)){
     toast('Für Push und Pull Request wird ein GitHub Token benötigt (Projekt, Mitarbeiterprofil oder zentraler Token). Alternativ Push und Pull Request in den Einstellungen deaktivieren.',true);
     return;
@@ -2334,8 +2334,13 @@ async function runExecution(session){
       session.status='verifying';
       ensureVerification(session);
       log(session,'success','Umsetzung','Alle Schritte umgesetzt – jetzt folgt die Prüfung: Funktionen am isolierten Server testen, Live-Browser beobachten, Befunde freigeben.');
-      if(!capabilities||!capabilities.runtimeEnabled)log(session,'warn','Umsetzung','Das Ausführen von Projektcode ist auf dem Server deaktiviert (PROJECT_DASHBOARD_DEV_CHECKS=1) – Prüfrunden sind erst nach dem Freischalten möglich.');
-      toast('KI-Entwicklung „'+session.title+'“: Umsetzung fertig – bitte die Prüfung starten.');
+      if(capabilities&&capabilities.runtimeEnabled){
+        autoVerify=true;
+        toast('KI-Entwicklung „'+session.title+'“: Umsetzung fertig – die Prüfung startet automatisch.');
+      }else{
+        log(session,'warn','Umsetzung','Das Ausführen von Projektcode ist auf dem Server deaktiviert (PROJECT_DASHBOARD_DEV_CHECKS=1) – Prüfrunden sind erst nach dem Freischalten möglich.');
+        toast('KI-Entwicklung „'+session.title+'“: Umsetzung fertig – die Prüfung ist auf dem Server deaktiviert.');
+      }
     }else if(!remaining.length&&!runners[session.id].pauseRequested){
       await finalize(session);
       session.status='completed';
@@ -2358,6 +2363,7 @@ async function runExecution(session){
     scheduleSave(session,true);
     render();
   }
+  if(autoVerify)await runVerificationRound(session);
 }
 
 /* ---------- verification (Prüfung) ---------- */
@@ -2484,6 +2490,83 @@ function implementationSummary(session){
   }).join('\n');
 }
 
+// What the implementation actually did: step goals plus the committed diffs, so tests target the real changes.
+function implementationDetails(session,budget){
+  var steps=session.plan.steps.filter(function(step){return step.status==='done';});
+  var text=steps.map(function(step,index){
+    return '### '+(index+1)+'. '+step.title+(step.description?'\n'+clip(step.description,600):'')+(step.summary?'\nErgebnis: '+step.summary:'');
+  }).join('\n');
+  var patches=steps.map(function(step){return step.diff&&step.diff.patch||'';}).filter(Boolean).join('\n');
+  var remaining=budget-text.length;
+  if(patches&&remaining>800)text+='\n\n### Diffs der Umsetzung\n'+clip(patches,remaining);
+  return text;
+}
+
+var UI_FILE_RE=/\.(?:html?|css|scss|sass|less|jsx?|tsx?|vue|svelte|mjs|ejs|hbs|jinja2?|twig|php|erb)$/i;
+
+function touchesUi(session){
+  return changedFiles(session).some(function(path){
+    return UI_FILE_RE.test(path)&&!/(?:^|\/)(?:tests?|__tests__|scripts)\//i.test(path)&&!/\.(?:test|spec)\./i.test(path);
+  });
+}
+
+// Fallback when the AI proposes no start command: derived from the files in the repository.
+function guessRuntime(session){
+  var tree=session.analysis&&session.analysis.tree||[];
+  function has(name){return tree.indexOf(name)!==-1;}
+  if(has('package.json'))return {installCommand:has('package-lock.json')?'npm ci':'npm install',startCommand:'npm start',readyPath:'/'};
+  if(has('manage.py'))return {installCommand:has('requirements.txt')?'pip install -r requirements.txt':'',startCommand:'python3 manage.py runserver 127.0.0.1:$PORT',readyPath:'/'};
+  var entry=['app.py','main.py','server.py'].find(has);
+  if(entry)return {installCommand:has('requirements.txt')?'pip install -r requirements.txt':'',startCommand:'python3 '+entry,readyPath:'/'};
+  if(tree.some(function(path){return /(?:^|\/)index\.html?$/i.test(path);}))return {installCommand:'',startCommand:'python3 -m http.server $PORT --bind 127.0.0.1',readyPath:'/'};
+  return null;
+}
+
+var BROWSER_RULES='- browser: 3 bis 15 Schritte. Beginne mit goto auf die Seite, auf der die Änderung sichtbar ist (relativer Pfad). Bediene genau die umgesetzte Funktion (click, fill, press, select, check) und prüfe danach ihr Ergebnis mit expectText, expectVisible, expectHidden oder expectUrl – mindestens eine Prüfung je sichtbarer Änderung. Schritt-Felder: action, selector, value, text, path, key, ms. Aktionen: goto, click, fill, press, select, check, waitFor, expectText, expectVisible, expectHidden, expectUrl, wait. Selektoren in Playwright-Syntax (CSS, text=…, role=button[name="…"]) und nur mit IDs, Klassen und Texten, die im gezeigten Code vorkommen.';
+
+function buildBrowserScenarioPrompt(session,codeText){
+  return [
+    'Du bist QA-Ingenieur. Die folgende Entwicklung verändert die Oberfläche einer Webanwendung. Erstelle ein Browser-Szenario, das die umgesetzte Funktion wie ein Nutzer bedient und ihr sichtbares Ergebnis prüft.',
+    '','## Auftrag',session.request,'','## Umsetzung',implementationDetails(session,Math.floor((Number(session.settings.contextChars)||60000)*0.2)),
+    '','## Dateibaum (Auszug)',treeForPrompt(session.analysis.tree||[],2000),
+    '','## Geänderter Code',codeText||'Nicht verfügbar.',
+    '','Antworte ausschließlich mit genau einem JSON-Objekt: {"name":"","steps":[{"action":"goto","path":"/"}]}',
+    BROWSER_RULES
+  ].filter(function(line){return line!=='';}).join('\n');
+}
+
+function buildRuntimeRepairPrompt(session,error,manifestText){
+  var v=session.verification;
+  return [
+    'Der isolierte Prüfserver einer Anwendung startet nicht. Korrigiere Installation, Startbefehl und Bereit-Pfad.',
+    'Der Server muss auf 127.0.0.1 und dem Port aus der Umgebungsvariable $PORT lauschen; er läuft ohne Secrets in der Arbeitskopie.',
+    '','## Bisherige Konfiguration','Installation: '+(v.runtime.installCommand||'keine'),'Start: '+v.runtime.startCommand,'Bereit-Pfad: '+v.runtime.readyPath,
+    '','## Fehler',clip(error.message||String(error),1500),
+    '','## Server-Log (letzte Zeilen)',clip((v.runtimeLogs||[]).slice(-40).map(function(entry){return entry.text;}).join('\n'),4000)||'Keine Ausgabe.',
+    '','## Dateibaum (Auszug)',treeForPrompt(session.analysis.tree||[],3000),
+    manifestText?'\n## Projekt- und Startdateien\n'+manifestText:'',
+    '','Antworte ausschließlich mit genau einem JSON-Objekt: {"installCommand":"","startCommand":"","readyPath":"/","reason":""}',
+    'Gibt es keine sinnvolle Korrektur, antworte mit leerem startCommand.'
+  ].filter(function(line){return line!=='';}).join('\n');
+}
+
+// One AI-guided retry: the AI sees the failing configuration and server log and proposes a corrected start.
+async function startRuntimeWithRepair(session,manifestText){
+  var v=session.verification;
+  try{return await startRuntime(session);}
+  catch(error){
+    if(isAbort(error))throw error;
+    log(session,'warn','Prüfserver','Start fehlgeschlagen – die KI korrigiert die Startkonfiguration: '+clip(error.message,300));
+    var answer=await aiJson(session,'Prüfserver-Korrektur',buildRuntimeRepairPrompt(session,error,manifestText),{maxTokens:1500});
+    var repaired=normalizeTestPlan({runtime:answer.data}).runtime;
+    var unchanged=repaired.startCommand===v.runtime.startCommand&&repaired.installCommand===v.runtime.installCommand&&repaired.readyPath===v.runtime.readyPath;
+    if(!repaired.startCommand||unchanged)throw error;
+    v.runtime=Object.assign({},v.runtime,repaired);
+    log(session,'info','Prüfserver','Korrigierter Start: '+(v.runtime.installCommand?v.runtime.installCommand+' → ':'')+v.runtime.startCommand+' (bereit: '+v.runtime.readyPath+').');
+    return await startRuntime(session);
+  }
+}
+
 function changedFiles(session){
   var files=[];
   session.plan.steps.forEach(function(step){
@@ -2517,6 +2600,7 @@ function buildTestPlanPrompt(session,codeText,manifestText){
     'Du bist ein erfahrener QA-Ingenieur. Erstelle einen Prüfplan für die soeben umgesetzte Entwicklung.',
     'Die Anwendung läuft isoliert auf einem lokalen Testserver; verwende ausschließlich relative Pfade (z. B. /api/items).',
     '','## Auftrag',session.request,'','## Umgesetzte Schritte',implementationSummary(session),
+    '','## Was die Umsetzung geändert hat',implementationDetails(session,Math.floor((Number(session.settings.contextChars)||60000)*0.2)),
     v.focus.trim()?'\n## Prüfauftrag des Nutzers (besonders prüfen)\n'+v.focus.trim():'',
     previousRoundsSummary(session)?'\n## Bisherige Prüfrunden\n'+previousRoundsSummary(session):'',
     v.runtime.startCommand?'\n## Konfigurierter Start\nInstallation: '+(v.runtime.installCommand||'keine')+'\nStart: '+v.runtime.startCommand+'\nBereit-Pfad: '+v.runtime.readyPath:'',
@@ -2527,9 +2611,11 @@ function buildTestPlanPrompt(session,codeText,manifestText){
     '{"runtime":{"installCommand":"","startCommand":"","readyPath":"/"},"apiTests":[{"name":"","method":"GET","path":"","headers":{},"body":null,"expect":{"status":200,"bodyContains":[],"bodyNotContains":[],"json":{}}}],"browser":{"name":"","steps":[{"action":"goto","path":"/"}]}}',
     'Felder: expect.status = erwarteter HTTP-Status (Zahl oder Liste); bodyContains/bodyNotContains = Textstücke, die in der Antwort (nicht) vorkommen müssen; json = Objekt aus Pfad in der JSON-Antwort (z. B. result oder data.items[0].id) und erwartetem Wert. Fülle alle Werte passend zum Projekt; nichts aus diesem Muster wörtlich übernehmen.',
     'Regeln:',
-    '- 3 bis 12 apiTests für neue und geänderte Funktionen inklusive Fehlerfällen (ungültige Eingaben, fehlende Felder); nur Pfade, die im Code existieren. Erwartungen nur so streng, wie der Code es festlegt.',
+    '- 3 bis 12 apiTests für die neuen und geänderten Funktionen aus den Diffs inklusive Fehlerfällen (ungültige Eingaben, fehlende Felder); nur Pfade, die im Code existieren. Erwartungen nur so streng, wie der Code es festlegt.',
     '- Hat die Anwendung keine API, prüfe die ausgelieferten Seiten per GET. Statische Seiten startest du mit "python3 -m http.server $PORT --bind 127.0.0.1".',
-    '- browser: 3 bis 15 Schritte, die die neue Funktion wie ein Nutzer bedienen. Aktionen: goto, click, fill, press, select, check, waitFor, expectText, expectVisible, expectHidden, expectUrl, wait. Selektoren in Playwright-Syntax (CSS, text=…, role=button[name="…"]). Ohne Oberfläche: "browser": null.',
+    BROWSER_RULES,
+    touchesUi(session)?'- Die Umsetzung ändert die Oberfläche: "browser" ist Pflicht und muss die umgesetzte Funktion im Browser verifizieren.':'- Ohne Oberfläche: "browser": null.',
+    '- runtime: Startbefehl, der den Server auf 127.0.0.1 und dem Port aus $PORT startet; readyPath = Pfad, der nach dem Start mit HTTP 2xx/3xx antwortet.',
     '- installCommand: "npm ci" nur, wenn package-lock.json im Dateibaum steht, sonst "npm install"; leer lassen, wenn es keine Abhängigkeiten gibt (z. B. package.json ohne dependencies oder reines Python ohne requirements.txt).',
     '- Übernimm einen bereits konfigurierten Start, außer er ist offensichtlich falsch.'
   ].filter(function(line){return line!=='';}).join('\n');
@@ -2722,6 +2808,22 @@ async function runVerificationRound(session){
       v.runtime=Object.assign({},v.runtime,testPlan.runtime);
       log(session,'info','Prüfplan','Start vorgeschlagen: '+(v.runtime.installCommand?v.runtime.installCommand+' → ':'')+v.runtime.startCommand+' (bereit: '+v.runtime.readyPath+'). In den Prüfserver-Einstellungen änderbar.');
     }
+    if(!v.runtime.startCommand){
+      var guessed=guessRuntime(session);
+      if(!guessed)throw new Error('Kein Startbefehl für den Prüfserver ermittelbar. Bitte im Bereich „Isolierter Prüfserver“ eintragen.');
+      v.runtime=Object.assign({},v.runtime,guessed);
+      log(session,'info','Prüfplan','Start aus dem Dateibaum abgeleitet: '+(v.runtime.installCommand?v.runtime.installCommand+' → ':'')+v.runtime.startCommand+'.');
+    }
+    if(v.options.browser&&capabilities.browserAvailable&&!testPlan.browser&&touchesUi(session)){
+      setVerifyPhase(session,round,'plan','active','Browser-Szenario für die geänderte Oberfläche erstellen …');
+      try{
+        var scenario=await aiJson(session,'Browser-Szenario',buildBrowserScenarioPrompt(session,codeText),{maxTokens:3000});
+        testPlan.browser=normalizeTestPlan({browser:scenario.data&&scenario.data.browser||scenario.data}).browser;
+      }catch(scenarioError){
+        if(isAbort(scenarioError))throw scenarioError;
+        log(session,'warn','Prüfplan','Browser-Szenario konnte nicht erstellt werden: '+scenarioError.message);
+      }
+    }
     round.tests=v.options.api?testPlan.tests:[];
     round.browser=v.options.browser&&capabilities.browserAvailable&&testPlan.browser?{name:testPlan.browser.name,steps:testPlan.browser.steps}:null;
     log(session,'ai','Prüfplan',round.tests.length+' Funktionstests'+(round.browser?' und Browser-Szenario „'+round.browser.name+'“ ('+round.browser.steps.length+' Schritte)':'')+' geplant.',
@@ -2730,7 +2832,7 @@ async function runVerificationRound(session){
 
     setVerifyPhase(session,round,'runtime','active',v.runtime.startCommand);
     var runtime=v.runtimeState&&v.runtimeState.state==='running'?await pollRuntime(session):null;
-    if(!runtime||runtime.state!=='running')runtime=await startRuntime(session);
+    if(!runtime||runtime.state!=='running')runtime=await startRuntimeWithRepair(session,manifestText);
     setVerifyPhase(session,round,'runtime','done','127.0.0.1:'+runtime.port);
 
     if(round.tests.length){
@@ -3949,7 +4051,7 @@ function renderVerifyStage(session){
   var logs=(v.runtimeLogs||[]).slice(-150).map(function(entry){return (entry.source==='system'?'▸ ':'')+entry.text;}).join('\n');
   var consoleState=Object.assign({method:'GET',path:'/',body:''},v.console||{});
   var history=v.rounds.slice(0,-1).reverse();
-  return '<div class="ds-stage-intro">'+icon('bug_report')+'<div><h3>Implementierung prüfen</h3><p>Die Anwendung läuft isoliert auf dem Server. Die KI prüft Funktionen, Verhalten und Antworten, ein Browser bedient die Oberfläche live, und gefundene Fehler kommen als Korrekturvorschläge zur Freigabe. Nach dem Anwenden wird erneut geprüft.</p></div></div>'
+  return '<div class="ds-stage-intro">'+icon('bug_report')+'<div><h3>Implementierung prüfen</h3><p>Nach der Umsetzung startet die Prüfung automatisch: Die KI leitet aus Auftrag und Diffs Startbefehl, Funktionstests und ein Browser-Szenario für die umgesetzte Funktion ab. Die Anwendung läuft isoliert auf dem Server, ein Browser bedient die Oberfläche live, und gefundene Fehler kommen als Korrekturvorschläge zur Freigabe. Nach dem Anwenden wird erneut geprüft.</p></div></div>'
     +(caps.runtimeEnabled===false?'<p class="ds-error">'+icon('block')+'Das Ausführen von Projektcode ist auf dem Server deaktiviert. Freischalten mit PROJECT_DASHBOARD_DEV_CHECKS=1 – oder die Prüfung überspringen.</p>':'')
     +'<div class="ds-verify-grid">'
     +'<section class="ds-card"><h4>'+icon('dns')+'Isolierter Prüfserver <span class="ds-runtime-state is-'+esc(rt.state)+'">'+esc(stateLabels[rt.state]||rt.state)+(rt.state==='running'&&rt.port?' · 127.0.0.1:'+rt.port:'')+'</span></h4>'
