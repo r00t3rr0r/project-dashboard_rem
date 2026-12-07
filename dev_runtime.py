@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -125,22 +126,59 @@ def _probe(port, path):
         connection.close()
 
 
+# npm leaves half-renamed folders in node_modules when an install is interrupted (e.g. the runtime was restarted);
+# every later install then fails with ENOTEMPTY until node_modules is removed.
+_BROKEN_NODE_MODULES = re.compile(r'ENOTEMPTY|errno -39|EEXIST: file already exists|ERR_PNPM_ENOENT', re.IGNORECASE)
+
+
+def _run_install(runtime, env):
+    runtime.log('$ ' + runtime.install_command, 'system')
+    first_seq = runtime.log_seq
+    try:
+        install = subprocess.Popen(['/bin/bash', '-c', runtime.install_command], cwd=runtime.path, env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        runtime.process = install
+        reader = threading.Thread(target=_pump, args=(runtime, install.stdout, 'install'), daemon=True)
+        reader.start()
+        code = install.wait(timeout=INSTALL_TIMEOUT_SECONDS)
+        reader.join(timeout=2)
+    except subprocess.TimeoutExpired:
+        _kill(runtime.process)
+        code = -1
+        runtime.log('Installation nach ' + str(INSTALL_TIMEOUT_SECONDS) + ' s abgebrochen.', 'system')
+    with _lock:
+        output = '\n'.join(entry['text'] for entry in runtime.logs if entry['seq'] > first_seq and entry['source'] == 'install')
+    return code, output
+
+
+def _reset_node_modules(runtime):
+    """Removes every node_modules folder of the working copy (workspaces keep their own, e.g. apps/api/node_modules)."""
+    targets = []
+    for root, dirs, _files in os.walk(runtime.path):
+        if '.git' in dirs:
+            dirs.remove('.git')
+        if 'node_modules' in dirs:
+            dirs.remove('node_modules')
+            target = os.path.join(root, 'node_modules')
+            if not os.path.islink(target):
+                targets.append(target)
+    if not targets:
+        return False
+    runtime.log('node_modules ist von einer abgebrochenen Installation beschädigt – '
+                + ', '.join(os.path.relpath(target, runtime.path) for target in targets)
+                + ' wird entfernt und die Installation wiederholt.', 'system')
+    for target in targets:
+        shutil.rmtree(target, ignore_errors=True)
+    return not any(os.path.exists(target) for target in targets)
+
+
 def _boot(runtime):
     env = isolated_env(runtime.port)
     if runtime.install_command:
-        runtime.log('$ ' + runtime.install_command, 'system')
-        try:
-            install = subprocess.Popen(['/bin/bash', '-c', runtime.install_command], cwd=runtime.path, env=env,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-            runtime.process = install
-            reader = threading.Thread(target=_pump, args=(runtime, install.stdout, 'install'), daemon=True)
-            reader.start()
-            code = install.wait(timeout=INSTALL_TIMEOUT_SECONDS)
-            reader.join(timeout=2)
-        except subprocess.TimeoutExpired:
-            _kill(runtime.process)
-            code = -1
-            runtime.log('Installation nach ' + str(INSTALL_TIMEOUT_SECONDS) + ' s abgebrochen.', 'system')
+        code, output = _run_install(runtime, env)
+        if code not in (0, -1) and not runtime.stopping and _BROKEN_NODE_MODULES.search(output) and _reset_node_modules(runtime) \
+                and not runtime.stopping:
+            code, output = _run_install(runtime, env)
         if runtime.stopping:
             return
         if code != 0:

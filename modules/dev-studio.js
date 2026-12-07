@@ -2648,8 +2648,96 @@ function evaluateExpectations(test,response){
   return failures;
 }
 
-function normalizeTestPlan(raw){
+// Small models name actions and fields differently ("type", "navigate", "url", "target" …); the server drops unknown
+// steps silently, so they are mapped onto the supported actions here and get a readable German description.
+var BROWSER_ACTION_ALIASES={
+  goto:'goto',navigate:'goto',open:'goto',visit:'goto',load:'goto',
+  click:'click',tap:'click',press_button:'click',
+  fill:'fill',type:'fill',input:'fill',enter:'fill',settext:'fill',
+  press:'press',key:'press',keypress:'press',
+  select:'select',selectoption:'select',choose:'select',
+  check:'check',tick:'check',
+  waitfor:'waitFor',waitforselector:'waitFor',waitforelement:'waitFor',
+  expecttext:'expectText',asserttext:'expectText',verifytext:'expectText',expectcontains:'expectText',checktext:'expectText',assertcontains:'expectText',
+  expectvisible:'expectVisible',assertvisible:'expectVisible',verifyvisible:'expectVisible',expectelement:'expectVisible',
+  expecthidden:'expectHidden',asserthidden:'expectHidden',expectnotvisible:'expectHidden',
+  expecturl:'expectUrl',asserturl:'expectUrl',verifyurl:'expectUrl',
+  wait:'wait',sleep:'wait',pause:'wait',delay:'wait'
+};
+var BROWSER_SELECTOR_ACTIONS=['click','fill','press','select','check','waitFor','expectVisible','expectHidden'];
+var BROWSER_ACTION_META={
+  goto:{label:'Seite öffnen',icon:'open_in_browser'},click:{label:'Klicken',icon:'ads_click'},fill:{label:'Eingeben',icon:'keyboard'},
+  press:{label:'Taste drücken',icon:'keyboard_return'},select:{label:'Auswählen',icon:'list'},check:{label:'Ankreuzen',icon:'check_box'},
+  waitFor:{label:'Warten auf',icon:'hourglass_top'},expectText:{label:'Text prüfen',icon:'text_fields'},expectVisible:{label:'Sichtbar prüfen',icon:'visibility'},
+  expectHidden:{label:'Ausgeblendet prüfen',icon:'visibility_off'},expectUrl:{label:'Adresse prüfen',icon:'link'},wait:{label:'Pause',icon:'timer'}
+};
+
+function describeBrowserStep(step){
+  var target=step.selector?' '+step.selector:'';
+  switch(step.action){
+    case 'goto':return 'Öffnet '+step.path;
+    case 'click':return 'Klickt auf'+target;
+    case 'fill':return 'Gibt „'+clip(step.value||'',60)+'“ in'+target+' ein';
+    case 'press':return 'Drückt '+(step.key||step.value||'Enter')+(target?' in'+target:'');
+    case 'select':return 'Wählt „'+clip(step.value||'',60)+'“ in'+target;
+    case 'check':return 'Kreuzt'+target+' an';
+    case 'waitFor':return 'Wartet, bis'+target+' sichtbar ist';
+    case 'expectText':return 'Erwartet den Text „'+clip(step.text||'',80)+'“'+(target?' in'+target:' auf der Seite');
+    case 'expectVisible':return 'Erwartet, dass'+target+' sichtbar ist';
+    case 'expectHidden':return 'Erwartet, dass'+target+' ausgeblendet ist';
+    case 'expectUrl':return 'Erwartet, dass die Adresse „'+clip(step.text||'',80)+'“ enthält';
+    default:return 'Wartet '+(step.ms||500)+' ms';
+  }
+}
+
+function normalizeBrowserStep(raw){
+  if(!raw||typeof raw!=='object')return null;
+  var action=BROWSER_ACTION_ALIASES[String(raw.action||raw.command||raw.step||raw.type||'').replace(/[\s_-]+/g,'').toLowerCase()];
+  if(!action)return null;
+  var pick=function(){for(var index=0;index<arguments.length;index++){var value=raw[arguments[index]];if(value!==undefined&&value!==null&&String(value).trim()!=='')return String(value);}return '';};
+  var step={action:action};
+  var selector=pick('selector','target','locator','element','css');
+  var value=pick('value','input','option');
+  var text=pick('text','expected','contains','expect','content');
+  var path=pick('path','url','href');
+  if(action==='goto'){
+    path=path||(/^(?:\/|https?:)/i.test(value||selector)?value||selector:'/');
+    if(/^https?:/i.test(path))path=path.replace(/^https?:\/\/[^/]+/i,'')||'/';
+    if(path.charAt(0)!=='/')path='/'+path;
+    if(path.indexOf('//')===0)return null;
+    step.path=path;
+  }else if(action==='expectUrl'){
+    step.text=text||path||value;
+    if(!step.text)return null;
+  }else if(action==='wait'){
+    step.ms=Math.max(0,Math.min(5000,Math.round(Number(raw.ms||raw.duration||raw.timeout||value)||500)));
+  }else{
+    if(selector)step.selector=selector;
+    if(action==='expectText'){step.text=text||value;if(!step.text)return null;}
+    else if(action==='press'){step.key=pick('key')||value||'Enter';}
+    else if(action==='fill'||action==='select'){step.value=value||text;}
+    if(BROWSER_SELECTOR_ACTIONS.indexOf(action)!==-1&&!step.selector)return null;
+  }
+  var description=pick('description','desc','label','title','name');
+  step.description=clip(description&&!/^(?:schritt|step)\s*\d*$/i.test(description)?description:describeBrowserStep(step),200);
+  return step;
+}
+
+var ROLE_NAMES=/^(?:qa|qa[-\s]?ingenieur(?:in)?|qa[-\s]?engineer|tester(?:in)?|pr(?:ü|ue)fer(?:in)?|browser[-\s]?szenario|szenario|scenario|name|test|e2e)$/i;
+
+function normalizeBrowserScenario(raw,fallbackName){
+  if(Array.isArray(raw))raw={steps:raw};
+  if(!raw||typeof raw!=='object')return null;
+  var steps=(Array.isArray(raw.steps)?raw.steps:[]).map(normalizeBrowserStep).filter(Boolean).slice(0,40);
+  if(!steps.length)return null;
+  var name=String(raw.name||raw.title||'').trim();
+  if(!name||ROLE_NAMES.test(name)||/qa[-\s]?ingenieur|als (?:nutzer|qa)/i.test(name))name=fallbackName||'Browser-Szenario';
+  return {name:clip(name,160),steps:steps,dropped:(Array.isArray(raw.steps)?raw.steps.length:0)-steps.length};
+}
+
+function normalizeTestPlan(raw,fallbackName){
   raw=raw&&typeof raw==='object'?raw:{};
+  if(!Array.isArray(raw.apiTests)&&Array.isArray(raw.tests))raw=Object.assign({},raw,{apiTests:raw.tests});
   var runtime=raw.runtime&&typeof raw.runtime==='object'?raw.runtime:{};
   var tests=(Array.isArray(raw.apiTests)?raw.apiTests:[]).slice(0,15).map(function(test,index){
     test=test&&typeof test==='object'?test:{};
@@ -2668,8 +2756,7 @@ function normalizeTestPlan(raw){
       headers:test.headers&&typeof test.headers==='object'?test.headers:{},body:test.body===undefined?null:test.body,
       expect:test.expect&&typeof test.expect==='object'?test.expect:{}};
   });
-  var browser=raw.browser&&typeof raw.browser==='object'&&Array.isArray(raw.browser.steps)&&raw.browser.steps.length
-    ?{name:String(raw.browser.name||'Browser-Szenario').slice(0,160),steps:raw.browser.steps.slice(0,40)}:null;
+  var browser=normalizeBrowserScenario(raw.browser||raw.browserScenario||raw.scenario,fallbackName);
   return {
     runtime:{installCommand:String(runtime.installCommand||'').trim().slice(0,500),startCommand:String(runtime.startCommand||'').trim().slice(0,500),readyPath:String(runtime.readyPath||'/').trim()||'/'},
     tests:tests,browser:browser
@@ -2789,7 +2876,7 @@ function adoptRuntime(session,runtime,source){
   return true;
 }
 
-var BROWSER_RULES='- browser: 3 bis 12 Schritte. Beginne mit goto auf die Seite, auf der die Änderung sichtbar ist (relativer Pfad). Bediene genau die umgesetzte Funktion (click, fill, press, select, check) und prüfe danach ihr Ergebnis mit expectText, expectVisible, expectHidden oder expectUrl – mindestens eine Prüfung je sichtbarer Änderung. Schritt-Felder: action, selector, value, text, path, key, ms. Aktionen: goto, click, fill, press, select, check, waitFor, expectText, expectVisible, expectHidden, expectUrl, wait. Selektoren in Playwright-Syntax (CSS, text=…, role=button[name="…"]) und nur mit IDs, Klassen und Texten, die im gezeigten Code vorkommen.';
+var BROWSER_RULES='- browser.name: kurzer deutscher Name dessen, was geprüft wird (z. B. „Dunkelmodus umschalten“) – keine Rolle wie „QA-Ingenieur“. Jeder Schritt erhält eine "description": ein kurzer deutscher Satz, was der Schritt tut oder prüft.\n- browser: 3 bis 12 Schritte. Beginne mit goto auf die Seite, auf der die Änderung sichtbar ist (relativer Pfad). Bediene genau die umgesetzte Funktion (click, fill, press, select, check) und prüfe danach ihr Ergebnis mit expectText, expectVisible, expectHidden oder expectUrl – mindestens eine Prüfung je sichtbarer Änderung. Schritt-Felder: action, selector, value, text, path, key, ms, description. Aktionen: goto, click, fill, press, select, check, waitFor, expectText, expectVisible, expectHidden, expectUrl, wait. Selektoren in Playwright-Syntax (CSS, text=…, role=button[name="…"]) und nur mit IDs, Klassen und Texten, die im gezeigten Code vorkommen.';
 
 function buildBrowserScenarioPrompt(session,codeText){
   return [
@@ -2797,7 +2884,7 @@ function buildBrowserScenarioPrompt(session,codeText){
     '','## Auftrag',session.request,'','## Umsetzung',implementationDetails(session,Math.floor((Number(session.settings.contextChars)||60000)*0.2)),
     '','## Dateibaum (Auszug)',treeForPrompt(session.analysis.tree||[],2000),
     '','## Geänderter Code',codeText||'Nicht verfügbar.',
-    '','Antworte ausschließlich mit genau einem JSON-Objekt: {"name":"","steps":[{"action":"goto","path":"/"}]}',
+    '','Antworte ausschließlich mit genau einem JSON-Objekt: {"name":"<was geprüft wird>","steps":[{"action":"goto","path":"/","description":"<was der Schritt tut>"}]}',
     BROWSER_RULES
   ].filter(function(line){return line!=='';}).join('\n');
 }
@@ -2882,7 +2969,7 @@ function buildTestPlanPrompt(session,codeText,manifestText){
     manifestText?'\n## Projekt- und Startdateien\n'+manifestText:'',
     '','## Geänderter Code',codeText||'Nicht verfügbar.',
     '','## Aufgabe','Antworte ausschließlich mit genau einem JSON-Objekt:',
-    '{"runtime":{"installCommand":"","startCommand":"","readyPath":"/"},"apiTests":[{"name":"","method":"GET","path":"","headers":{},"body":null,"expect":{"status":200,"bodyContains":[],"bodyNotContains":[],"json":{}}}],"browser":{"name":"","steps":[{"action":"goto","path":"/"}]}}',
+    '{"runtime":{"installCommand":"","startCommand":"","readyPath":"/"},"apiTests":[{"name":"","method":"GET","path":"","headers":{},"body":null,"expect":{"status":200,"bodyContains":[],"bodyNotContains":[],"json":{}}}],"browser":{"name":"<was geprüft wird>","steps":[{"action":"goto","path":"/","description":"<was der Schritt tut>"}]}}',
     'Felder: expect.status = erwarteter HTTP-Status (Zahl oder Liste); bodyContains/bodyNotContains = Textstücke, die in der Antwort (nicht) vorkommen müssen; json = Objekt aus Pfad in der JSON-Antwort (z. B. result oder data.items[0].id) und erwartetem Wert. Fülle alle Werte passend zum Projekt; nichts aus diesem Muster wörtlich übernehmen.',
     'Regeln:',
     '- 3 bis 8 apiTests für die neuen und geänderten Funktionen aus den Diffs inklusive Fehlerfällen (ungültige Eingaben, fehlende Felder); nur Pfade, die im Code existieren. Erwartungen nur so streng, wie der Code es festlegt.',
@@ -3014,13 +3101,16 @@ async function runBrowserCheck(session,round){
   await api('POST','/api/dev/browser/run',{sessionId:session.id,steps:round.browser.steps,slowMo:v.options.slowMo});
   log(session,'info','Live-Browser','Browser-Szenario „'+round.browser.name+'“ gestartet ('+round.browser.steps.length+' Schritte) – live im Prüfbereich zu sehen.');
   var seq=-1,state;
-  session.liveBrowser={state:'running',frame:'',steps:[],url:''};
+  session.liveBrowser={state:'running',frame:'',url:'',console:[],pageErrors:[],network:[],
+    steps:round.browser.steps.map(function(step,index){return plannedBrowserStep(step,index);})};
+  renderLiveBrowser(session);
   for(;;){
     checkAbort(session);
     try{state=await api('GET','/api/dev/browser?sessionId='+encodeURIComponent(session.id)+'&sinceFrame='+seq);}
     catch(error){if(isAbort(error))throw error;await sleep(1000);continue;}
     if(state.frame){session.liveBrowser.frame='data:image/jpeg;base64,'+state.frame;seq=state.frameSeq;}
-    session.liveBrowser.state=state.state;session.liveBrowser.steps=state.steps||[];session.liveBrowser.url=state.url||'';
+    session.liveBrowser.state=state.state;session.liveBrowser.url=state.url||'';
+    if((state.steps||[]).length)session.liveBrowser.steps=withPlannedDetails(state.steps,round.browser.steps);
     session.liveBrowser.console=state.console||[];session.liveBrowser.pageErrors=state.pageErrors||[];session.liveBrowser.network=state.network||[];
     var done=(state.steps||[]).filter(function(step){return step.status==='passed'||step.status==='failed';}).length;
     setVerifyPhase(session,round,'browser','active',done+'/'+(state.steps||[]).length+' Schritte');
@@ -3029,6 +3119,9 @@ async function runBrowserCheck(session,round){
     await sleep(700);
   }
   var final=await api('GET','/api/dev/browser?sessionId='+encodeURIComponent(session.id)+'&sinceFrame=-1');
+  // "idle" means the server no longer knows the run (e.g. restarted): that is a failure, not "0/0 steps passed".
+  if(final.state==='idle'||final.state==='running'){final.state='failed';final.error=final.error||'Der Browser-Lauf ist auf dem Server nicht mehr vorhanden (Server neu gestartet?).';}
+  final.steps=withPlannedDetails(final.steps||[],round.browser.steps);
   var frames=0;
   round.browser.result={state:final.state,error:final.error||'',url:final.url,console:(final.console||[]).slice(0,40),pageErrors:(final.pageErrors||[]).slice(0,20),
     network:(final.network||[]).slice(0,40),frame:final.frame?'data:image/jpeg;base64,'+final.frame:'',
@@ -3043,6 +3136,25 @@ async function runBrowserCheck(session,round){
   round.browser.result.pageErrors.forEach(function(text){log(session,'error','Live-Browser','JavaScript-Fehler: '+text);});
   log(session,failedSteps.length||round.browser.result.pageErrors.length?'warn':'success','Live-Browser',(round.browser.result.steps.length-failedSteps.length)+'/'+round.browser.result.steps.length+' Schritte bestanden'
     +(round.browser.result.pageErrors.length?', '+round.browser.result.pageErrors.length+' JavaScript-Fehler':'')+(round.browser.result.network.length?', '+round.browser.result.network.length+' fehlerhafte Anfragen':'')+'.');
+}
+
+function scenarioName(session){
+  return 'Prüfung: '+clip((session.plan&&session.plan.title)||session.title||'Umsetzung',120);
+}
+
+function plannedBrowserStep(step,index){
+  return {index:index,action:step.action,target:step.selector||step.path||'',description:step.description||'',status:'pending',
+    value:step.action==='press'?step.key||'Enter':step.action==='wait'?(step.ms||500)+' ms':step.value||'',expected:step.text||''};
+}
+
+// Server results know status, errors and timings; descriptions and values come from the plan when the server lacks them.
+function withPlannedDetails(results,planned){
+  return (results||[]).map(function(result){
+    var plan=planned[result.index];
+    if(!plan||plan.action!==result.action)return result;
+    var base=plannedBrowserStep(plan,result.index);
+    return Object.assign({},result,{description:result.description||base.description,value:result.value||base.value,expected:result.expected||base.expected,target:result.target||base.target});
+  });
 }
 
 function roundProblems(round){
@@ -3084,9 +3196,9 @@ async function runVerificationRound(session){
     var testPlan;
     try{
       var plan=await aiJson(session,'Prüfplan',buildTestPlanPrompt(session,codeText,manifestText),{maxTokens:5000,salvage:function(data){
-        var partial=normalizeTestPlan(data);return partial.tests.length>0||!!partial.browser;
+        var partial=normalizeTestPlan(data,scenarioName(session));return partial.tests.length>0||!!partial.browser;
       }});
-      testPlan=normalizeTestPlan(plan.data);
+      testPlan=normalizeTestPlan(plan.data,scenarioName(session));
     }catch(planError){
       if(isAbort(planError))throw planError;
       // The round still runs: derived start, a smoke test and a separately requested browser scenario.
@@ -3106,7 +3218,7 @@ async function runVerificationRound(session){
         var scenario=await aiJson(session,'Browser-Szenario',buildBrowserScenarioPrompt(session,codeText),{maxTokens:3000,salvage:function(data){
           var partial=normalizeTestPlan({browser:data&&data.browser||data}).browser;return !!partial&&partial.steps.length>=2;
         }});
-        testPlan.browser=normalizeTestPlan({browser:scenario.data&&scenario.data.browser||scenario.data}).browser;
+        testPlan.browser=normalizeTestPlan({browser:scenario.data&&scenario.data.browser||scenario.data},scenarioName(session)).browser;
       }catch(scenarioError){
         if(isAbort(scenarioError))throw scenarioError;
         log(session,'warn','Prüfplan','Browser-Szenario konnte nicht erstellt werden: '+scenarioError.message);
@@ -3115,10 +3227,11 @@ async function runVerificationRound(session){
     if(testPlan.fallback){
       var ready=v.runtime.readyPath||'/';
       if(!testPlan.tests.length)testPlan.tests=normalizeTestPlan({apiTests:[{name:'Startseite erreichbar',method:'GET',path:ready,expect:{status:[200,301,302,304]}}]}).tests;
-      if(!testPlan.browser)testPlan.browser={name:'Seite lädt ohne Fehler',steps:[{action:'goto',path:ready},{action:'expectVisible',selector:'body'}]};
+      if(!testPlan.browser)testPlan.browser=normalizeBrowserScenario({name:'Seite lädt ohne Fehler',steps:[{action:'goto',path:ready},{action:'expectVisible',selector:'body'}]});
     }
     round.tests=v.options.api?testPlan.tests:[];
     round.browser=v.options.browser&&capabilities.browserAvailable&&testPlan.browser?{name:testPlan.browser.name,steps:testPlan.browser.steps}:null;
+    if(testPlan.browser&&testPlan.browser.dropped>0)log(session,'warn','Prüfplan',testPlan.browser.dropped+' Browser-Schritt(e) ohne gültige Aktion oder ohne Selektor verworfen.');
     log(session,'ai','Prüfplan',round.tests.length+' Funktionstests'+(round.browser?' und Browser-Szenario „'+round.browser.name+'“ ('+round.browser.steps.length+' Schritte)':'')+' geplant.',
       JSON.stringify({tests:round.tests,browser:round.browser},null,2));
     setVerifyPhase(session,round,'plan','done',round.tests.length+' Tests'+(round.browser?' + Browser-Szenario':''));
@@ -4333,13 +4446,33 @@ function renderExecutionStage(session){
 
 var BROWSER_STEP_ICONS={passed:'check_circle',failed:'error',running:'progress_activity',pending:'radio_button_unchecked',skipped:'remove_circle'};
 
+var BROWSER_STEP_LABELS={passed:'bestanden',failed:'fehlgeschlagen',running:'läuft',pending:'ausstehend',skipped:'übersprungen'};
+
 function browserStepsHtml(steps){
-  return (steps||[]).map(function(step){
-    return '<li class="is-'+esc(step.status)+'">'+icon(BROWSER_STEP_ICONS[step.status]||'radio_button_unchecked',step.status==='running'?'ds-spin':'')
-      +'<span><strong>'+esc(step.action)+'</strong> '+esc(clip(step.target||'',80))+(step.description?'<small>'+esc(step.description)+'</small>':'')
-      +(step.error?'<small class="ds-error-text">'+esc(step.error)+'</small>':'')+'</span>'
-      +(step.durationMs?'<em>'+step.durationMs+' ms</em>':'')+'</li>';
+  if(!(steps||[]).length)return '<li class="is-empty">'+icon('info')+'<span>Noch keine Browser-Schritte.</span></li>';
+  return steps.map(function(step){
+    var meta=BROWSER_ACTION_META[step.action]||{label:step.action,icon:'touch_app'};
+    var detail=step.expected?'„'+clip(step.expected,120)+'“':step.value?(step.action==='wait'||step.action==='press'?clip(step.value,40):'„'+clip(step.value,80)+'“'):'';
+    return '<li class="is-'+esc(step.status)+'" title="'+esc(BROWSER_STEP_LABELS[step.status]||step.status)+'">'
+      +'<span class="ds-bstep-state">'+icon(BROWSER_STEP_ICONS[step.status]||'radio_button_unchecked',step.status==='running'?'ds-spin':'')+'</span>'
+      +'<span class="ds-bstep-body"><span class="ds-bstep-head"><span class="ds-bstep-num">'+((Number(step.index)||0)+1)+'</span>'
+      +'<span class="ds-bstep-action">'+icon(meta.icon)+esc(meta.label)+'</span>'
+      +(step.target?'<code title="'+esc(step.target)+'">'+esc(clip(step.target,70))+'</code>':'')
+      +(detail?'<span class="ds-bstep-value">'+esc(detail)+'</span>':'')+'</span>'
+      +(step.description?'<small>'+esc(step.description)+'</small>':'')
+      +(step.error?'<small class="ds-error-text">'+icon('error')+esc(clip(step.error,400))+'</small>':'')+'</span>'
+      +(step.durationMs?'<em>'+(step.durationMs<1000?step.durationMs+' ms':(Math.round(step.durationMs/100)/10).toLocaleString('de-DE')+' s')+'</em>':'')+'</li>';
   }).join('');
+}
+
+function browserSummaryHtml(steps){
+  var counts={passed:0,failed:0,skipped:0,pending:0,running:0};
+  (steps||[]).forEach(function(step){counts[step.status]=(counts[step.status]||0)+1;});
+  var total=(steps||[]).length;
+  if(!total)return '';
+  return '<div class="ds-bsummary"><div class="ds-bsummary-bar">'
+    +['passed','failed','skipped','running'].map(function(key){return counts[key]?'<span class="is-'+key+'" style="width:'+(counts[key]/total*100)+'%"></span>':'';}).join('')+'</div>'
+    +'<span>'+counts.passed+'/'+total+' bestanden'+(counts.failed?' · '+counts.failed+' fehlgeschlagen':'')+(counts.skipped?' · '+counts.skipped+' übersprungen':'')+'</span></div>';
 }
 
 function renderLiveBrowser(session){
@@ -4348,11 +4481,19 @@ function renderLiveBrowser(session){
   if(!live)return;
   var frame=document.getElementById('ds-browser-frame');
   if(!frame){render();return;}
-  if(live.frame&&frame.getAttribute('src')!==live.frame)frame.setAttribute('src',live.frame);
+  if(live.frame&&frame.getAttribute('src')!==live.frame){
+    frame.setAttribute('src',live.frame);
+    frame.hidden=false;
+    frame.setAttribute('alt','Aktuelle Ansicht der geprüften Anwendung');
+    var wait=document.getElementById('ds-browser-frame-wait');
+    if(wait)wait.remove();
+  }
   var url=document.getElementById('ds-browser-url');
   if(url)url.textContent=live.url||'';
   var steps=document.getElementById('ds-browser-steps');
   if(steps)steps.innerHTML=browserStepsHtml(live.steps);
+  var summary=document.getElementById('ds-browser-summary');
+  if(summary)summary.innerHTML=browserSummaryHtml(live.steps);
   var issues=document.getElementById('ds-browser-issues');
   if(issues)issues.innerHTML=browserIssuesHtml(live);
 }
@@ -4366,17 +4507,25 @@ function browserIssuesHtml(data){
 }
 
 function renderBrowserCard(session,round){
-  var live=session.liveBrowser&&isRunning(session)?session.liveBrowser:null;
+  var live=session.liveBrowser&&isRunning(session)&&round&&round.status==='running'?session.liveBrowser:null;
   var result=round&&round.browser&&round.browser.result;
   var data=live||result;
   if(!data&&!(round&&round.browser))return '';
-  data=data||{steps:[],frame:''};
+  // Planned but never run (e.g. the server did not start): show the plan instead of an endless "starting" spinner.
+  var notRun=!data;
+  var waiting=!!live||(round&&round.status==='running'&&!result);
+  data=data||{steps:round.browser.steps.map(function(step,index){return plannedBrowserStep(step,index);}),frame:''};
   var failedFrames=result?result.steps.filter(function(step){return step.frame;}):[];
+  var error=result&&result.error?result.error:'';
   return '<section class="ds-card ds-browser"><h4>'+icon('travel_explore')+'Live-Browser'+(round&&round.browser?' · '+esc(round.browser.name):'')
     +(live?'<span class="ds-live-badge">'+icon('fiber_manual_record')+'LIVE</span>':'')+'</h4>'
     +'<div class="ds-browser-grid"><div class="ds-browser-screen"><div class="ds-browser-bar">'+icon('lock_open')+'<span id="ds-browser-url">'+esc(data.url||'')+'</span></div>'
-    +(data.frame?'<img id="ds-browser-frame" alt="Aktuelle Ansicht der geprüften Anwendung" src="'+esc(data.frame)+'">':'<div id="ds-browser-frame-wait" class="ds-browser-wait">'+icon('progress_activity','ds-spin')+'Browser startet …</div><img id="ds-browser-frame" alt="" hidden>')
-    +'</div><div class="ds-browser-side"><ol id="ds-browser-steps" class="ds-browser-steps">'+browserStepsHtml(data.steps)+'</ol>'
+    +(data.frame?'<img id="ds-browser-frame" alt="Aktuelle Ansicht der geprüften Anwendung" src="'+esc(data.frame)+'">'
+      :'<div id="ds-browser-frame-wait" class="ds-browser-wait">'+(waiting?icon('progress_activity','ds-spin')+'Browser startet …'
+        :icon(notRun?'block':'image_not_supported')+(notRun?'Szenario wurde nicht ausgeführt'+(round.error?': '+esc(clip(round.error,200)):'.'):'Kein Bild verfügbar.'))+'</div><img id="ds-browser-frame" alt="" hidden>')
+    +'</div><div class="ds-browser-side"><div id="ds-browser-summary">'+browserSummaryHtml(data.steps)+'</div>'
+    +(error?'<p class="ds-error">'+icon('error')+esc(error)+'</p>':'')
+    +'<ol id="ds-browser-steps" class="ds-browser-steps">'+browserStepsHtml(data.steps)+'</ol>'
     +'<ul id="ds-browser-issues" class="ds-browser-issues">'+browserIssuesHtml(data)+'</ul></div></div>'
     +(failedFrames.length?'<details class="ds-diff-wrap" data-ds-keep="browser-fails"><summary>'+icon('photo_library')+'Screenshots fehlgeschlagener Schritte ('+failedFrames.length+')</summary><div class="ds-browser-shots">'
       +failedFrames.map(function(step){return '<figure><img src="'+esc(step.frame)+'" alt=""><figcaption>Schritt '+(step.index+1)+': '+esc(clip(step.error||'',140))+'</figcaption></figure>';}).join('')+'</div></details>':'')
@@ -5272,7 +5421,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderBrowserCard:renderBrowserCard,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

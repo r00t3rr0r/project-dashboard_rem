@@ -77,6 +77,25 @@ class RuntimeTest(unittest.TestCase):
         state = wait_for(lambda: dev_runtime.status('session-0002')['state'] == 'failed' and dev_runtime.status('session-0002'))
         self.assertEqual(state['exitCode'], 3)
 
+    def test_install_recovers_from_node_modules_left_by_an_interrupted_install(self):
+        os.makedirs(os.path.join(self.tmp.name, 'node_modules', '.expo-sqlite-hT364vgp', 'build'))
+        os.makedirs(os.path.join(self.tmp.name, 'apps', 'api', 'node_modules', '.semver-MioEpeGM'))
+        install = ('if [ -d node_modules/.expo-sqlite-hT364vgp ] || [ -d apps/api/node_modules/.semver-MioEpeGM ]; then echo "npm ERR! errno -39"; '
+                   'echo "npm ERR! ENOTEMPTY: directory not empty, rename"; exit 217; fi; mkdir -p node_modules/expo-sqlite')
+        dev_runtime.start('session-0003', self.tmp.name, sys.executable + ' app.py', install)
+        state = wait_for(lambda: dev_runtime.status('session-0003')['state'] in ('running', 'failed')
+                         and dev_runtime.status('session-0003'))
+        self.assertEqual(state['state'], 'running', state.get('error'))
+        self.assertTrue(os.path.isdir(os.path.join(self.tmp.name, 'node_modules', 'expo-sqlite')))
+        self.assertTrue(any('beschädigt' in entry['text'] for entry in state['logs']))
+
+    def test_other_install_failures_are_not_retried(self):
+        os.makedirs(os.path.join(self.tmp.name, 'node_modules', 'keep'))
+        dev_runtime.start('session-0004', self.tmp.name, sys.executable + ' app.py', 'echo "npm ERR! 404 Not Found"; exit 1')
+        state = wait_for(lambda: dev_runtime.status('session-0004')['state'] == 'failed' and dev_runtime.status('session-0004'))
+        self.assertEqual(state['error'], 'Installation fehlgeschlagen (Exit 1).')
+        self.assertTrue(os.path.isdir(os.path.join(self.tmp.name, 'node_modules', 'keep')))
+
     @unittest.skipUnless(dev_browser.available(), 'Playwright nicht installiert')
     def test_browser_scenario_streams_frames_and_reports_failed_expectations(self):
         self.assertEqual(self.start()['state'], 'running')
@@ -91,6 +110,7 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(result['state'], 'done', result.get('error'))
         self.assertEqual([step['status'] for step in result['steps']], ['passed', 'passed', 'passed', 'failed'])
         self.assertIn('Ergebnis 7', result['steps'][3]['error'])
+        self.assertEqual((result['steps'][2]['expected'], result['steps'][1]['target']), ('Ergebnis 6', '#go'))
         self.assertTrue(result['steps'][3]['frame'])
         self.assertTrue(result['frame'])
         self.assertNotIn('frame', dev_browser.snapshot('session-0001', result['frameSeq']))

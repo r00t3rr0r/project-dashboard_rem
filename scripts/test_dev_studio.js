@@ -954,3 +954,61 @@ test('a review without changes yields findings and completes without branch or c
   assert.match(report,/abgeschlossen ohne Code-Änderungen/);
   assert.doesNotMatch(report,/## Umsetzungsschritte/);
 });
+
+test('browser scenarios map common action and field names, get readable steps and never use the AI role as name',()=>{
+  const {api}=load();
+  const plan=api.normalizeTestPlan({browser:{name:'QA-Ingenieur',steps:[
+    {action:'navigate',url:'http://localhost:3000/settings'},
+    {type:'click',target:'#dark'},
+    {action:'type',selector:'#name',value:'Ada'},
+    {action:'assertText',expected:'Gespeichert',description:'Bestätigung erscheint'},
+    {action:'click'},
+    {action:'fly',selector:'#x'}
+  ]}},'Prüfung: Dunkelmodus');
+  const steps=JSON.parse(JSON.stringify(plan.browser.steps));
+  assert.equal(plan.browser.name,'Prüfung: Dunkelmodus');
+  assert.equal(plan.browser.dropped,2);
+  assert.deepEqual(steps.map(step=>step.action),['goto','click','fill','expectText']);
+  assert.equal(steps[0].path,'/settings');
+  assert.equal(steps[1].selector,'#dark');
+  assert.equal(steps[2].description,'Gibt „Ada“ in #name ein');
+  assert.equal(steps[3].text,'Gespeichert');
+  assert.equal(steps[3].description,'Bestätigung erscheint');
+  assert.equal(api.normalizeTestPlan({tests:[{path:'/a'}],browser:{name:'Dunkelmodus umschalten',steps:[{action:'goto'}]}}).browser.name,'Dunkelmodus umschalten');
+  const html=api.browserStepsHtml([{index:3,action:'expectText',target:'',expected:'Gespeichert',description:'Bestätigung erscheint',status:'failed',error:'nicht gefunden',durationMs:8012}]);
+  assert.match(html,/Text prüfen[\s\S]*„Gespeichert“[\s\S]*Bestätigung erscheint[\s\S]*nicht gefunden[\s\S]*<em>8 s<\/em>/);
+  assert.match(html,/ds-bstep-num">4</);
+});
+
+test('a lost browser run fails the round and the card shows the planned steps instead of an endless spinner',async()=>{
+  const fetch=async(url)=>{
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true,browserAvailable:true});
+    if(url==='/api/dev/files')return reply({files:[]});
+    if(url==='/api/dev/runtime/start')return reply({ok:true,state:'starting'});
+    if(url.startsWith('/api/dev/runtime?'))return reply({state:'running',port:4321,logs:[]});
+    if(url.startsWith('/api/dev/browser?'))return reply({ok:true,state:'idle',steps:[]});
+    return reply({ok:true});
+  };
+  const answers=[JSON.stringify({runtime:{startCommand:'npm start'},apiTests:[],browser:{name:'QA-Ingenieur',steps:[{action:'goto',path:'/'},{action:'click',selector:'#dark',description:'Dunkelmodus einschalten'}]}})];
+  let calls=0;
+  const {api}=load({fetch,LocalOllama:{generate:async()=>({text:answers[calls++]||'ZUSAMMENFASSUNG: ok',model:'m'})}});
+  const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'Dunkelmodus',title:'Dunkelmodus',status:'verifying'});
+  session.analysis={tree:['index.html']};
+  session.plan=api.normalizePlan({title:'Dunkelmodus',steps:[{title:'x',files:['index.html']}]});
+  Object.assign(session.plan.steps[0],{status:'done',diff:{files:[{path:'index.html',added:1,removed:0}],patch:'+<button id="dark">'}});
+  await api.runVerificationRound(session);
+  const round=session.verification.rounds[0];
+  assert.equal(round.browser.name,'Prüfung: Dunkelmodus');
+  assert.equal(round.status,'failed');
+  assert.match(round.error,/nicht mehr vorhanden/);
+  const card=api.renderBrowserCard(session,round);
+  assert.doesNotMatch(card,/Browser startet/);
+  assert.match(card,/nicht mehr vorhanden/);
+  delete round.browser.result;
+  const unrun=api.renderBrowserCard(session,round);
+  assert.match(unrun,/Szenario wurde nicht ausgeführt/);
+  assert.match(unrun,/Klicken[\s\S]*#dark[\s\S]*Dunkelmodus einschalten/);
+});

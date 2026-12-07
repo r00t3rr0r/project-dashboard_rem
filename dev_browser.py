@@ -72,6 +72,25 @@ def normalize_steps(steps):
     return result
 
 
+def _result_entry(index, step):
+    """Display data of a step: target, entered value and expected text, so the live view can show what is checked."""
+    action = step['action']
+    entry = {'index': index, 'action': action, 'target': step.get('selector') or step.get('path') or '',
+             'description': step.get('description', ''), 'status': 'pending'}
+    if action in ('fill', 'select'):
+        entry['value'] = step.get('value', '')
+    elif action == 'press':
+        entry['value'] = step.get('key') or step.get('value') or 'Enter'
+    elif action == 'expectText':
+        entry['expected'] = step.get('text') or step.get('value') or ''
+    elif action == 'expectUrl':
+        entry['expected'] = step.get('text') or step.get('value') or step.get('path') or ''
+        entry['target'] = step.get('selector') or ''
+    elif action == 'wait':
+        entry['value'] = str(step.get('ms', 500)) + ' ms'
+    return entry
+
+
 class _Run(object):
     def __init__(self, session_id, base_url, steps, slow_mo):
         self.session_id = session_id
@@ -79,8 +98,7 @@ class _Run(object):
         self.steps = steps
         self.slow_mo = slow_mo
         self.state = 'running'
-        self.results = [{'index': index, 'action': step['action'], 'target': step.get('selector') or step.get('path') or step.get('text') or '',
-                         'description': step.get('description', ''), 'status': 'pending'} for index, step in enumerate(steps)]
+        self.results = [_result_entry(index, step) for index, step in enumerate(steps)]
         self.frame = b''
         self.frame_seq = 0
         self.url = ''
