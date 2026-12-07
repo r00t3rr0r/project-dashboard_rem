@@ -2841,7 +2841,7 @@ function ensureVerification(session){
   v.runtime=Object.assign({installCommand:'',startCommand:'',readyPath:'/',setupCommand:'',env:'',setupScript:null},v.runtime||{});
   // Filled in place: callers keep references to the object across awaits.
   if(!v.testEnv||typeof v.testEnv!=='object')v.testEnv={};
-  var envDefaults={accounts:[],afterStart:[],testData:'',analyzedAt:'',source:'',edited:false,resetNext:false,skipped:null};
+  var envDefaults={accounts:[],afterStart:[],loginCheck:null,verified:null,testData:'',analyzedAt:'',source:'',edited:false,resetNext:false,skipped:null};
   Object.keys(envDefaults).forEach(function(key){if(v.testEnv[key]===undefined)v.testEnv[key]=envDefaults[key];});
   v.options=Object.assign({api:true,browser:true,autoRecheck:true,slowMo:350},v.options||{});
   if(typeof v.focus!=='string')v.focus='';
@@ -3213,6 +3213,7 @@ function adoptRuntime(session,runtime,source){
 var TESTENV_FILE_RE=/(?:^|\/)(?:\.env\.(?:example|sample|template|dist|defaults)|example\.env|docker-compose\.ya?ml|schema\.prisma|alembic\.ini|knexfile\.[jt]s|ormconfig\.[jt]s(?:on)?|README(?:\.md)?|INSTALL(?:\.md)?|SETUP(?:\.md)?)$|(?:^|\/)(?:seeds?|seeders|fixtures|migrations?)\/|(?:^|\/)[^/]*(?:seed|fixture|bootstrap|create[_-]?(?:admin|user|superuser))[^/]*\.(?:py|js|ts|mjs|cjs|sh|sql|json|ya?ml)$/i;
 var TESTENV_TERMS=['login','password','passwort','passwordHash','admin','seed','createUser','create_user','register','DATABASE_URL','SECRET_KEY'];
 var SCRIPT_LANGUAGES={python:'Python',node:'Node.js',bash:'Bash'};
+var AUTH_TERMS=['passwordHash','password_hash','hashPassword','verify_password','verifyPassword','pbkdf2','bcrypt','argon2','_handle_login','handleLogin','/login'];
 
 function envLines(value){
   if(value&&typeof value==='object')return Object.keys(value).map(function(key){return key+'='+String(value[key]==null?'':value[key]);}).join('\n');
@@ -3250,9 +3251,14 @@ function normalizeTestEnv(raw){
     ?{language:SCRIPT_LANGUAGES[raw.setupScript.language]?raw.setupScript.language:'python',content:String(raw.setupScript.content).slice(0,40000)}:null;
   var env=envObject(envLines(raw.env));
   Object.keys(env).forEach(function(key){if(/^(?:PORT|HOST|HOSTNAME|BIND|PATH|HOME)$/i.test(key))delete env[key];});
+  var check=raw.loginCheck&&typeof raw.loginCheck==='object'?normalizeAfterStart([raw.loginCheck])[0]||null:null;
+  if(check){
+    var success=raw.loginCheck.successStatus;
+    check.successStatus=(Array.isArray(success)?success:success?[success]:[]).map(Number).filter(function(code){return code>=100&&code<600;});
+  }
   return {setupCommand:String(raw.setupCommand||'').trim().slice(0,2000),env:envLines(env),setupScript:script,
     accounts:normalizeAccounts(raw.accounts||raw.logins||raw.users),afterStart:normalizeAfterStart(raw.afterStart||raw.requests),
-    testData:String(raw.testData||raw.summary||'').trim().slice(0,1200)};
+    loginCheck:check,testData:String(raw.testData||raw.summary||'').trim().slice(0,1200)};
 }
 
 // Fallback without AI: the project's own migration/seed mechanisms derived from the files.
@@ -3270,6 +3276,89 @@ function guessTestEnv(session){
   return normalizeTestEnv({setupCommand:commands.join(' && '),testData:commands.length?'Aus dem Dateibaum abgeleitet: Migrationen/Seeds des Projekts.':''});
 }
 
+var FIXED_ADDRESS_RE=/(?:127\.0\.0\.1|localhost|0\.0\.0\.0):\d{2,5}/i;
+var ISOLATION_ENV_RE=/(?:^|_)(?:PORT|HOST|HOSTNAME|BIND|ADDR|ADDRESS)$/i;
+
+// Removes what small models invent: scripts/npm scripts that do not exist, cd into foreign absolute paths,
+// variables that would move the server off its isolated port.
+function validateCommandParts(session,text,notes,label){
+  var tree=session.analysis&&session.analysis.tree||[];
+  var facts=session.verification&&session.verification.projectFacts||{};
+  return String(text||'').split(/\s*&&\s*/).map(function(part){
+    var trimmed=part.trim();
+    if(!trimmed)return '';
+    var cd=trimmed.match(/^cd\s+(\S+)$/);
+    if(cd){
+      if(/^(?:\/|~)/.test(cd[1])){notes.push(label+': „'+trimmed+'“ entfernt (läuft bereits im Projektordner)');return '';}
+      return trimmed;
+    }
+    var script=trimmed.match(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:python3?|node|bash|sh|ruby|php|tsx|ts-node)\s+(?!-)(\S+\.(?:py|js|mjs|cjs|ts|sh|rb|php))(?=\s|$)/);
+    if(script&&tree.indexOf(script[1].replace(/^\.\//,''))===-1){notes.push(label+': „'+trimmed+'“ entfernt ('+script[1]+' gibt es im Projekt nicht)');return '';}
+    var npm=trimmed.match(/^(?:npm\s+run|yarn|pnpm(?:\s+run)?)\s+([\w:.-]+)/);
+    if(npm&&Array.isArray(facts.scripts)&&facts.scripts.indexOf(npm[1])===-1&&['install','ci','i','exec','dlx'].indexOf(npm[1])===-1){
+      notes.push(label+': „'+trimmed+'“ entfernt (kein Skript „'+npm[1]+'“ in package.json)');return '';
+    }
+    return trimmed;
+  }).filter(Boolean).join(' && ');
+}
+
+async function pathInCode(session,path,cache){
+  var bare=String(path||'').split('?')[0];
+  if(!bare)return false;
+  if(cache[bare]!==undefined)return cache[bare];
+  try{
+    var found=((await api('POST','/api/dev/search',{sessionId:session.id,terms:[bare],maxBytes:4000})).snippets||[])
+      .some(function(snippet){return String(snippet.text||'').indexOf(bare)!==-1;});
+    cache[bare]=found;
+  }catch(error){if(isAbort(error))throw error;cache[bare]=true;}
+  return cache[bare];
+}
+
+async function validateTestEnv(session,proposal){
+  var notes=[],cache={};
+  proposal.setupCommand=validateCommandParts(session,proposal.setupCommand,notes,'Vorbereitung');
+  if(proposal.setupScript&&proposal.setupScript.language==='bash'){
+    proposal.setupScript.content=proposal.setupScript.content.split('\n').map(function(line){
+      return /^\s*#/.test(line)?line:validateCommandParts(session,line,notes,'Skript');
+    }).join('\n').trim();
+    if(!proposal.setupScript.content.replace(/^#!.*$/m,'').trim())proposal.setupScript=null;
+  }else if(proposal.setupScript&&/(?:['"])\/(?:Users|home|opt|root)\//.test(proposal.setupScript.content)){
+    notes.push('Testdaten-Skript nutzt feste absolute Pfade – es läuft im Projektordner, relative Pfade verwenden');
+  }
+  var env=envObject(proposal.env);
+  Object.keys(env).forEach(function(key){
+    if(ISOLATION_ENV_RE.test(key)){notes.push('Testvariable '+key+' entfernt (Port und Host setzt der Prüfserver)');delete env[key];}
+    else if(FIXED_ADDRESS_RE.test(env[key])){notes.push('Testvariable '+key+' entfernt (feste Adresse '+env[key].match(FIXED_ADDRESS_RE)[0]+')');delete env[key];}
+  });
+  proposal.env=envLines(env);
+  proposal.accounts.forEach(function(account){
+    if(/^\/api\//i.test(account.loginPath)){account.note=(account.note?account.note+' · ':'')+'API: '+account.loginPath;account.loginPath='';}
+  });
+  var kept=[];
+  for(var index=0;index<proposal.afterStart.length;index++){
+    var item=proposal.afterStart[index];
+    if(await pathInCode(session,item.path,cache))kept.push(item);
+    else notes.push('Anfrage '+item.method+' '+item.path+' entfernt (Pfad kommt im Code nicht vor)');
+  }
+  proposal.afterStart=kept;
+  if(proposal.loginCheck&&!await pathInCode(session,proposal.loginCheck.path,cache)){
+    notes.push('Login-Prüfung '+proposal.loginCheck.path+' entfernt (Pfad kommt im Code nicht vor)');
+    proposal.loginCheck=null;
+  }
+  proposal.testData=proposal.testData.replace(/https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0):\d{2,5}/gi,'');
+  if(notes.length)log(session,'warn','Testumgebung','Vorschlag bereinigt: '+notes.join('; ')+'.');
+  proposal.notes=notes;
+  return proposal;
+}
+
+function scriptFilesHint(session){
+  var tree=session.analysis&&session.analysis.tree||[];
+  var scripts=tree.filter(function(path){return /\.(?:py|js|mjs|cjs|ts|sh)$/.test(path)&&/(?:^|\/)(?:scripts?|bin|tools|seeds?|db|database|migrations?)\//i.test(path);}).slice(0,60);
+  var facts=session.verification&&session.verification.projectFacts||{};
+  return (scripts.length?'\n## Vorhandene Skripte (nur diese dürfen aufgerufen werden)\n'+scripts.join('\n'):'')
+    +(Array.isArray(facts.scripts)&&facts.scripts.length?'\n## npm-Skripte\n'+facts.scripts.join(', '):'');
+}
+
 function buildTestEnvPrompt(session,filesText,snippetsText){
   var v=session.verification;
   return [
@@ -3278,16 +3367,20 @@ function buildTestEnvPrompt(session,filesText,snippetsText){
     '','## Auftrag der Entwicklung',clip(session.request,1200),
     '','## Start der Instanz','Installation: '+(v.runtime.installCommand||'keine')+'\nStart: '+(v.runtime.startCommand||'noch offen'),
     '','## Dateibaum (Auszug)',treeForPrompt(session.analysis.tree||[],2500),
+    scriptFilesHint(session),
     filesText?'\n## Konfiguration, Seeds, Migrationen, README\n'+filesText:'',
     snippetsText?'\n## Code zu Anmeldung, Benutzern und Daten\n'+snippetsText:'',
     '','## Aufgabe','Antworte ausschließlich mit genau einem JSON-Objekt:',
-    '{"setupCommand":"","env":{},"setupScript":null,"accounts":[{"role":"","username":"","password":"","loginPath":"","note":""}],"afterStart":[],"testData":"","reason":""}',
+    '{"setupCommand":"","env":{},"setupScript":null,"accounts":[{"role":"","username":"","password":"","loginPath":"","note":""}],"afterStart":[],"loginCheck":{"method":"POST","path":"","body":{}},"testData":"","reason":""}',
+    '- Verwende nur Dateien, Skripte und Endpunkte, die im Dateibaum bzw. Code oben wirklich vorkommen – nichts erfinden. Keine absoluten Pfade und kein cd: alles läuft im Projektwurzelverzeichnis.',
     'Felder:',
     '- setupCommand: Shell-Befehl, der VOR dem Start Schema/Migrationen und Testdaten mit den Mitteln des Projekts anlegt (z. B. "npm run migrate && npm run seed", "python3 manage.py migrate --noinput && python3 manage.py loaddata demo"). Leer, wenn nichts nötig ist.',
     '- env: Testwerte für Umgebungsvariablen, die die Anwendung zum Laufen braucht (Objekt KEY → Wert), z. B. eine lokale SQLite-Datenbank im Projektordner, Test-Admin-Daten für Seeds, deaktivierter Mailversand. Keine echten Secrets, keine externen Dienste; PORT/HOST nicht setzen.',
     '- setupScript: nur wenn das Projekt keinen eigenen Seed-Mechanismus hat: {"language":"python|node|bash","content":"…"} – ein Skript, das im Projektwurzelverzeichnis läuft und Test-Logins und Testdaten genau so anlegt, wie die Anwendung sie speichert (gleiches Format, gleiches Passwort-Hashing wie im gezeigten Code). Es muss wiederholbar sein (vorhandene Einträge aktualisieren statt doppelt anlegen) und darf nur Dateien/Datenbanken im Projektordner ändern, die nicht versioniert sind.',
     '- Gibt es ein Seed-Skript des Projekts, das Daten ohne Anmeldedaten anlegt, rufe es auf und ergänze die Logins danach im selben Speicher (Datensätze anhand ihrer IDs aktualisieren). Prüfe im Skript, ob erwartete Strukturen vorhanden sind, und brich sonst mit einer verständlichen Meldung ab; gib am Ende aus, welche Zugänge angelegt wurden (ohne Passwörter).',
     '- accounts: alle Test-Logins, die danach existieren (je Rolle, z. B. Admin und normaler Nutzer), mit Benutzername/E-Mail, Passwort und Login-Pfad. Verwende sprechende Testwerte (z. B. admin@pruef.local / Pruef-Admin-2026!). Gibt die Anwendung feste Standard-Zugänge vor, nenne diese.',
+    '- loginCheck: die HTTP-Anfrage, mit der sich ein Nutzer anmeldet (Login-Endpunkt aus dem Code), mit den Platzhaltern {{username}} und {{password}} im Body, z. B. {"method":"POST","path":"/api/login","body":{"email":"{{username}}","password":"{{password}}"}}; optional "successStatus":[200]. Damit prüft das Dashboard nach dem Start jeden Zugang. null, wenn es keine Anmeldung gibt.',
+    '- loginPath: Seite (kein API-Endpunkt), auf der sich ein Nutzer im Browser anmeldet, z. B. "/" oder "/login".',
     '- afterStart: optionale HTTP-Anfragen nach dem Start, falls Nutzer nur per API angelegt werden können (z. B. {"name":"Admin registrieren","method":"POST","path":"/api/register","body":{…}}); wiederholbar, Fehler wegen bereits vorhandener Daten sind in Ordnung.',
     '- testData: 1–3 Sätze auf Deutsch, welche Testdaten angelegt werden und wie man die Funktion damit ausprobiert.',
     '- Braucht die Anwendung weder Anmeldung noch Daten, gib leere Werte zurück und erkläre das in testData.'
@@ -3303,7 +3396,7 @@ async function ensureTestEnvironment(session,force){
   try{
     var context=await testEnvContext(session);
     var answer=await aiJson(session,'Testumgebung',buildTestEnvPrompt(session,context.files,context.snippets),{maxTokens:4000});
-    proposal=normalizeTestEnv(answer.data);
+    proposal=await validateTestEnv(session,normalizeTestEnv(answer.data));
     te.source='KI';
   }catch(error){
     if(isAbort(error))throw error;
@@ -3321,8 +3414,15 @@ async function testEnvContext(session){
     .sort(function(a,b){return (/README/i.test(a)?1:0)-(/README/i.test(b)?1:0);}).slice(0,10);
   var budget=Math.floor((Number(session.settings.contextChars)||60000)*0.2);
   var result={files:files.length?await readFilesBlock(session,files,budget):'',snippets:''};
-  try{result.snippets=snippetsBlock(((await api('POST','/api/dev/search',{sessionId:session.id,terms:TESTENV_TERMS,maxBytes:14000})).snippets||[]).slice(0,10));}
-  catch(searchError){if(isAbort(searchError))throw searchError;}
+  try{
+    // Password storage and the login handler first: test logins only work in exactly that format.
+    var auth=(await api('POST','/api/dev/search',{sessionId:session.id,terms:AUTH_TERMS,maxBytes:9000})).snippets||[];
+    var general=(await api('POST','/api/dev/search',{sessionId:session.id,terms:TESTENV_TERMS,maxBytes:9000})).snippets||[];
+    var seen={};
+    result.snippets=snippetsBlock(auth.concat(general).filter(function(snippet){
+      var key=snippet.path+':'+snippet.startLine;if(seen[key])return false;seen[key]=true;return true;
+    }).slice(0,12));
+  }catch(searchError){if(isAbort(searchError))throw searchError;}
   return result;
 }
 
@@ -3335,19 +3435,21 @@ function setupLogTail(session,lines){
 function currentTestEnvText(session){
   var v=session.verification;
   return JSON.stringify({setupCommand:v.runtime.setupCommand,env:envObject(v.runtime.env),setupScript:v.runtime.setupScript,
-    accounts:v.testEnv.accounts,afterStart:v.testEnv.afterStart},null,2);
+    accounts:v.testEnv.accounts.map(function(item){return {role:item.role,username:item.username,password:item.password,loginPath:item.loginPath,note:item.note};}),
+    afterStart:v.testEnv.afterStart,loginCheck:v.testEnv.loginCheck||null},null,2);
 }
 
 // The AI sees the failed preparation (configuration, error, output) and corrects it; false when no usable correction came back.
-async function repairTestEnv(session,error){
+async function repairTestEnv(session,error,details){
   var v=session.verification,before=currentTestEnvText(session);
-  log(session,'warn','Testumgebung','Vorbereitung fehlgeschlagen – die KI korrigiert Testdaten-Skript und Vorbereitung anhand der Ausgabe.');
+  log(session,'warn','Testumgebung',(details?'Test-Logins funktionieren nicht':'Vorbereitung fehlgeschlagen')+' – die KI korrigiert Testdaten-Skript und Vorbereitung anhand der Ausgabe.');
   try{
     var context=await testEnvContext(session);
     var failure='\n## Fehlgeschlagene Vorbereitung – korrigieren\nDie bisherige Konfiguration ist beim Ausführen fehlgeschlagen. Finde die Ursache in der Ausgabe und liefere eine korrigierte, vollständige Konfiguration (gleiches JSON-Format). Behalte funktionierende Teile bei; nutze vorhandene Projekt-Skripte nur, wenn sie wirklich fehlerfrei laufen.\n'
-      +'### Bisherige Konfiguration\n'+clip(before,12000)+'\n### Fehler\n'+clip(error.message||String(error),600)+'\n### Ausgabe (letzte Zeilen)\n'+clip(setupLogTail(session,80),6000);
+      +'### Bisherige Konfiguration\n'+clip(before,12000)+'\n### Fehler\n'+clip(error.message||String(error),600)+'\n### Ausgabe (letzte Zeilen)\n'+clip(setupLogTail(session,80),6000)
+      +(details?'\n### Ergebnis der Login-Prüfung\n'+clip(details,4000):'');
     var answer=await aiJson(session,'Testumgebung-Korrektur',buildTestEnvPrompt(session,context.files,context.snippets)+failure,{maxTokens:5000});
-    var proposal=normalizeTestEnv(answer.data);
+    var proposal=await validateTestEnv(session,normalizeTestEnv(answer.data));
     if(!proposal.setupCommand&&!proposal.setupScript&&!proposal.accounts.length)return false;
     v.testEnv.source='KI-Korrektur';
     applyTestEnv(session,proposal);
@@ -3364,7 +3466,7 @@ function applyTestEnv(session,proposal){
   v.runtime.setupCommand=proposal.setupCommand;
   v.runtime.env=proposal.env;
   v.runtime.setupScript=proposal.setupScript;
-  te.accounts=proposal.accounts;te.afterStart=proposal.afterStart;te.testData=proposal.testData;
+  te.accounts=proposal.accounts;te.afterStart=proposal.afterStart;te.testData=proposal.testData;te.loginCheck=proposal.loginCheck||null;te.verified=null;
   te.analyzedAt=nowIso();te.edited=false;te.skipped=null;
   remaskLog(session);
   log(session,'info','Testumgebung','Ermittelt ('+te.source+'): '
@@ -3391,6 +3493,37 @@ async function runAfterStart(session,runtime){
     log(session,ok?'success':'warn','Testumgebung',(item.name||'Anfrage')+': '+item.method+' '+item.path+' → HTTP '+(response.status||'–')
       +(ok?'':' (bei bereits vorhandenen Daten erwartet)'),clip(response.body||response.error||'',1500));
   }
+}
+
+function fillPlaceholders(value,account){
+  if(typeof value==='string')return value.split('{{username}}').join(account.username).split('{{password}}').join(account.password);
+  if(Array.isArray(value))return value.map(function(item){return fillPlaceholders(item,account);});
+  if(value&&typeof value==='object')return Object.keys(value).reduce(function(result,key){result[key]=fillPlaceholders(value[key],account);return result;},{});
+  return value;
+}
+
+// Signs in with every test login on the running instance; {checked:false} without login check or accounts.
+async function verifyAccounts(session){
+  var te=session.verification.testEnv,check=te.loginCheck;
+  if(!check||!te.accounts.length)return {checked:false};
+  var results=[];
+  for(var index=0;index<te.accounts.length;index++){
+    checkAbort(session);
+    var account=te.accounts[index],response;
+    try{response=await api('POST','/api/dev/runtime/request',{sessionId:session.id,method:check.method,path:check.path,headers:check.headers,body:fillPlaceholders(check.body,account)});}
+    catch(error){if(isAbort(error))throw error;response={status:0,error:error.message,body:''};}
+    var expected=check.successStatus&&check.successStatus.length?check.successStatus:null;
+    var ok=expected?expected.indexOf(response.status)!==-1:response.status>=200&&response.status<300;
+    results.push({role:account.role,username:account.username,ok:ok,status:response.status||0,detail:clip(response.error||response.body||'',300)});
+  }
+  te.verified={at:nowIso(),results:results};
+  var failed=results.filter(function(item){return !item.ok;});
+  log(session,failed.length?'warn':'success','Testumgebung','Login-Prüfung ('+check.method+' '+check.path+'): '+(results.length-failed.length)+'/'+results.length+' Zugänge funktionieren'
+    +(failed.length?' – fehlgeschlagen: '+failed.map(function(item){return item.role+' ('+item.username+', HTTP '+(item.status||'–')+')';}).join(', '):'')+'.');
+  return {checked:true,ok:!failed.length,message:failed.length+' von '+results.length+' Test-Logins schlagen fehl.',
+    details:'Anfrage: '+check.method+' '+check.path+' '+JSON.stringify(check.body)+'\n'+results.map(function(item){
+      return '- '+item.role+' „'+item.username+'“: HTTP '+(item.status||'–')+(item.ok?' ok':' FEHLGESCHLAGEN')+' · '+item.detail;
+    }).join('\n')};
 }
 
 // Test logins and data for prompts, so tests and scenarios can sign in like a user.
@@ -3456,7 +3589,8 @@ function setupFailed(session){
 async function startRuntimeWithRepair(session,manifestText){
   var v=session.verification;
   for(var attempt=0;;attempt++){
-    try{return await startRuntimeWithStartRepair(session,manifestText);}
+    var state;
+    try{state=await startRuntimeWithStartRepair(session,manifestText);}
     catch(error){
       if(isAbort(error)||!setupFailed(session))throw error;
       if(attempt<MAX_SETUP_REPAIRS&&await repairTestEnv(session,error)){
@@ -3467,7 +3601,18 @@ async function startRuntimeWithRepair(session,manifestText){
       v.testEnv.skipped={error:clip(error.message,600),at:nowIso()};
       log(session,'error','Testumgebung','Testdaten und Zugänge konnten nicht angelegt werden – der Prüfserver startet ohne Vorbereitung. Unter „Testzugänge & Testdaten“ korrigieren und „Testdaten neu anlegen“ wählen.',setupLogTail(session,80));
       scheduleSave(session);
+      continue;
     }
+    if(v.testEnv.skipped)return state;
+    var logins=await verifyAccounts(session);
+    if(!logins.checked||logins.ok)return state;
+    if(attempt<MAX_SETUP_REPAIRS&&await repairTestEnv(session,new Error(logins.message),logins.details)){
+      v.testEnv.resetNext=true;
+      log(session,'info','Testumgebung','Korrigierte Vorbereitung wird ausgeführt, danach werden die Zugänge erneut geprüft (Versuch '+(attempt+2)+').');
+      continue;
+    }
+    log(session,'error','Testumgebung','Test-Logins funktionieren nicht – der Prüfserver läuft, Anmeldungen schlagen aber fehl. Unter „Testzugänge & Testdaten“ korrigieren und „Testdaten neu anlegen“ wählen.',logins.details);
+    return state;
   }
 }
 
@@ -5572,6 +5717,11 @@ function liveCheckSteps(input){
   else if(phase==='preparing')result.data=['active','Testdaten und Zugänge werden angelegt'+(runtime.setupCommand?': '+clip(runtime.setupCommand,60):'')+' …'];
   else if(rt.setupState==='failed')result.data=['error',rt.error||'Vorbereitung fehlgeschlagen.'];
   else if(te.skipped)result.data=['warn','Ohne Testdaten gestartet – Vorbereitung fehlgeschlagen: '+clip(te.skipped.error,220)];
+  else if(te.verified&&te.verified.results.some(function(item){return !item.ok;})){
+    var bad=te.verified.results.filter(function(item){return !item.ok;});
+    result.data=['warn',bad.length+'/'+te.verified.results.length+' Test-Logins schlagen fehl ('+bad.map(function(item){return item.username+': HTTP '+(item.status||'–');}).join(', ')+')'];
+  }
+  else if(te.verified&&(rt.setupState==='done'||rt.setupState==='skipped'||rt.setupState==='none'))result.data=['ok',(rt.setupState==='done'?'Angelegt'+(rt.setupMs!==null&&rt.setupMs!==undefined?' in '+seconds(rt.setupMs):'')+' · ':'')+te.verified.results.length+'/'+te.verified.results.length+' Test-Logins geprüft'];
   else if(rt.setupState==='done')result.data=['ok','Angelegt'+(rt.setupMs!==null&&rt.setupMs!==undefined?' in '+seconds(rt.setupMs):'')+accountText];
   else if(rt.setupState==='skipped')result.data=['ok','Bereits vorbereitet (unverändert)'+accountText];
   else if(phase==='installing'&&setupNeeded)result.data=['pending','Wartet auf die Installation …'];
@@ -5895,14 +6045,19 @@ function copyButton(text,label){
   return '<button type="button" class="ds-icon-btn ds-copy" data-ds-action="copy-text" data-text="'+esc(text)+'" title="'+esc(label)+'" aria-label="'+esc(label)+'">'+icon('content_copy')+'</button>';
 }
 
-function accountsHtml(accounts){
+function accountsHtml(accounts,verified){
   if(!accounts.length)return '';
-  return '<table class="ds-accounts"><thead><tr><th>Rolle</th><th>Benutzer</th><th>Passwort</th><th>Login</th></tr></thead><tbody>'
+  var results=verified&&verified.results||[];
+  return '<table class="ds-accounts"><thead><tr><th>Rolle</th><th>Benutzer</th><th>Passwort</th><th>Login</th><th>Geprüft</th></tr></thead><tbody>'
     +accounts.map(function(item){
+      var result=results.find(function(entry){return entry.username===item.username;});
+      var badge=!result?'<span class="ds-login-state" title="Ohne Login-Prüfung">–</span>'
+        :result.ok?'<span class="ds-login-state is-ok" title="Anmeldung erfolgreich">'+icon('check_circle')+'ok</span>'
+        :'<span class="ds-login-state is-error" title="'+esc('HTTP '+(result.status||'–')+' · '+result.detail)+'">'+icon('cancel')+'HTTP '+esc(result.status||'–')+'</span>';
       return '<tr><td>'+esc(item.role)+(item.note?'<small>'+esc(item.note)+'</small>':'')+'</td>'
         +'<td><code>'+esc(item.username||'–')+'</code>'+(item.username?copyButton(item.username,'Benutzer kopieren'):'')+'</td>'
         +'<td><code>'+esc(item.password||'–')+'</code>'+(item.password?copyButton(item.password,'Passwort kopieren'):'')+'</td>'
-        +'<td>'+(item.loginPath?'<button type="button" class="ds-link-btn" data-ds-action="live-goto" data-path="'+esc(item.loginPath)+'" title="Im Live-Browser öffnen">'+esc(item.loginPath)+'</button>':'–')+'</td></tr>';
+        +'<td>'+(item.loginPath?'<button type="button" class="ds-link-btn" data-ds-action="live-goto" data-path="'+esc(item.loginPath)+'" title="Im Live-Browser öffnen">'+esc(item.loginPath)+'</button>':'–')+'</td><td>'+badge+'</td></tr>';
     }).join('')+'</tbody></table>';
 }
 
@@ -5943,12 +6098,13 @@ function renderTestEnvCard(session,caps){
   if(envCount)items.push(icon('key')+'<span>'+envCount+' Testvariable(n): '+esc(Object.keys(envObject(v.runtime.env)).join(', '))+'</span>');
   if(rt.envFile&&rt.envFile.indexOf('created:')===0)items.push(icon('note_add')+'<span>.env aus '+esc(rt.envFile.split(':')[1])+' erzeugt (Test-Secrets, nicht committet)</span>');
   if(te.afterStart.length)items.push(icon('send')+'<span>'+te.afterStart.length+' Anfrage(n) nach dem Start</span>');
+  items.push(icon('login')+'<span>'+(te.loginCheck?'Login-Prüfung: <code>'+esc(te.loginCheck.method+' '+te.loginCheck.path)+'</code>':'Keine Login-Prüfung – Zugänge werden nicht automatisch getestet')+'</span>');
   return '<section class="ds-card ds-testenv"><h4>'+icon('badge')+'Testzugänge & Testdaten <span class="ds-round-state is-'+state[0]+'">'+esc(state[1])+'</span>'
     +'<span class="ds-card-actions"><button type="button" class="btn btn-secondary" data-ds-action="testenv-detect"'+locked+'>'+icon('auto_awesome')+(te.analyzedAt?'Neu ermitteln':'Mit KI ermitteln')+'</button>'
     +'<button type="button" class="btn btn-secondary" data-ds-action="testenv-reset"'+locked+' title="Vorbereitung beim nächsten Start erneut ausführen – startet einen laufenden Prüfserver neu">'+icon('restart_alt')+'Testdaten neu anlegen</button></span></h4>'
     +'<p class="ds-hint">Die Prüfinstanz läuft ohne Produktivdaten. Hier steht, was sie zum Benutzen braucht: Schema und Testdaten werden vor dem Start angelegt, die Test-Logins nutzen auch KI-Tests und Browser-Szenarien. Erzeugte Dateien werden nie committet.</p>'
     +(te.skipped?'<p class="ds-error">'+icon('error')+'<span>Vorbereitung fehlgeschlagen, der Prüfserver läuft ohne Testdaten – Zugänge funktionieren eventuell nicht. '+esc(te.skipped.error)+' Unter „Bearbeiten“ korrigieren oder „Neu ermitteln“, dann „Testdaten neu anlegen“.</span></p>':'')
-    +(te.accounts.length?accountsHtml(te.accounts):'<p class="ds-empty-note">'+icon('info')+(te.analyzedAt?'Keine Anmeldung nötig bzw. keine Test-Logins ermittelt.':'Wird beim Start von Prüfserver und Live-Browser automatisch ermittelt.')+'</p>')
+    +(te.accounts.length?accountsHtml(te.accounts,te.verified):'<p class="ds-empty-note">'+icon('info')+(te.analyzedAt?'Keine Anmeldung nötig bzw. keine Test-Logins ermittelt.':'Wird beim Start von Prüfserver und Live-Browser automatisch ermittelt.')+'</p>')
     +(te.testData?'<p class="ds-testdata">'+icon('dataset')+'<span>'+esc(te.testData)+'</span></p>':'')
     +(items.length?'<ul class="ds-testenv-items">'+items.map(function(item){return '<li>'+item+'</li>';}).join('')+'</ul>':'')
     +'<details class="ds-diff-wrap" data-ds-keep="testenv-edit"><summary>'+icon('edit')+'Bearbeiten'+(te.edited?' <em>(manuell angepasst)</em>':'')+'</summary>'
@@ -5958,6 +6114,7 @@ function renderTestEnvCard(session,caps){
     +'<label class="ds-field ds-field-narrow"><span>Sprache</span><select data-ds-field="testenv-scriptLanguage"'+locked+'>'+Object.keys(SCRIPT_LANGUAGES).map(function(key){return '<option value="'+key+'"'+((v.runtime.setupScript?v.runtime.setupScript.language:'python')===key?' selected':'')+'>'+SCRIPT_LANGUAGES[key]+'</option>';}).join('')+'</select></label></div>'
     +'<label class="ds-field"><span>Testzugänge (je Zeile: Rolle | Benutzer | Passwort | Login-Pfad | Hinweis)</span><textarea rows="3" class="ds-mono" data-ds-field="testenv-accounts" placeholder="Admin | admin@pruef.local | Pruef-Admin-2026! | /login"'+locked+'>'+esc(accountsText(te.accounts))+'</textarea></label>'
     +'<label class="ds-field"><span>Anfragen nach dem Start (je Zeile: METHODE /pfad JSON-Body  # Name)</span><textarea rows="2" class="ds-mono" data-ds-field="testenv-afterStart" placeholder="POST /api/register {&quot;email&quot;:&quot;admin@pruef.local&quot;}  # Admin registrieren"'+locked+'>'+esc(afterStartText(te.afterStart))+'</textarea></label>'
+    +'<label class="ds-field"><span>Login-Prüfung (METHODE /pfad JSON-Body mit {{username}} und {{password}})</span><input type="text" class="ds-mono" data-ds-field="testenv-loginCheck" value="'+esc(te.loginCheck?afterStartText([te.loginCheck]):'')+'" placeholder="POST /api/login {&quot;username&quot;:&quot;{{username}}&quot;,&quot;password&quot;:&quot;{{password}}&quot;}"'+locked+'></label>'
     +'<label class="ds-field"><span>Beschreibung der Testdaten</span><textarea rows="2" data-ds-field="testenv-testData"'+locked+'>'+esc(te.testData)+'</textarea></label>'
     +'<p class="ds-hint">'+icon('info')+'Änderungen gelten beim nächsten Start des Prüfservers; die Vorbereitung läuft nur erneut, wenn sie sich geändert hat oder „Testdaten neu anlegen“ gewählt wurde.</p>'
     +'</details></section>';
@@ -6564,6 +6721,7 @@ function handleField(target){
     }
     else if(key==='accounts')tv.testEnv.accounts=parseAccountsText(value);
     else if(key==='afterStart')tv.testEnv.afterStart=parseAfterStartText(value);
+    else if(key==='loginCheck'){tv.testEnv.loginCheck=parseAfterStartText(value)[0]||null;tv.testEnv.verified=null;}
     else if(key==='testData')tv.testEnv.testData=String(value);
     tv.testEnv.edited=true;tv.testEnv.analyzedAt=tv.testEnv.analyzedAt||nowIso();tv.testEnv.skipped=null;
     scheduleSave(session);

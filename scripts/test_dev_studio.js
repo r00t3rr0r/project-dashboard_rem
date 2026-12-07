@@ -1222,7 +1222,7 @@ test('the test instance gets test data and logins: proposed once, sent with the 
     const reply=data=>({ok:true,status:200,json:async()=>data});
     if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true,browserAvailable:false});
     if(url==='/api/dev/files')return reply({files:[{path:'.env.example',exists:true,content:'SECRET_KEY=change-me'}]});
-    if(url==='/api/dev/search')return reply({snippets:[]});
+    if(url==='/api/dev/search')return reply({snippets:body.terms.length===1?[{path:'server.js',startLine:1,endLine:2,text:'app.post("'+body.terms[0]+'")'}]:[]});
     if(url==='/api/dev/runtime/start')return reply({ok:true,state:'installing'});
     if(url.startsWith('/api/dev/runtime?'))return reply({state:'running',phase:'running',port:4400,setupState:'done',setupMs:1200,logs:[],logSeq:1});
     if(url==='/api/dev/runtime/request')return reply({ok:true,status:body.path==='/api/register'?201:200,body:'ok',headers:{}});
@@ -1311,4 +1311,57 @@ test('a failing preparation is repaired by the AI with its output; if that fails
   assert.match(broken.session.verification.testEnv.skipped.error,/Traceback: KeyError: auth[\s\S]*Testzugänge & Testdaten/);
   const steps=Object.fromEntries(broken.api.liveCheckSteps({runtime:broken.session.verification.runtime,rt:broken.session.verification.runtimeState,check:{},live:null,testEnv:broken.session.verification.testEnv}).map(step=>[step.id,step.state]));
   assert.equal(steps.data,'warn');
+});
+
+test('invented scripts, foreign paths and port variables are removed and test logins are verified, repaired and re-checked',async()=>{
+  const starts=[],logins=[],prompts=[];
+  let loginWorks=false;
+  const fetch=async(url,init)=>{
+    const body=init&&init.body?JSON.parse(init.body):null;
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true});
+    if(url==='/api/dev/files')return reply({files:[]});
+    if(url==='/api/dev/search'){
+      const known=['/api/auth/login'];
+      return reply({snippets:body.terms.length===1&&known.includes(body.terms[0])?[{path:'storage_server.py',startLine:1,endLine:1,text:"if parsed.path == '/api/auth/login':"}]:[]});
+    }
+    if(url==='/api/dev/runtime/start'){starts.push(body);if(starts.length>1)loginWorks=true;return reply({ok:true,state:'installing'});}
+    if(url.startsWith('/api/dev/runtime?'))return reply({state:'running',phase:'running',port:4600,setupState:'done',setupMs:900,logs:[],logSeq:1});
+    if(url==='/api/dev/runtime/request'){logins.push(body);return reply({ok:true,status:loginWorks?200:401,body:loginWorks?'{"ok":true}':'{"error":"Anmeldung fehlgeschlagen"}',headers:{}});}
+    return reply({ok:true});
+  };
+  const invented=JSON.stringify({setupCommand:'python3 scripts/seed_database.py && python3 scripts/seed_auth.py && python3 scripts/seed_projects.py',
+    env:{DATABASE_URL:'sqlite:///data/projekt-dashboard.sqlite',API_BASE:'http://127.0.0.1:8766/api',AUTH_SECRET:'test',APP_PORT:'8766',APP_HOST:'127.0.0.1'},
+    setupScript:{language:'bash',content:'cd /Users/DNS/Projects/projekt-dashboard && python3 scripts/seed_database.py && python3 scripts/seed_auth.py'},
+    accounts:[{role:'admin',username:'admin',password:'admin123',loginPath:'/api/auth/login'}],
+    afterStart:[{name:'Admin registrieren',method:'POST',path:'/api/auth/register',body:{username:'admin'}}],
+    loginCheck:{method:'POST',path:'/api/auth/login',body:{username:'{{username}}',password:'{{password}}'}},
+    testData:'Admin-Login: http://127.0.0.1:8766/app.html mit admin.'});
+  const {api}=load({fetch,testEnvAnswer:invented,LocalOllama:{generate:async(_path,payload)=>{
+    const prompt=payload.devPrompt||payload.prompt;prompts.push(prompt);
+    if(/Fehlgeschlagene Vorbereitung/.test(prompt))return {text:JSON.stringify({setupScript:{language:'python',content:'print("logins gesetzt")'},
+      accounts:[{role:'Admin',username:'admin',password:'Pruef-Admin-2026!',loginPath:'/'}],loginCheck:{method:'POST',path:'/api/auth/login',body:{username:'{{username}}',password:'{{password}}'}}}),model:'m'};
+    return {text:'{}',model:'m'};
+  }}});
+  const session=api.createSession({id:'p1',title:'Dashboard',github:{owner:'acme',repo:'dash'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'Login',title:'Login',status:'verifying'});
+  session.analysis={tree:['storage_server.py','scripts/seed_database.py','app.html']};
+  session.plan=api.normalizePlan({title:'Login',steps:[{title:'x',files:['app.html']}]});
+  api.ensureVerification(session).runtime={startCommand:'APP_PORT=$PORT python3 storage_server.py',installCommand:'',readyPath:'/'};
+  await api.openLiveVerification(session);
+  const first=starts[0];
+  assert.equal(first.setupCommand,'python3 scripts/seed_database.py');
+  assert.equal(first.setupScript.content,'python3 scripts/seed_database.py');
+  assert.deepEqual(JSON.parse(JSON.stringify(first.env)),{DATABASE_URL:'sqlite:///data/projekt-dashboard.sqlite',AUTH_SECRET:'test'});
+  assert.match(prompts[0]||'',/Vorhandene Skripte[\s\S]*scripts\/seed_database\.py/);
+  assert.ok(!logins.some(call=>call.path==='/api/auth/register'),'invented routes are not called');
+  assert.deepEqual(JSON.parse(JSON.stringify(logins[0].body)),{username:'admin',password:'admin123'});
+  assert.match(prompts.find(prompt=>/Fehlgeschlagene Vorbereitung/.test(prompt)),/Login-Prüfung[\s\S]*HTTP 401/);
+  assert.equal(starts.length,2);
+  assert.equal(starts[1].resetSetup,true);
+  const te=session.verification.testEnv;
+  assert.deepEqual(JSON.parse(JSON.stringify(te.verified.results.map(item=>[item.username,item.ok]))),[['admin',true]]);
+  const steps=Object.fromEntries(api.liveCheckSteps({runtime:session.verification.runtime,rt:session.verification.runtimeState,check:{},live:null,testEnv:te}).map(step=>[step.id,step.state+': '+step.detail]));
+  assert.match(steps.data,/^ok: Angelegt in 900 ms · 1\/1 Test-Logins geprüft/);
 });

@@ -8890,3 +8890,7 @@ body.dl-resizing .dl-screen, body.dl-resizing .ds-main, body.dl-resizing .ds-sid
 .ds-accounts td > code, .ds-live-account > code, .ds-copy.ds-icon-btn { vertical-align: middle; }
 .ds-accounts td { white-space: nowrap; }
 .ds-accounts td:first-child { white-space: normal; }
+.ds-login-state { display: inline-flex; align-items: center; gap: 3px; font-size: 11.5px; font-weight: 600; color: var(--text-muted); }
+.ds-login-state .material-symbols-rounded { font-size: 15px !important; }
+.ds-login-state.is-ok { color: var(--accent-green); }
+.ds-login-state.is-error { color: var(--accent-red); }

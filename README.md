@@ -438,7 +438,9 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    Format der Anwendung an), Test-Logins je Rolle und optionale Anfragen nach dem Start (z. B. Registrierung). Ohne KI
    werden Migrationen/Seeds aus dem Dateibaum abgeleitet. Vor dem Start erzeugt der Prüfserver eine fehlende `.env` aus
    der Vorlage (Platzhalter-Secrets erhalten Zufallswerte) und führt die Vorbereitung einmal je Konfiguration aus
-   („Testdaten neu anlegen“ wiederholt sie); schlägt sie fehl, korrigiert die KI sie anhand der Ausgabe (bis zu zwei
+   („Testdaten neu anlegen“ wiederholt sie). Vorschläge mit erfundenen Skripten, fremden Pfaden, eigenen Ports oder
+   unbekannten Endpunkten werden bereinigt; nach dem Start meldet sich das Dashboard mit jedem Test-Login an (Spalte
+   „Geprüft“) und lässt fehlschlagende Zugänge von der KI korrigieren. Schlägt die Vorbereitung fehl, korrigiert die KI sie anhand der Ausgabe (bis zu zwei
    Versuche), sonst startet die Instanz ohne Testdaten und nennt den Grund. Alle dabei und beim Start erzeugten Dateien
    werden nie committet. Die
    Test-Logins stehen mit Kopierknöpfen und „Zum Login“ am Live-Browser, werden an Prüfplan, Browser-Szenario und
