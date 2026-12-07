@@ -473,14 +473,16 @@ def _prepare(runtime, env, baseline):
     started = time.monotonic()
     modified_before = _modified(runtime.path)
     for command in commands:
-        code, _output = _run_step(runtime, command, env, 'setup', 'Vorbereitung')
+        code, output = _run_step(runtime, command, env, 'setup', 'Vorbereitung')
         if runtime.stopping:
             return False
         if code != 0:
+            last = next((line.strip() for line in reversed(output.splitlines()) if line.strip()), '')
             with _lock:
                 runtime.state, runtime.setup_state, runtime.exit_code = 'failed', 'failed', code
                 runtime.setup_ms = int((time.monotonic() - started) * 1000)
-                runtime.error = 'Vorbereitung (Testdaten/Zugänge) fehlgeschlagen (Exit ' + str(code) + '): ' + command[:200]
+                runtime.error = ('Vorbereitung (Testdaten/Zugänge) fehlgeschlagen (Exit ' + str(code) + '): ' + command[:200]
+                                 + (' – ' + last[:300] if last else ''))
             _protect_generated(runtime, baseline)
             return False
     with _lock:

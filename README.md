@@ -438,7 +438,9 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    Format der Anwendung an), Test-Logins je Rolle und optionale Anfragen nach dem Start (z. B. Registrierung). Ohne KI
    werden Migrationen/Seeds aus dem Dateibaum abgeleitet. Vor dem Start erzeugt der Prüfserver eine fehlende `.env` aus
    der Vorlage (Platzhalter-Secrets erhalten Zufallswerte) und führt die Vorbereitung einmal je Konfiguration aus
-   („Testdaten neu anlegen“ wiederholt sie); alle dabei und beim Start erzeugten Dateien werden nie committet. Die
+   („Testdaten neu anlegen“ wiederholt sie); schlägt sie fehl, korrigiert die KI sie anhand der Ausgabe (bis zu zwei
+   Versuche), sonst startet die Instanz ohne Testdaten und nennt den Grund. Alle dabei und beim Start erzeugten Dateien
+   werden nie committet. Die
    Test-Logins stehen mit Kopierknöpfen und „Zum Login“ am Live-Browser, werden an Prüfplan, Browser-Szenario und
    Copilot übergeben und im Protokoll maskiert; alles ist unter „Bearbeiten“ anpassbar.
    Optional gibt es weiterhin die **automatische KI-Prüfung**: Die KI erstellt aus Auftrag und Diffs HTTP-

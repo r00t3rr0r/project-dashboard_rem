@@ -10,7 +10,8 @@ function routeTestEnv(overrides){
   if(!ai||!ai.generate)return overrides;
   const answer=overrides.testEnvAnswer===undefined?'{}':overrides.testEnvAnswer;
   return {...overrides,LocalOllama:{...ai,generate:async(path,payload,options)=>{
-    if(/Du richtest eine isolierte Prüfinstanz/.test(String(payload&&(payload.devPrompt||payload.prompt)||'')))return {text:answer,model:'m'};
+    const prompt=String(payload&&(payload.devPrompt||payload.prompt)||'');
+    if(/Du richtest eine isolierte Prüfinstanz/.test(prompt)&&!/Fehlgeschlagene Vorbereitung/.test(prompt))return {text:answer,model:'m'};
     return ai.generate(path,payload,options);
   }}};
 }
@@ -1257,4 +1258,57 @@ test('the test instance gets test data and logins: proposed once, sent with the 
   assert.match(steps.data,/^ok: Angelegt in 1,2 s · 1 Testzugang/);
   const preparing=Object.fromEntries(api.liveCheckSteps({runtime:v.runtime,rt:{state:'preparing',phase:'preparing'},check:{},live:null,testEnv:v.testEnv}).map(step=>[step.id,step.state]));
   assert.deepEqual([preparing.data,preparing.server],['active','active']);
+});
+
+test('a failing preparation is repaired by the AI with its output; if that fails too, the instance starts without test data',async()=>{
+  function setup(failures,repairs){
+    const starts=[],prompts=[];
+    let runtimeState=null;
+    const fetch=async(url,init)=>{
+      const body=init&&init.body?JSON.parse(init.body):null;
+      const reply=data=>({ok:true,status:200,json:async()=>data});
+      if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true});
+      if(url==='/api/dev/runtime/start'){
+        starts.push(body);
+        const fail=starts.length<=failures&&(body.setupCommand||body.setupScript);
+        runtimeState=fail?{state:'failed',phase:'failed',setupState:'failed',error:'Vorbereitung (Testdaten/Zugänge) fehlgeschlagen (Exit 1): bash .pd-testdata/setup.sh',
+          logs:[{source:'setup',text:'Seed abgeschlossen.'},{source:'setup',text:'Traceback: KeyError: auth'}],logSeq:2}
+          :{state:'running',phase:'running',port:4500,setupState:body.setupCommand||body.setupScript?'done':'none',logs:[],logSeq:3};
+        return reply({ok:true,state:'installing'});
+      }
+      if(url.startsWith('/api/dev/runtime?'))return reply(runtimeState);
+      if(url==='/api/dev/files')return reply({files:[]});
+      if(url==='/api/dev/search')return reply({snippets:[]});
+      return reply({ok:true});
+    };
+    const {api}=load({fetch,testEnvAnswer:JSON.stringify({setupScript:{language:'bash',content:'python3 scripts/seed_database.py && exit 1'},accounts:[{role:'Admin',username:'admin',password:'Pruef-1234'}]}),
+      LocalOllama:{generate:async(_path,payload)=>{
+        const prompt=payload.devPrompt||payload.prompt;prompts.push(prompt);
+        if(/Fehlgeschlagene Vorbereitung/.test(prompt))return {text:repairs.shift()||'{}',model:'m'};
+        return {text:'{}',model:'m'};
+      }}});
+    const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+    api.sessions[session.id]=session;
+    Object.assign(session,{request:'Login',title:'Login',status:'verifying'});
+    session.analysis={tree:['storage_server.py','scripts/seed_database.py']};
+    session.plan=api.normalizePlan({title:'Login',steps:[{title:'x',files:['storage_server.py']}]});
+    api.ensureVerification(session).runtime={startCommand:'python3 storage_server.py',installCommand:'',readyPath:'/'};
+    return {api,session,starts,prompts};
+  }
+  const fixed=setup(1,[JSON.stringify({setupScript:{language:'python',content:'print("ok")'},accounts:[{role:'Admin',username:'admin',password:'Pruef-1234'}]})]);
+  await fixed.api.openLiveVerification(fixed.session);
+  assert.equal(fixed.starts.length,2);
+  assert.equal(fixed.starts[1].setupScript.content,'print("ok")');
+  assert.match(fixed.prompts.find(prompt=>/Fehlgeschlagene Vorbereitung/.test(prompt)),/Traceback: KeyError: auth[\s\S]*/);
+  assert.equal(fixed.session.verification.testEnv.skipped,null);
+  assert.equal(fixed.session.verification.runtimeState.state,'running');
+
+  const broken=setup(99,[]);
+  await broken.api.openLiveVerification(broken.session);
+  const last=broken.starts[broken.starts.length-1];
+  assert.deepEqual([last.setupCommand,last.setupScript],['',null]);
+  assert.equal(broken.session.verification.runtimeState.state,'running');
+  assert.match(broken.session.verification.testEnv.skipped.error,/Traceback: KeyError: auth[\s\S]*Testzugänge & Testdaten/);
+  const steps=Object.fromEntries(broken.api.liveCheckSteps({runtime:broken.session.verification.runtime,rt:broken.session.verification.runtimeState,check:{},live:null,testEnv:broken.session.verification.testEnv}).map(step=>[step.id,step.state]));
+  assert.equal(steps.data,'warn');
 });

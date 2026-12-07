@@ -2841,7 +2841,7 @@ function ensureVerification(session){
   v.runtime=Object.assign({installCommand:'',startCommand:'',readyPath:'/',setupCommand:'',env:'',setupScript:null},v.runtime||{});
   // Filled in place: callers keep references to the object across awaits.
   if(!v.testEnv||typeof v.testEnv!=='object')v.testEnv={};
-  var envDefaults={accounts:[],afterStart:[],testData:'',analyzedAt:'',source:'',edited:false,resetNext:false};
+  var envDefaults={accounts:[],afterStart:[],testData:'',analyzedAt:'',source:'',edited:false,resetNext:false,skipped:null};
   Object.keys(envDefaults).forEach(function(key){if(v.testEnv[key]===undefined)v.testEnv[key]=envDefaults[key];});
   v.options=Object.assign({api:true,browser:true,autoRecheck:true,slowMo:350},v.options||{});
   if(typeof v.focus!=='string')v.focus='';
@@ -3286,6 +3286,7 @@ function buildTestEnvPrompt(session,filesText,snippetsText){
     '- setupCommand: Shell-Befehl, der VOR dem Start Schema/Migrationen und Testdaten mit den Mitteln des Projekts anlegt (z. B. "npm run migrate && npm run seed", "python3 manage.py migrate --noinput && python3 manage.py loaddata demo"). Leer, wenn nichts nötig ist.',
     '- env: Testwerte für Umgebungsvariablen, die die Anwendung zum Laufen braucht (Objekt KEY → Wert), z. B. eine lokale SQLite-Datenbank im Projektordner, Test-Admin-Daten für Seeds, deaktivierter Mailversand. Keine echten Secrets, keine externen Dienste; PORT/HOST nicht setzen.',
     '- setupScript: nur wenn das Projekt keinen eigenen Seed-Mechanismus hat: {"language":"python|node|bash","content":"…"} – ein Skript, das im Projektwurzelverzeichnis läuft und Test-Logins und Testdaten genau so anlegt, wie die Anwendung sie speichert (gleiches Format, gleiches Passwort-Hashing wie im gezeigten Code). Es muss wiederholbar sein (vorhandene Einträge aktualisieren statt doppelt anlegen) und darf nur Dateien/Datenbanken im Projektordner ändern, die nicht versioniert sind.',
+    '- Gibt es ein Seed-Skript des Projekts, das Daten ohne Anmeldedaten anlegt, rufe es auf und ergänze die Logins danach im selben Speicher (Datensätze anhand ihrer IDs aktualisieren). Prüfe im Skript, ob erwartete Strukturen vorhanden sind, und brich sonst mit einer verständlichen Meldung ab; gib am Ende aus, welche Zugänge angelegt wurden (ohne Passwörter).',
     '- accounts: alle Test-Logins, die danach existieren (je Rolle, z. B. Admin und normaler Nutzer), mit Benutzername/E-Mail, Passwort und Login-Pfad. Verwende sprechende Testwerte (z. B. admin@pruef.local / Pruef-Admin-2026!). Gibt die Anwendung feste Standard-Zugänge vor, nenne diese.',
     '- afterStart: optionale HTTP-Anfragen nach dem Start, falls Nutzer nur per API angelegt werden können (z. B. {"name":"Admin registrieren","method":"POST","path":"/api/register","body":{…}}); wiederholbar, Fehler wegen bereits vorhandener Daten sind in Ordnung.',
     '- testData: 1–3 Sätze auf Deutsch, welche Testdaten angelegt werden und wie man die Funktion damit ausprobiert.',
@@ -3298,16 +3299,10 @@ async function ensureTestEnvironment(session,force){
   var v=ensureVerification(session),te=v.testEnv;
   if(te.analyzedAt&&!force)return te;
   if(te.edited&&!force){te.analyzedAt=te.analyzedAt||nowIso();return te;}
-  var tree=session.analysis&&session.analysis.tree||[];
-  var files=tree.filter(function(path){return TESTENV_FILE_RE.test(path)&&!/node_modules\//.test(path);})
-    .sort(function(a,b){return (/README/i.test(a)?1:0)-(/README/i.test(b)?1:0);}).slice(0,10);
-  var budget=Math.floor((Number(session.settings.contextChars)||60000)*0.2);
-  var filesText='',snippetsText='',proposal=null;
+  var proposal=null;
   try{
-    filesText=files.length?await readFilesBlock(session,files,budget):'';
-    try{snippetsText=snippetsBlock(((await api('POST','/api/dev/search',{sessionId:session.id,terms:TESTENV_TERMS,maxBytes:14000})).snippets||[]).slice(0,10));}
-    catch(searchError){if(isAbort(searchError))throw searchError;}
-    var answer=await aiJson(session,'Testumgebung',buildTestEnvPrompt(session,filesText,snippetsText),{maxTokens:4000});
+    var context=await testEnvContext(session);
+    var answer=await aiJson(session,'Testumgebung',buildTestEnvPrompt(session,context.files,context.snippets),{maxTokens:4000});
     proposal=normalizeTestEnv(answer.data);
     te.source='KI';
   }catch(error){
@@ -3320,13 +3315,57 @@ async function ensureTestEnvironment(session,force){
   return te;
 }
 
+async function testEnvContext(session){
+  var tree=session.analysis&&session.analysis.tree||[];
+  var files=tree.filter(function(path){return TESTENV_FILE_RE.test(path)&&!/node_modules\//.test(path);})
+    .sort(function(a,b){return (/README/i.test(a)?1:0)-(/README/i.test(b)?1:0);}).slice(0,10);
+  var budget=Math.floor((Number(session.settings.contextChars)||60000)*0.2);
+  var result={files:files.length?await readFilesBlock(session,files,budget):'',snippets:''};
+  try{result.snippets=snippetsBlock(((await api('POST','/api/dev/search',{sessionId:session.id,terms:TESTENV_TERMS,maxBytes:14000})).snippets||[]).slice(0,10));}
+  catch(searchError){if(isAbort(searchError))throw searchError;}
+  return result;
+}
+
+// Output of the failed preparation, newest lines last (the traceback is at the end).
+function setupLogTail(session,lines){
+  var logs=(session.verification.runtimeLogs||[]).filter(function(entry){return entry.source==='setup'||entry.source==='system';});
+  return logs.slice(-(lines||60)).map(function(entry){return entry.text;}).join('\n');
+}
+
+function currentTestEnvText(session){
+  var v=session.verification;
+  return JSON.stringify({setupCommand:v.runtime.setupCommand,env:envObject(v.runtime.env),setupScript:v.runtime.setupScript,
+    accounts:v.testEnv.accounts,afterStart:v.testEnv.afterStart},null,2);
+}
+
+// The AI sees the failed preparation (configuration, error, output) and corrects it; false when no usable correction came back.
+async function repairTestEnv(session,error){
+  var v=session.verification,before=currentTestEnvText(session);
+  log(session,'warn','Testumgebung','Vorbereitung fehlgeschlagen – die KI korrigiert Testdaten-Skript und Vorbereitung anhand der Ausgabe.');
+  try{
+    var context=await testEnvContext(session);
+    var failure='\n## Fehlgeschlagene Vorbereitung – korrigieren\nDie bisherige Konfiguration ist beim Ausführen fehlgeschlagen. Finde die Ursache in der Ausgabe und liefere eine korrigierte, vollständige Konfiguration (gleiches JSON-Format). Behalte funktionierende Teile bei; nutze vorhandene Projekt-Skripte nur, wenn sie wirklich fehlerfrei laufen.\n'
+      +'### Bisherige Konfiguration\n'+clip(before,12000)+'\n### Fehler\n'+clip(error.message||String(error),600)+'\n### Ausgabe (letzte Zeilen)\n'+clip(setupLogTail(session,80),6000);
+    var answer=await aiJson(session,'Testumgebung-Korrektur',buildTestEnvPrompt(session,context.files,context.snippets)+failure,{maxTokens:5000});
+    var proposal=normalizeTestEnv(answer.data);
+    if(!proposal.setupCommand&&!proposal.setupScript&&!proposal.accounts.length)return false;
+    v.testEnv.source='KI-Korrektur';
+    applyTestEnv(session,proposal);
+    return currentTestEnvText(session)!==before;
+  }catch(aiError){
+    if(isAbort(aiError))throw aiError;
+    log(session,'warn','Testumgebung','KI-Korrektur nicht verfügbar: '+clip(aiError.message,200));
+    return false;
+  }
+}
+
 function applyTestEnv(session,proposal){
   var v=session.verification,te=v.testEnv;
   v.runtime.setupCommand=proposal.setupCommand;
   v.runtime.env=proposal.env;
   v.runtime.setupScript=proposal.setupScript;
   te.accounts=proposal.accounts;te.afterStart=proposal.afterStart;te.testData=proposal.testData;
-  te.analyzedAt=nowIso();te.edited=false;
+  te.analyzedAt=nowIso();te.edited=false;te.skipped=null;
   remaskLog(session);
   log(session,'info','Testumgebung','Ermittelt ('+te.source+'): '
     +(proposal.setupCommand?'Vorbereitung „'+clip(proposal.setupCommand,140)+'“':'keine Vorbereitung')
@@ -3405,13 +3444,40 @@ function buildRuntimeRepairPrompt(session,error,manifestText){
   ].filter(function(line){return line!=='';}).join('\n');
 }
 
+var MAX_SETUP_REPAIRS=2;
+
+function setupFailed(session){
+  var rt=session.verification.runtimeState;
+  return !!(rt&&rt.setupState==='failed');
+}
+
+// A failed preparation goes back to the AI with its output (up to MAX_SETUP_REPAIRS times). If it still fails, the
+// instance starts without test data, so the live check stays possible; the step "Testdaten & Zugänge" shows why.
+async function startRuntimeWithRepair(session,manifestText){
+  var v=session.verification;
+  for(var attempt=0;;attempt++){
+    try{return await startRuntimeWithStartRepair(session,manifestText);}
+    catch(error){
+      if(isAbort(error)||!setupFailed(session))throw error;
+      if(attempt<MAX_SETUP_REPAIRS&&await repairTestEnv(session,error)){
+        log(session,'info','Testumgebung','Korrigierte Vorbereitung wird ausgeführt (Versuch '+(attempt+2)+').');
+        continue;
+      }
+      if(v.testEnv.skipped)throw error;
+      v.testEnv.skipped={error:clip(error.message,600),at:nowIso()};
+      log(session,'error','Testumgebung','Testdaten und Zugänge konnten nicht angelegt werden – der Prüfserver startet ohne Vorbereitung. Unter „Testzugänge & Testdaten“ korrigieren und „Testdaten neu anlegen“ wählen.',setupLogTail(session,80));
+      scheduleSave(session);
+    }
+  }
+}
+
 // One repair attempt: the AI sees the failing configuration and server log and proposes a corrected start; without a
 // usable AI answer the start derived from the repository files is tried instead.
-async function startRuntimeWithRepair(session,manifestText){
+async function startRuntimeWithStartRepair(session,manifestText){
   var v=session.verification;
   try{return await startRuntime(session);}
   catch(error){
-    if(isAbort(error))throw error;
+    if(isAbort(error)||setupFailed(session))throw error;
     var before=JSON.stringify(v.runtime),repaired=null;
     log(session,'warn','Prüfserver','Start fehlgeschlagen – die Startkonfiguration wird korrigiert: '+clip(error.message,300));
     try{
@@ -3709,7 +3775,7 @@ async function refreshRuntime(session){
 function runtimeSignature(session,runtime){
   var commits=session.execution&&session.execution.commits||[];
   return JSON.stringify([runtime.installCommand||'',runtime.startCommand||'',runtime.readyPath||'/',runtime.setupCommand||'',runtime.env||'',
-    runtime.setupScript||null,commits.length,commits.length?commits[commits.length-1].sha:'']);
+    runtime.setupScript||null,!!(session.verification&&session.verification.testEnv&&session.verification.testEnv.skipped),commits.length,commits.length?commits[commits.length-1].sha:'']);
 }
 
 // Reads start-relevant files (manifests and server entry points) and the facts used to start the whole project.
@@ -3743,15 +3809,19 @@ async function startRuntime(session){
   if(!v.runtime.startCommand.trim())throw new Error('Kein Startbefehl für den Prüfserver angegeben.');
   log(session,'info','Prüfserver','Starte das gesamte Projekt isoliert: '+(v.runtime.installCommand?v.runtime.installCommand+' && ':'')+v.runtime.startCommand);
   v.runtimeLogs=[];v.runtimeLogSeq=0;v.runtimeSignature='';
-  var reset=!!v.testEnv.resetNext;
+  var reset=!!v.testEnv.resetNext,skip=!!v.testEnv.skipped;
   await api('POST','/api/dev/runtime/start',{sessionId:session.id,installCommand:v.runtime.installCommand,startCommand:v.runtime.startCommand,readyPath:v.runtime.readyPath,
-    setupCommand:v.runtime.setupCommand||'',env:envObject(v.runtime.env),setupScript:v.runtime.setupScript||null,resetSetup:reset});
+    setupCommand:skip?'':v.runtime.setupCommand||'',env:envObject(v.runtime.env),setupScript:skip?null:v.runtime.setupScript||null,resetSetup:reset});
   v.testEnv.resetNext=false;
   if(reset)v.testEnv.afterStartPort=null;
   var state=await pollRuntime(session,function(item){return item.state==='running'||item.state==='failed'||item.state==='stopped';});
   if(state.state!=='running'){
+    if(state.setupState==='failed'){
+      var setupTail=setupLogTail(session,8).split('\n').join(' | ');
+      throw new Error((state.error||'Vorbereitung fehlgeschlagen.')+(setupTail?' Letzte Ausgabe: …'+setupTail.slice(-500):'')+' Vorbereitung im Bereich „Testzugänge & Testdaten“ anpassen.');
+    }
     var tail=(v.runtimeLogs||[]).slice(-6).map(function(entry){return entry.text;}).join(' | ');
-    throw new Error((state.error||'Der Prüfserver ist nicht gestartet.')+(tail?' Letzte Ausgabe: '+clip(tail,400):'')+' Startbefehl/Installation im Bereich „Isolierter Prüfserver“ anpassen und erneut prüfen.');
+    throw new Error((state.error||'Der Prüfserver ist nicht gestartet.')+(tail?' Letzte Ausgabe: …'+tail.slice(-400):'')+' Startbefehl/Installation im Bereich „Isolierter Prüfserver“ anpassen und erneut prüfen.');
   }
   v.runtimeSignature=runtimeSignature(session,v.runtime);
   log(session,'success','Prüfserver','Läuft isoliert auf 127.0.0.1:'+state.port+'.');
@@ -5501,6 +5571,7 @@ function liveCheckSteps(input){
   if(check.step==='data')result.data=['active','KI ermittelt Schema, Testdaten und Test-Logins …'];
   else if(phase==='preparing')result.data=['active','Testdaten und Zugänge werden angelegt'+(runtime.setupCommand?': '+clip(runtime.setupCommand,60):'')+' …'];
   else if(rt.setupState==='failed')result.data=['error',rt.error||'Vorbereitung fehlgeschlagen.'];
+  else if(te.skipped)result.data=['warn','Ohne Testdaten gestartet – Vorbereitung fehlgeschlagen: '+clip(te.skipped.error,220)];
   else if(rt.setupState==='done')result.data=['ok','Angelegt'+(rt.setupMs!==null&&rt.setupMs!==undefined?' in '+seconds(rt.setupMs):'')+accountText];
   else if(rt.setupState==='skipped')result.data=['ok','Bereits vorbereitet (unverändert)'+accountText];
   else if(phase==='installing'&&setupNeeded)result.data=['pending','Wartet auf die Installation …'];
@@ -5865,7 +5936,7 @@ function renderTestEnvCard(session,caps){
   var running=isRunning(session),locked=running?' disabled':'';
   var envCount=Object.keys(envObject(v.runtime.env)).length;
   var state=rt.state==='preparing'?['active','wird angelegt …']:rt.setupState==='failed'?['error','Vorbereitung fehlgeschlagen']
-    :rt.setupState==='done'?['ok','angelegt']:rt.setupState==='skipped'?['ok','vorbereitet']:te.analyzedAt?['idle','ermittelt']:['idle','noch nicht ermittelt'];
+    :te.skipped?['error','nicht angelegt']:rt.setupState==='done'?['ok','angelegt']:rt.setupState==='skipped'?['ok','vorbereitet']:te.analyzedAt?['idle','ermittelt']:['idle','noch nicht ermittelt'];
   var items=[];
   if(v.runtime.setupCommand)items.push(icon('terminal')+'<span>Vorbereitung: <code>'+esc(clip(v.runtime.setupCommand,140))+'</code></span>');
   if(v.runtime.setupScript)items.push(icon('description')+'<span>Testdaten-Skript ('+esc(SCRIPT_LANGUAGES[v.runtime.setupScript.language])+', '+v.runtime.setupScript.content.split('\n').length+' Zeilen)</span>');
@@ -5876,6 +5947,7 @@ function renderTestEnvCard(session,caps){
     +'<span class="ds-card-actions"><button type="button" class="btn btn-secondary" data-ds-action="testenv-detect"'+locked+'>'+icon('auto_awesome')+(te.analyzedAt?'Neu ermitteln':'Mit KI ermitteln')+'</button>'
     +'<button type="button" class="btn btn-secondary" data-ds-action="testenv-reset"'+locked+' title="Vorbereitung beim nächsten Start erneut ausführen – startet einen laufenden Prüfserver neu">'+icon('restart_alt')+'Testdaten neu anlegen</button></span></h4>'
     +'<p class="ds-hint">Die Prüfinstanz läuft ohne Produktivdaten. Hier steht, was sie zum Benutzen braucht: Schema und Testdaten werden vor dem Start angelegt, die Test-Logins nutzen auch KI-Tests und Browser-Szenarien. Erzeugte Dateien werden nie committet.</p>'
+    +(te.skipped?'<p class="ds-error">'+icon('error')+'<span>Vorbereitung fehlgeschlagen, der Prüfserver läuft ohne Testdaten – Zugänge funktionieren eventuell nicht. '+esc(te.skipped.error)+' Unter „Bearbeiten“ korrigieren oder „Neu ermitteln“, dann „Testdaten neu anlegen“.</span></p>':'')
     +(te.accounts.length?accountsHtml(te.accounts):'<p class="ds-empty-note">'+icon('info')+(te.analyzedAt?'Keine Anmeldung nötig bzw. keine Test-Logins ermittelt.':'Wird beim Start von Prüfserver und Live-Browser automatisch ermittelt.')+'</p>')
     +(te.testData?'<p class="ds-testdata">'+icon('dataset')+'<span>'+esc(te.testData)+'</span></p>':'')
     +(items.length?'<ul class="ds-testenv-items">'+items.map(function(item){return '<li>'+item+'</li>';}).join('')+'</ul>':'')
@@ -6361,7 +6433,7 @@ function handleAction(action,target){
     case 'testenv-reset':{
       if(isRunning(session))return;
       var rv=ensureVerification(session);
-      rv.testEnv.resetNext=true;
+      rv.testEnv.resetNext=true;rv.testEnv.skipped=null;
       var rstate=rv.runtimeState&&rv.runtimeState.state;
       if(rstate==='running'||rstate==='starting'||rstate==='preparing'){
         log(session,'info','Testumgebung','Testdaten werden neu angelegt – der Prüfserver startet neu.');
@@ -6493,7 +6565,7 @@ function handleField(target){
     else if(key==='accounts')tv.testEnv.accounts=parseAccountsText(value);
     else if(key==='afterStart')tv.testEnv.afterStart=parseAfterStartText(value);
     else if(key==='testData')tv.testEnv.testData=String(value);
-    tv.testEnv.edited=true;tv.testEnv.analyzedAt=tv.testEnv.analyzedAt||nowIso();
+    tv.testEnv.edited=true;tv.testEnv.analyzedAt=tv.testEnv.analyzedAt||nowIso();tv.testEnv.skipped=null;
     scheduleSave(session);
     return;
   }else if(field.indexOf('runtime-')===0||field.indexOf('verify-')===0||field.indexOf('console-')===0||field==='finding-edit'||field==='mark-note'){

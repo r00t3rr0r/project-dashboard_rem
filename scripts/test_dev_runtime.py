@@ -143,6 +143,7 @@ class RuntimeTest(unittest.TestCase):
         state = wait_for(lambda: dev_runtime.status('session-0007')['state'] == 'failed' and dev_runtime.status('session-0007'))
         self.assertEqual((state['setupState'], state['exitCode']), ('failed', 4))
         self.assertIn('Vorbereitung', state['error'])
+        self.assertTrue(state['error'].endswith('– kaputt'))
         self.assertFalse(any('$ ' + sys.executable in entry['text'] for entry in state['logs']))
 
     def test_install_recovers_from_node_modules_left_by_an_interrupted_install(self):
