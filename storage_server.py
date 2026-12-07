@@ -28,6 +28,7 @@ import dev_runtime
 import dev_browser
 import dev_live
 import dev_copilot
+import dev_testdata
 import screenshot_capture
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -49,6 +50,7 @@ TASK_ATTACHMENT_DIR = os.path.join(ROOT, 'data', 'task-attachments')
 DEV_WORKSPACE_DIR = os.path.join(ROOT, 'data', 'dev-workspaces')
 # Temporary files of Copilot runs (preview pages, test scripts); one directory per run, removed when the run ends.
 DEV_SCRATCH_DIR = os.path.join(ROOT, 'data', 'dev-scratch')
+DEV_TESTDATA_DIR = os.path.join(ROOT, 'data', 'dev-testdata')
 DEV_SESSIONS_DIR = os.path.join(ROOT, 'data', 'dev-sessions')
 HOST = os.environ.get('PROJECT_DASHBOARD_STORAGE_HOST', '0.0.0.0')
 PORT = int(os.environ.get('PROJECT_DASHBOARD_STORAGE_PORT', '8766'))
@@ -3153,6 +3155,29 @@ class StorageHandler(BaseHTTPRequestHandler):
                 session_id = dev_workspace.validate_session_id(param('sessionId'))
                 dev_runtime.touch(session_id)
                 result = dev_live.scenario_snapshot(session_id, param('frame') != '0')
+            elif parsed.path == '/api/dev/testdata':
+                session_id = dev_workspace.validate_session_id(param('sessionId'))
+                result = dev_testdata.listing(DEV_TESTDATA_DIR, session_id)
+                try:
+                    workspace = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)[0]
+                    result['targets'] = dev_testdata.detect_targets(workspace)
+                    result['schema'] = dev_testdata.inspect(workspace, result['config'].get('target'))
+                    if param('samples') == '1' and result['schema'].get('exists'):
+                        result['samples'] = dev_testdata.sample_rows(workspace, result['config'].get('target'))
+                except dev_workspace.DevWorkspaceError:
+                    result['targets'], result['schema'] = [], {'exists': False, 'tables': []}
+            elif parsed.path == '/api/dev/testdata/dataset':
+                session_id = dev_workspace.validate_session_id(param('sessionId'))
+                item, content = dev_testdata.read_dataset(DEV_TESTDATA_DIR, session_id, param('id'))
+                if item['kind'] == 'sqlite' or len(content) > 400000:
+                    raise dev_testdata.TestDataError('Dieser Datensatz kann nicht als Text angezeigt werden.')
+                result = {'ok': True, 'dataset': item, 'content': content.decode('utf-8', errors='replace')}
+            elif parsed.path == '/api/dev/testdata/export':
+                session_id = dev_workspace.validate_session_id(param('sessionId'))
+                workspace = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)[0]
+                content, name = dev_testdata.export(workspace, dev_testdata.load(DEV_TESTDATA_DIR, session_id)['config'].get('target'))
+                self._send_file_download(content, name)
+                return
             elif parsed.path == '/api/dev/live':
                 session_id = dev_workspace.validate_session_id(param('sessionId'))
                 dev_runtime.touch(session_id)
@@ -3162,7 +3187,7 @@ class StorageHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json({'error': 'Nicht gefunden.'}, status=404)
                 return
-        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError, dev_live.LiveError, dev_copilot.CopilotError) as exc:
+        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError, dev_live.LiveError, dev_copilot.CopilotError, dev_testdata.TestDataError) as exc:
             self._send_json({'error': str(exc)}, status=exc.status)
             return
         except ValueError:
@@ -3173,8 +3198,42 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         self._send_json(result)
 
+    def _handle_dev_testdata_upload(self):
+        params = parse_qs(urlparse(self.path).query or '')
+
+        def param(name):
+            return str((params.get(name) or [''])[0]).strip()
+        try:
+            session_id = dev_workspace.validate_session_id(param('sessionId'))
+            length = int(self.headers.get('Content-Length', '0') or 0)
+            if length > dev_testdata.MAX_UPLOAD_BYTES:
+                raise dev_testdata.TestDataError('Die Datei ist größer als ' + str(dev_testdata.MAX_UPLOAD_BYTES // (1024 * 1024)) + ' MB.', status=413)
+            content = self.rfile.read(length) if length else b''
+            entry = dev_testdata.add_upload(DEV_TESTDATA_DIR, session_id, param('name'), content, param('mode'), param('table'))
+            result = dict(dev_testdata.listing(DEV_TESTDATA_DIR, session_id), dataset=entry)
+        except (dev_workspace.DevWorkspaceError, dev_testdata.TestDataError) as exc:
+            self._send_json({'error': str(exc)}, status=exc.status)
+            return
+        except (OSError, ValueError) as exc:
+            self._send_json({'error': 'Upload fehlgeschlagen: ' + str(exc)}, status=500)
+            return
+        self._send_json(result)
+
+    def _send_file_download(self, content, name):
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/vnd.sqlite3')
+        self.send_header('Content-Length', str(len(content)))
+        self.send_header('Content-Disposition', 'attachment; filename="' + re.sub(r'[^\w.-]+', '_', name) + '"')
+        self.send_header('Cache-Control', 'no-store')
+        self._apply_security_headers()
+        self.end_headers()
+        self.wfile.write(content)
+
     def _handle_dev_post(self, path):
         if not self._require_admin():
+            return
+        if path == '/api/dev/testdata/upload':
+            self._handle_dev_testdata_upload()
             return
         payload, error = self._read_json_payload()
         if error:
@@ -3220,6 +3279,26 @@ class StorageHandler(BaseHTTPRequestHandler):
                 result = self._handle_dev_verification(path, payload)
                 if result is None:
                     return
+            elif path == '/api/dev/testdata/script':
+                dev_workspace.validate_session_id(session_id)
+                entry = dev_testdata.add_script(DEV_TESTDATA_DIR, session_id, payload.get('name'), payload.get('content'),
+                                                payload.get('language') or 'python', payload.get('description') or '')
+                result = dict(dev_testdata.listing(DEV_TESTDATA_DIR, session_id), dataset=entry)
+            elif path == '/api/dev/testdata/try':
+                if not DEV_CHECKS_ENABLED:
+                    self._send_json({'error': 'Das Ausfuehren von Projektcode ist deaktiviert (PROJECT_DASHBOARD_DEV_CHECKS=1).'}, status=403)
+                    return
+                workspace = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)[0]
+                config = dev_testdata.load(DEV_TESTDATA_DIR, session_id)['config']
+                result = dev_testdata.try_script(workspace, payload.get('target') or config.get('target'), str(payload.get('content') or ''),
+                                                 payload.get('language') or 'python', dev_runtime.isolated_env(0))
+                result['passed'], result['ok'] = result['ok'], True
+            elif path == '/api/dev/testdata/config':
+                dev_workspace.validate_session_id(session_id)
+                result = dev_testdata.configure(DEV_TESTDATA_DIR, session_id, payload.get('target'), payload.get('engine'), payload.get('command'))
+            elif path == '/api/dev/testdata/remove':
+                dev_workspace.validate_session_id(session_id)
+                result = dev_testdata.remove(DEV_TESTDATA_DIR, session_id, str(payload.get('id') or ''))
             elif path == '/api/dev/syntax':
                 result = dev_workspace.syntax_check_changes(DEV_WORKSPACE_DIR, session_id)
             elif path.startswith('/api/dev/copilot/'):
@@ -3229,7 +3308,7 @@ class StorageHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json({'error': 'Nicht gefunden.'}, status=404)
                 return
-        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError, dev_live.LiveError, dev_copilot.CopilotError) as exc:
+        except (dev_workspace.DevWorkspaceError, dev_runtime.RuntimeError_, dev_browser.BrowserError, dev_live.LiveError, dev_copilot.CopilotError, dev_testdata.TestDataError) as exc:
             self._send_json({'error': str(exc)}, status=exc.status)
             return
         except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
@@ -3305,7 +3384,8 @@ class StorageHandler(BaseHTTPRequestHandler):
             workspace, _meta = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)
             return dev_runtime.start(session_id, workspace, payload.get('startCommand'), payload.get('installCommand') or '',
                                      payload.get('readyPath') or '/', payload.get('setupCommand') or '', payload.get('env'),
-                                     payload.get('setupScript'), payload.get('resetSetup') is True)
+                                     payload.get('setupScript'), payload.get('resetSetup') is True,
+                                     dev_testdata.for_runtime(DEV_TESTDATA_DIR, session_id))
         if path == '/api/dev/runtime/request':
             return dev_runtime.request(session_id, payload.get('method'), payload.get('path'), payload.get('headers'),
                                        payload.get('body'), payload.get('timeout') or 45)
@@ -3333,6 +3413,8 @@ class StorageHandler(BaseHTTPRequestHandler):
             result = dev_workspace.delete_session(DEV_SESSIONS_DIR, DEV_WORKSPACE_DIR,
                                                   str((params.get('projectId') or [''])[0]).strip(),
                                                   str((params.get('sessionId') or [''])[0]).strip())
+            testdata_dir = os.path.join(DEV_TESTDATA_DIR, dev_workspace.validate_session_id(str((params.get('sessionId') or [''])[0]).strip()))
+            shutil.rmtree(testdata_dir, ignore_errors=True)
         except dev_workspace.DevWorkspaceError as exc:
             self._send_json({'error': str(exc)}, status=exc.status)
             return

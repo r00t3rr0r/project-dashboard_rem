@@ -82,7 +82,7 @@ var sessions={};
 var runners={};
 var saveTimers={};
 var ui={open:false,minimized:false,maximized:false,view:'session',sessionId:'',projectId:'',stageView:'',
-  logFilter:'all',verbose:false,expandedSteps:{},savedAt:{},listCache:{},listLoading:false,branches:{},feedOpen:{},runtimeChecked:{}};
+  logFilter:'all',verbose:false,expandedSteps:{},savedAt:{},listCache:{},listLoading:false,branches:{},feedOpen:{},runtimeChecked:{},testdata:{}};
 var capabilities=null;
 var liveTimer=null;
 
@@ -3526,6 +3526,223 @@ async function verifyAccounts(session){
     }).join('\n')};
 }
 
+/* ---------- test database (upload, AI generator, import into the instance) ---------- */
+
+var TESTDATA_KINDS={sqlite:['database','SQLite'],sql:['code_blocks','SQL-Dump'],json:['data_object','JSON'],csv:['table_view','CSV'],script:['auto_awesome','Generator']};
+var TESTDATA_SIZES={small:['Klein','ca. 20–50 Datensätze je Haupttabelle'],medium:['Mittel','ca. 200–500 Datensätze je Haupttabelle'],large:['Groß','ca. 2 000–5 000 Datensätze je Haupttabelle']};
+var MODEL_TERMS=['CREATE TABLE','create_table','kv_store','sqlite3.connect','models.Model','Schema(','sequelize.define','prisma','@Entity','db.Column'];
+var MAX_GENERATOR_REPAIRS=2;
+
+function testdataState(session){
+  if(!ui.testdata[session.id])ui.testdata[session.id]={data:null,loading:false,error:'',mode:'replace',size:'medium',prompt:'',view:{},busy:''};
+  return ui.testdata[session.id];
+}
+
+async function loadTestData(session,samples){
+  var state=testdataState(session);
+  state.loading=true;
+  try{
+    var data=await api('GET','/api/dev/testdata?sessionId='+encodeURIComponent(session.id)+(samples?'&samples=1':''));
+    state.data=data;state.error='';
+    // A database found in the working copy becomes the target until the user picks another.
+    if(!data.config.target&&data.targets&&data.targets.length&&!samples){
+      state.data=await api('POST','/api/dev/testdata/config',{sessionId:session.id,target:data.targets[0]});
+      state.data.targets=data.targets;state.data.schema=data.schema;
+      return loadTestData(session);
+    }
+    return data;
+  }catch(error){state.error=error.message;return null;}
+  finally{state.loading=false;render();}
+}
+
+async function saveTestDataConfig(session,patch){
+  var state=testdataState(session);
+  try{await api('POST','/api/dev/testdata/config',Object.assign({sessionId:session.id},patch));await loadTestData(session);}
+  catch(error){toast('Testdatenbank: '+error.message,true);}
+}
+
+async function uploadTestData(session,file){
+  var state=testdataState(session);
+  if(!file)return;
+  if(file.size>50*1024*1024){toast('Die Datei ist größer als 50 MB.',true);return;}
+  state.busy='Lädt „'+file.name+'“ hoch …';render();
+  try{
+    var response=await fetch('/api/dev/testdata/upload?sessionId='+encodeURIComponent(session.id)+'&name='+encodeURIComponent(file.name)+'&mode='+encodeURIComponent(state.mode),
+      {method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/octet-stream'},body:file});
+    var data={};try{data=await response.json();}catch(_err){}
+    if(!response.ok)throw new Error(data.error||'HTTP '+response.status);
+    var item=data.dataset;
+    log(session,'success','Testdatenbank',item.name+' hochgeladen ('+TESTDATA_KINDS[item.kind][1]+(item.kind==='sqlite'?', '+(item.mode==='replace'?'ersetzt die Datenbank':'wird zusammengeführt'):'')+', '+formatBytes(item.size)+').');
+    await loadTestData(session);
+    await importTestDataSoon(session);
+  }catch(error){log(session,'error','Testdatenbank','Upload von '+file.name+' fehlgeschlagen: '+error.message);toast('Upload: '+error.message,true);}
+  finally{state.busy='';render();}
+}
+
+function formatBytes(bytes){
+  return bytes<1024?bytes+' B':bytes<1048576?(bytes/1024).toFixed(1)+' kB':(bytes/1048576).toFixed(1)+' MB';
+}
+
+function schemaText(schema,limit){
+  if(!schema||!schema.exists)return 'Die Testdatenbank existiert noch nicht (wird beim ersten Start bzw. vom Generator angelegt).';
+  return clip(schema.tables.map(function(table){
+    return table.name+' ('+table.rows+' Zeilen): '+table.columns.map(function(column){return column.name+(column.type?' '+column.type:'')+(column.pk?' PK':'');}).join(', ')
+      +(table.foreignKeys.length?' | FK: '+table.foreignKeys.map(function(key){return key.column+' → '+key.table+'.'+key.to;}).join(', '):'');
+  }).join('\n'),limit||8000);
+}
+
+function buildGeneratorPrompt(session,data,snippets,request,size){
+  var config=data.config||{};
+  return [
+    'Du schreibst ein Python-3-Skript, das eine SQLite-Testdatenbank in Sekunden mit realistischen, zusammenhängenden Testdaten füllt – für die isolierte Prüfinstanz einer Anwendung.',
+    '','## Was der Nutzer braucht',request||'Realistische Testdaten für alle wichtigen Bereiche der Anwendung, damit sich die Funktionen sinnvoll ausprobieren lassen.',
+    '','## Umfang',TESTDATA_SIZES[size][1]+'; Nebentabellen passend dazu.',
+    '','## Zieldatenbank',config.target?config.target:'noch nicht festgelegt'+(data.targets&&data.targets.length?' (gefunden: '+data.targets.join(', ')+')':''),
+    '','## Vorhandenes Schema',schemaText(data.schema),
+    data.samples?'\n## Beispielzeilen (genau dieses Format verwenden, z. B. JSON in Textspalten)\n'+clip(data.samples,6000):'',
+    snippets?'\n## Code zum Datenmodell\n'+snippets:'',
+    accessText(session)?accessText(session)+'\nDiese Zugänge müssen erhalten bleiben: Benutzer-/Login-Datensätze nicht löschen oder überschreiben, nur ergänzen.':'',
+    '','## Regeln',
+    '- Nur die Python-Standardbibliothek (sqlite3, random, json, datetime, uuid, hashlib). Pfad der Datenbank: os.environ["TESTDB_PATH"].',
+    '- random.seed(42) für reproduzierbare Daten. Eine Transaktion, executemany für große Mengen.',
+    '- Beziehungen einhalten: zuerst übergeordnete Datensätze, dann abhängige mit gültigen Fremdschlüsseln; verschiedene Status, Datumsbereiche (Vergangenheit/Zukunft) und Randfälle (leere Felder, lange Texte, Umlaute).',
+    '- Speichert die Anwendung Daten als JSON in Textspalten (z. B. Schlüssel-Wert-Tabellen), lies den vorhandenen Wert, ergänze ihn und schreibe ihn im selben Format zurück; vorhandene Einträge mit gleicher ID ersetzen statt doppeln.',
+    '- Fehlende Tabellen nur anlegen, wenn der Code sie so definiert (CREATE TABLE IF NOT EXISTS mit denselben Spalten). Wiederholbar: feste IDs bzw. INSERT OR REPLACE.',
+    '- Am Ende je Tabelle die Anzahl angelegter Zeilen ausgeben (print). Deutsche, realistische Inhalte.',
+    '','Antworte ausschließlich mit genau einem JSON-Objekt: {"name":"<kurzer-dateiname>","description":"<ein Satz, was angelegt wird>","target":"<Pfad der SQLite-Datei, falls noch keine Zieldatenbank festgelegt ist>","script":"<vollständiges Python-Skript>"}'
+  ].filter(function(line){return line!=='';}).join('\n');
+}
+
+async function modelSnippets(session){
+  try{
+    return snippetsBlock(((await api('POST','/api/dev/search',{sessionId:session.id,terms:MODEL_TERMS,maxBytes:10000})).snippets||[]).slice(0,10));
+  }catch(error){if(isAbort(error))throw error;return '';}
+}
+
+// AI writes a generator, it runs on a copy of the test database and is repaired with its output until it works.
+async function generateTestData(session){
+  var state=testdataState(session);
+  if(isRunning(session)||!await ensureCurrentClient())return;
+  await loadCapabilities();
+  if(!capabilities.runtimeEnabled){toast('Das Ausführen von Projektcode ist auf dem Server deaktiviert (PROJECT_DASHBOARD_DEV_CHECKS=1).',true);return;}
+  startRunner(session,'verify');
+  state.busy='KI erstellt den Testdaten-Generator …';render();
+  try{
+    var data=await loadTestData(session,true)||{config:{},targets:[],schema:{exists:false,tables:[]}};
+    var snippets=await modelSnippets(session);
+    var prompt=buildGeneratorPrompt(session,data,snippets,state.prompt.trim(),state.size);
+    log(session,'info','Testdatenbank','Generator wird erstellt'+(state.prompt.trim()?': '+clip(state.prompt.trim(),160):'')+' ('+TESTDATA_SIZES[state.size][0]+').');
+    var proposal=null,trial=null;
+    for(var attempt=0;attempt<=MAX_GENERATOR_REPAIRS;attempt++){
+      checkAbort(session);
+      var answer=await aiJson(session,attempt?'Generator-Korrektur':'Testdaten-Generator',prompt,{maxTokens:8000});
+      var raw=answer.data||{};
+      proposal={name:String(raw.name||'testdaten').slice(0,80),description:String(raw.description||'').slice(0,600),
+        target:String(raw.target||'').trim(),script:String(raw.script||raw.content||'').replace(/^```\w*\n|```\s*$/g,'')};
+      if(!proposal.script.trim())throw new Error('Die KI hat kein Skript geliefert.');
+      if(!data.config.target&&proposal.target){
+        try{await api('POST','/api/dev/testdata/config',{sessionId:session.id,target:proposal.target});data.config.target=proposal.target;}
+        catch(configError){log(session,'warn','Testdatenbank','Zielpfad „'+proposal.target+'“ nicht übernommen: '+configError.message);}
+      }
+      state.busy='Generator wird auf einer Kopie der Testdatenbank erprobt'+(attempt?' (Korrektur '+attempt+')':'')+' …';render();
+      trial=await api('POST','/api/dev/testdata/try',{sessionId:session.id,content:proposal.script,language:'python'});
+      if(trial.passed)break;
+      log(session,'warn','Testdatenbank','Probelauf fehlgeschlagen (Exit '+trial.exitCode+')'+(attempt<MAX_GENERATOR_REPAIRS?' – die KI korrigiert den Generator.':'.'),trial.output);
+      prompt=buildGeneratorPrompt(session,data,snippets,state.prompt.trim(),state.size)
+        +'\n\n## Dein letztes Skript ist fehlgeschlagen – korrigieren\n### Skript\n'+clip(proposal.script,20000)+'\n### Ausgabe (Ende)\n'+clip(trial.output,4000);
+    }
+    if(!trial||!trial.passed)throw new Error('Der Generator läuft auch nach '+MAX_GENERATOR_REPAIRS+' Korrekturen nicht fehlerfrei – Ausgabe im Protokoll.');
+    var added=trial.tables.filter(function(table){return table.added;});
+    await api('POST','/api/dev/testdata/script',{sessionId:session.id,name:proposal.name,content:proposal.script,language:'python',description:proposal.description});
+    log(session,'success','Testdatenbank','Generator „'+proposal.name+'“ erstellt und erprobt ('+seconds(trial.durationMs)+'): '
+      +(added.length?added.map(function(table){return table.name+' +'+table.added;}).join(', '):'keine neuen Zeilen')+'.',trial.output);
+    await loadTestData(session);
+    endRunner(session);
+    await importTestDataSoon(session);
+  }catch(error){
+    if(!isAbort(error)){log(session,'error','Testdatenbank',error.message);toast('Testdaten-Generator: '+error.message,true);}
+  }finally{
+    if(runners[session.id])endRunner(session);
+    state.busy='';scheduleSave(session);render();
+  }
+}
+
+// New data reaches a running instance only through a fresh preparation; otherwise it is imported on the next start.
+async function importTestDataSoon(session){
+  var v=ensureVerification(session);
+  v.testEnv.resetNext=true;v.testEnv.skipped=null;
+  var rt=v.runtimeState&&v.runtimeState.state;
+  if(rt==='running'||rt==='starting'||rt==='preparing'){
+    log(session,'info','Testdatenbank','Testdaten werden eingespielt – der Prüfserver startet neu.');
+    await openLiveVerification(session);
+    loadTestData(session);
+  }else log(session,'info','Testdatenbank','Wird beim nächsten Start des Prüfservers eingespielt.');
+  scheduleSave(session);render();
+}
+
+async function viewTestData(session,id){
+  var state=testdataState(session);
+  if(state.view[id]){delete state.view[id];render();return;}
+  try{state.view[id]=(await api('GET','/api/dev/testdata/dataset?sessionId='+encodeURIComponent(session.id)+'&id='+encodeURIComponent(id))).content;}
+  catch(error){toast(error.message,true);return;}
+  render();
+}
+
+function renderTestDataCard(session,caps){
+  if(caps.runtimeEnabled===false)return '';
+  var state=testdataState(session);
+  if(!state.data&&!state.loading&&!state.error)loadTestData(session);
+  var data=state.data||{config:{target:'',engine:'sqlite',command:''},datasets:[],targets:[],schema:{exists:false,tables:[]}};
+  var config=data.config,running=isRunning(session),busy=!!state.busy||running,locked=busy?' disabled':'';
+  var schema=data.schema||{tables:[]},rows=(schema.tables||[]).reduce(function(sum,table){return sum+table.rows;},0);
+  var rt=session.verification.runtimeState||{};
+  var targets=(data.targets||[]).slice();
+  if(config.target&&targets.indexOf(config.target)===-1)targets.unshift(config.target);
+  var chip=config.engine==='command'?['idle','Import-Befehl']:schema.exists?['ok',schema.tables.length+' Tabellen · '+rows.toLocaleString('de-DE')+' Zeilen']:['idle','noch leer'];
+  return '<section class="ds-card ds-testdb"><h4>'+icon('database')+'Testdatenbank <span class="ds-round-state is-'+chip[0]+'">'+esc(chip[1])+'</span>'
+    +'<span class="ds-card-actions"><button type="button" class="btn btn-secondary" data-ds-action="testdata-refresh"'+(state.loading?' disabled':'')+'>'+icon('refresh')+'Aktualisieren</button>'
+    +(schema.exists?'<a class="btn btn-secondary" href="/api/dev/testdata/export?sessionId='+encodeURIComponent(session.id)+'" download>'+icon('download')+'Exportieren</a>':'')
+    +'<button type="button" class="btn btn-primary" data-ds-action="testdata-import"'+(locked||!data.datasets.length?' disabled':'')+' title="Testdaten jetzt in die Prüfinstanz einspielen (startet den Prüfserver neu)">'+icon('upload')+'Jetzt einspielen</button></span></h4>'
+    +'<p class="ds-hint">Testdaten für die mit dem Prüfserver verbundene Datenbank – hochladen oder von der KI erzeugen lassen. Sie werden bei der Vorbereitung eingespielt: SQLite-Dateien zum Ersetzen als Basis, danach Vorbereitung/Seeds, danach alle übrigen Datensätze. Die Testdatenbank wird nie committet.</p>'
+    +(state.error?'<p class="ds-error">'+icon('error')+esc(state.error)+'</p>':'')
+    +(state.busy?'<p class="ds-kp-state">'+icon('progress_activity','ds-spin')+esc(state.busy)+'</p>':'')
+    +(rt.testdata&&rt.testdata.counts&&Object.keys(rt.testdata.counts).length?'<p class="ds-testdata">'+icon('task_alt')+'<span>Zuletzt eingespielt: '+esc(Object.keys(rt.testdata.counts).map(function(name){return name+' ('+rt.testdata.counts[name]+')';}).join(', '))+'</span></p>':'')
+    +'<div class="ds-field-row ds-testdb-target"><label class="ds-field"><span>Datenbank</span><select data-ds-field="testdata-engine"'+locked+'>'
+    +'<option value="sqlite"'+(config.engine!=='command'?' selected':'')+'>SQLite-Datei im Projekt</option><option value="command"'+(config.engine==='command'?' selected':'')+'>Andere Datenbank (Import-Befehl)</option></select></label>'
+    +(config.engine==='command'
+      ?'<label class="ds-field"><span>Import-Befehl je Datei ($TESTDATA_FILE, $TESTDATA_KIND, $TESTDATA_TABLE)</span><input type="text" class="ds-mono" data-ds-field="testdata-command" value="'+esc(config.command)+'" placeholder="psql &quot;$DATABASE_URL&quot; -f &quot;$TESTDATA_FILE&quot;"'+locked+'></label>'
+      :'<label class="ds-field"><span>Pfad der Testdatenbank</span><input type="text" class="ds-mono" list="ds-testdb-targets" data-ds-field="testdata-target" value="'+esc(config.target)+'" placeholder="z. B. data/app.sqlite"'+locked+'>'
+        +'<datalist id="ds-testdb-targets">'+targets.map(function(target){return '<option value="'+esc(target)+'">';}).join('')+'</datalist></label>')
+    +'</div>'
+    +'<div class="ds-testdb-add">'
+    +'<div class="ds-dropzone" data-ds-drop="testdata"><span class="ds-dropzone-head">'+icon('upload_file')+'<strong>Datei hochladen</strong></span>'
+    +'<small>SQLite (.sqlite/.db), SQL-Dump, JSON {"tabelle":[…]} oder CSV – hierher ziehen oder auswählen (max. 50 MB)</small>'
+    +'<span class="ds-dropzone-row"><label class="btn btn-secondary ds-file-btn">'+icon('folder_open')+'Datei wählen<input type="file" data-ds-file="testdata" accept=".sqlite,.sqlite3,.db,.db3,.sql,.json,.csv" hidden'+locked+'></label>'
+    +'<select data-ds-field="testdata-mode" title="Nur für SQLite-Dateien"'+locked+'><option value="replace"'+(state.mode==='replace'?' selected':'')+'>SQLite: Datenbank ersetzen</option><option value="merge"'+(state.mode==='merge'?' selected':'')+'>SQLite: zusammenführen</option></select></span></div>'
+    +'<div class="ds-testdb-ai"><span class="ds-dropzone-head">'+icon('auto_awesome')+'<strong>Mit KI erzeugen</strong></span>'
+    +'<textarea rows="3" data-ds-field="testdata-prompt" placeholder="z. B. 30 Projekte in allen Status mit je 10–40 Aufgaben, 8 Mitarbeiter mit Auslastung, Sprints der letzten 3 Monate"'+locked+'>'+esc(state.prompt)+'</textarea>'
+    +'<span class="ds-dropzone-row"><select data-ds-field="testdata-size" title="'+esc(TESTDATA_SIZES[state.size][1])+'"'+locked+'>'+Object.keys(TESTDATA_SIZES).map(function(key){return '<option value="'+key+'" title="'+esc(TESTDATA_SIZES[key][1])+'"'+(state.size===key?' selected':'')+'>Umfang: '+TESTDATA_SIZES[key][0]+'</option>';}).join('')+'</select>'
+    +'<button type="button" class="btn btn-primary" data-ds-action="testdata-generate"'+locked+'>'+icon('auto_awesome')+'Generator erstellen</button></span>'
+    +'<small>Die KI liest Schema, Beispielzeilen und Datenmodell-Code, schreibt einen Generator und erprobt ihn auf einer Kopie, bis er fehlerfrei läuft.</small></div>'
+    +'</div>'
+    +(data.datasets.length?'<ol class="ds-testdb-list">'+data.datasets.map(function(item,index){
+      var meta=TESTDATA_KINDS[item.kind]||['description',item.kind];
+      var order=item.kind==='sqlite'&&item.mode==='replace'?'Basis':'Schritt '+(index+1);
+      return '<li><span class="ds-testdb-kind">'+icon(meta[0])+'</span><span class="ds-testdb-main"><strong>'+esc(item.name)+'</strong>'
+        +'<small>'+esc(meta[1])+(item.kind==='sqlite'?' · '+(item.mode==='replace'?'ersetzt die Datenbank':'wird zusammengeführt'):'')+(item.table?' → Tabelle '+esc(item.table):'')+' · '+formatBytes(item.size)+' · '+esc(order)+'</small>'
+        +(item.description?'<small>'+esc(item.description)+'</small>':'')
+        +(state.view[item.id]!==undefined?'<pre class="ds-raw ds-testdb-view">'+esc(clip(state.view[item.id],40000))+'</pre>':'')+'</span>'
+        +'<span class="ds-testdb-actions">'+(item.kind!=='sqlite'?'<button type="button" class="ds-icon-btn" data-ds-action="testdata-view" data-id="'+esc(item.id)+'" title="Inhalt anzeigen" aria-label="Inhalt anzeigen">'+icon(state.view[item.id]!==undefined?'visibility_off':'visibility')+'</button>':'')
+        +'<button type="button" class="ds-icon-btn" data-ds-action="testdata-remove" data-id="'+esc(item.id)+'" title="Entfernen" aria-label="Entfernen"'+locked+'>'+icon('delete')+'</button></span></li>';
+    }).join('')+'</ol>':'<p class="ds-empty-note">'+icon('info')+'Noch keine Testdaten – Datei hochladen oder Generator erstellen.</p>')
+    +(schema.exists&&schema.tables.length?'<details class="ds-diff-wrap" data-ds-keep="testdb-schema"><summary>'+icon('schema')+'Aktueller Inhalt der Testdatenbank ('+schema.tables.length+' Tabellen, '+formatBytes(schema.size||0)+')</summary>'
+      +'<table class="ds-accounts ds-testdb-schema"><thead><tr><th>Tabelle</th><th>Zeilen</th><th>Spalten</th></tr></thead><tbody>'+schema.tables.map(function(table){
+        return '<tr><td><code>'+esc(table.name)+'</code></td><td>'+table.rows.toLocaleString('de-DE')+'</td><td><small>'+esc(table.columns.map(function(column){return column.name;}).join(', '))
+          +(table.foreignKeys.length?' · FK: '+table.foreignKeys.map(function(key){return key.column+'→'+key.table;}).join(', '):'')+'</small></td></tr>';
+      }).join('')+'</tbody></table></details>':'')
+    +'</section>';
+}
+
 // Test logins and data for prompts, so tests and scenarios can sign in like a user.
 function accessText(session){
   var te=session.verification&&session.verification.testEnv;
@@ -3874,6 +4091,7 @@ function sleep(ms){return new Promise(function(resolve){setTimeout(resolve,ms);}
 function runtimeStateOf(state){
   return {state:state.state,phase:state.phase||state.state,port:state.port,error:state.error||'',exitCode:state.exitCode,
     setupState:state.setupState||'',setupMs:state.setupMs===undefined?null:state.setupMs,envFile:state.envFile||'',
+    testdata:state.testdata||null,testdataSets:state.testdataSets||0,
     readyStatus:state.readyStatus===undefined?null:state.readyStatus,readyMs:state.readyMs===undefined?null:state.readyMs,readyPath:state.readyPath||''};
 }
 
@@ -5722,7 +5940,7 @@ function liveCheckSteps(input){
     result.data=['warn',bad.length+'/'+te.verified.results.length+' Test-Logins schlagen fehl ('+bad.map(function(item){return item.username+': HTTP '+(item.status||'–');}).join(', ')+')'];
   }
   else if(te.verified&&(rt.setupState==='done'||rt.setupState==='skipped'||rt.setupState==='none'))result.data=['ok',(rt.setupState==='done'?'Angelegt'+(rt.setupMs!==null&&rt.setupMs!==undefined?' in '+seconds(rt.setupMs):'')+' · ':'')+te.verified.results.length+'/'+te.verified.results.length+' Test-Logins geprüft'];
-  else if(rt.setupState==='done')result.data=['ok','Angelegt'+(rt.setupMs!==null&&rt.setupMs!==undefined?' in '+seconds(rt.setupMs):'')+accountText];
+  else if(rt.setupState==='done')result.data=['ok','Angelegt'+(rt.setupMs!==null&&rt.setupMs!==undefined?' in '+seconds(rt.setupMs):'')+(rt.testdataSets?' · '+rt.testdataSets+' Testdatensatz/-sätze':'')+accountText];
   else if(rt.setupState==='skipped')result.data=['ok','Bereits vorbereitet (unverändert)'+accountText];
   else if(phase==='installing'&&setupNeeded)result.data=['pending','Wartet auf die Installation …'];
   else if(te.analyzedAt||accounts)result.data=[setupNeeded&&phase!=='running'&&phase!=='responding'?'pending':'ok',
@@ -6172,6 +6390,7 @@ function renderVerifyStage(session){
     +verifyOverview(session,rt,stateLabels)
     +renderLiveCard(session,caps)
     +renderTestEnvCard(session,caps)
+    +renderTestDataCard(session,caps)
     +renderMarks(session)
     +'<div class="ds-verify-grid">'
     +'<section class="ds-card ds-runtime-card"><h4>'+icon('dns')+'Isolierter Prüfserver <span class="ds-runtime-state is-'+esc(rt.phase==='responding'||rt.state==='preparing'?'starting':rt.state)+'">'+esc(stateLabels[rt.phase||rt.state]||stateLabels[rt.state]||rt.state)+(rt.state==='running'&&rt.port?' · 127.0.0.1:'+rt.port:'')+'</span></h4>'
@@ -6581,6 +6800,16 @@ function handleAction(action,target){
       liveCtl.navigate(target.getAttribute('data-path')||'/');
       return;
     }
+    case 'testdata-refresh':loadTestData(session);return;
+    case 'testdata-generate':generateTestData(session);return;
+    case 'testdata-import':if(!isRunning(session))importTestDataSoon(session);return;
+    case 'testdata-view':viewTestData(session,target.getAttribute('data-id'));return;
+    case 'testdata-remove':
+      if(isRunning(session))return;
+      api('POST','/api/dev/testdata/remove',{sessionId:session.id,id:target.getAttribute('data-id')})
+        .then(function(){log(session,'info','Testdatenbank','Testdatensatz entfernt – wirkt beim nächsten Einspielen.');return loadTestData(session);})
+        .catch(function(error){toast(error.message,true);});
+      return;
     case 'testenv-detect':
       if(isRunning(session))return;
       startRunner(session,'verify');render();
@@ -6709,6 +6938,17 @@ function handleField(target){
     if(key==='workBranch')session.settings.workBranchManual=true;
     if(key==='engine'){render();if(value==='copilot')loadCopilotStatus(false);}
     if(key==='taskKind')render();
+  }else if(field.indexOf('testdata-')===0){
+    var tdState=testdataState(session),tdKey=field.slice(9);
+    if(tdKey==='prompt')tdState.prompt=String(value);
+    else if(tdKey==='size')tdState.size=String(value);
+    else if(tdKey==='mode')tdState.mode=String(value);
+    else if(tdKey==='engine'){if(!tdState.data||tdState.data.config.engine!==String(value))saveTestDataConfig(session,{engine:String(value)});}
+    else if(tdKey==='target'||tdKey==='command'){
+      clearTimeout(tdState.saveTimer);
+      tdState.saveTimer=setTimeout(function(){var patch={};patch[tdKey]=String(value).trim();saveTestDataConfig(session,patch);},700);
+    }
+    return;
   }else if(field.indexOf('testenv-')===0){
     var tv=ensureVerification(session),key=field.slice(8);
     if(key==='setupCommand')tv.runtime.setupCommand=String(value).trim();
@@ -6787,8 +7027,32 @@ function bindRoot(root){
   root.addEventListener('input',function(event){
     if(event.target.hasAttribute('data-ds-field'))handleField(event.target);
   });
+  root.addEventListener('dragover',function(event){
+    var zone=event.target.closest&&event.target.closest('[data-ds-drop]');
+    if(!zone)return;
+    event.preventDefault();zone.classList.add('is-over');
+  });
+  root.addEventListener('dragleave',function(event){
+    var zone=event.target.closest&&event.target.closest('[data-ds-drop]');
+    if(zone&&!zone.contains(event.relatedTarget))zone.classList.remove('is-over');
+  });
+  root.addEventListener('drop',function(event){
+    var zone=event.target.closest&&event.target.closest('[data-ds-drop]');
+    var session=currentSession();
+    if(!zone||!session)return;
+    event.preventDefault();zone.classList.remove('is-over');
+    if(isRunning(session)){toast('Bitte warten, bis der laufende Vorgang beendet ist.',true);return;}
+    var file=event.dataTransfer&&event.dataTransfer.files&&event.dataTransfer.files[0];
+    if(file)uploadTestData(session,file);
+  });
   root.addEventListener('change',function(event){
     var target=event.target;
+    if(target.getAttribute&&target.getAttribute('data-ds-file')==='testdata'){
+      var fileSession=currentSession();
+      if(fileSession&&target.files&&target.files[0])uploadTestData(fileSession,target.files[0]);
+      target.value='';
+      return;
+    }
     if(target.getAttribute('data-ds-action')==='toggle-verbose'){ui.verbose=target.checked;render();return;}
     if(target.hasAttribute('data-ds-field')&&(target.type==='checkbox'||target.tagName==='SELECT'))handleField(target);
     if(target.hasAttribute('data-ai-provider-select'))setTimeout(render,0);
@@ -6852,7 +7116,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,copilotFeed:copilotFeed,editStreamFeed:editStreamFeed,liveFeedItems:liveFeedItems,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderRoundPanel:renderRoundPanel,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,liveCheckSteps:liveCheckSteps,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,copilotFeed:copilotFeed,editStreamFeed:editStreamFeed,liveFeedItems:liveFeedItems,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderRoundPanel:renderRoundPanel,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,liveCheckSteps:liveCheckSteps,generateTestData:generateTestData,buildGeneratorPrompt:buildGeneratorPrompt,renderTestDataCard:renderTestDataCard,testdataState:testdataState,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

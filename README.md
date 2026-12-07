@@ -445,6 +445,11 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    werden nie committet. Die
    Test-Logins stehen mit Kopierknöpfen und „Zum Login“ am Live-Browser, werden an Prüfplan, Browser-Szenario und
    Copilot übergeben und im Protokoll maskiert; alles ist unter „Bearbeiten“ anpassbar.
+   **Testdatenbank:** Für komplexe Testdaten lässt sich eine Datei hochladen (SQLite zum Ersetzen oder Zusammenführen,
+   SQL-Dump, JSON `{"tabelle": [zeilen]}`, CSV) oder von der KI ein Generator erstellen, der Schema, Beispielzeilen und
+   Datenmodell-Code kennt und vor dem Speichern auf einer Kopie erprobt wird. Die Daten werden bei der Vorbereitung in
+   die Testdatenbank der Prüfinstanz eingespielt (Pfad der SQLite-Datei bzw. Import-Befehl für andere Datenbanken),
+   die Karte zeigt Tabellen und Zeilen und exportiert die Testdatenbank; sie wird nie committet.
    Optional gibt es weiterhin die **automatische KI-Prüfung**: Die KI erstellt aus Auftrag und Diffs HTTP-
    Funktionstests und ein Browser-Szenario, wertet Fehler aus und schlägt Befunde mit Korrekturen vor (Schwere,
    Beleg, bearbeitbarer Code); nach freigegebenen Korrekturen prüft eine neue Runde erneut. Das Browser-Szenario läuft

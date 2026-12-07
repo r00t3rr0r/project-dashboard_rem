@@ -1,0 +1,152 @@
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import dev_runtime  # noqa: E402
+import dev_testdata  # noqa: E402
+
+APP = '''
+import http.server, os
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
+'''
+
+
+def sqlite_bytes(statements):
+    handle, path = tempfile.mkstemp(suffix='.sqlite')
+    os.close(handle)
+    connection = sqlite3.connect(path)
+    connection.executescript(statements)
+    connection.close()
+    with open(path, 'rb') as stream:
+        data = stream.read()
+    os.unlink(path)
+    return data
+
+
+class TestDataTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = os.path.join(self.tmp.name, 'store')
+        self.work = os.path.join(self.tmp.name, 'work')
+        os.makedirs(os.path.join(self.work, 'data'))
+        with open(os.path.join(self.work, 'app.py'), 'w') as handle:
+            handle.write(APP)
+        subprocess.run(['git', 'init', '-q'], cwd=self.work, check=True)
+        subprocess.run(['git', 'add', '-A'], cwd=self.work, check=True)
+
+    def tearDown(self):
+        dev_runtime.stop_all()
+        self.tmp.cleanup()
+
+    def boot(self, setup_command='', reset=False):
+        dev_runtime.start('session-td01', self.work, sys.executable + ' app.py', setup_command=setup_command,
+                          reset_setup=reset, testdata=dev_testdata.for_runtime(self.store, 'session-td01'))
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            state = dev_runtime.status('session-td01')
+            if state['state'] in ('running', 'failed'):
+                return state
+            time.sleep(0.2)
+        raise AssertionError('Zeitüberschreitung')
+
+    def rows(self, sql):
+        connection = sqlite3.connect(os.path.join(self.work, 'data', 'app.sqlite'))
+        try:
+            return connection.execute(sql).fetchall()
+        finally:
+            connection.close()
+
+    def test_imports_uploaded_files_and_generators_into_the_test_database_without_committing_it(self):
+        store, sid = self.store, 'session-td01'
+        dev_testdata.configure(store, sid, target='data/app.sqlite')
+        dev_testdata.add_upload(store, sid, 'basis.sqlite', sqlite_bytes(
+            'CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, role TEXT);'
+            'CREATE TABLE projects (id INTEGER PRIMARY KEY, owner INTEGER REFERENCES users(id), title TEXT);'
+            "INSERT INTO users VALUES (1, 'alt@test', 'user');"), mode='replace')
+        dev_testdata.add_upload(store, sid, 'extra.sql', b"INSERT INTO users VALUES (2, 'sql@test', 'user');")
+        dev_testdata.add_upload(store, sid, 'daten.json', json.dumps({'projects': [{'id': 1, 'owner': 1, 'title': 'Alpha'}],
+                                                                       'tags': [{'name': 'x', 'meta': {'a': 1}}]}).encode())
+        dev_testdata.add_upload(store, sid, 'users.csv', b'id,email,role\n3,csv@test,admin\n')
+        dev_testdata.add_upload(store, sid, 'mehr.sqlite', sqlite_bytes(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, role TEXT); INSERT INTO users VALUES (4, 'merge@test', 'user');"), mode='merge')
+        dev_testdata.add_script(store, sid, 'generator', (
+            'import os, sqlite3\n'
+            'c = sqlite3.connect(os.environ["TESTDB_PATH"])\n'
+            'c.executemany("INSERT INTO projects (owner, title) VALUES (?, ?)", [(1, "P%d" % i) for i in range(500)])\n'
+            'c.commit()\n'))
+        # The setup command runs between the base database and the merged data.
+        seed = (sys.executable + ' -c "import sqlite3; c=sqlite3.connect(\'data/app.sqlite\'); '
+                'c.execute(\'INSERT OR REPLACE INTO users VALUES (9, \\"seed@test\\", \\"admin\\")\'); c.commit()"')
+        state = self.boot(setup_command=seed)
+        self.assertEqual((state['state'], state['setupState']), ('running', 'done'), state.get('error'))
+        self.assertEqual([row[0] for row in self.rows('SELECT email FROM users ORDER BY id')],
+                         ['alt@test', 'sql@test', 'csv@test', 'merge@test', 'seed@test'])
+        self.assertEqual(self.rows('SELECT COUNT(*) FROM projects')[0][0], 501)
+        self.assertEqual(self.rows('SELECT meta FROM tags')[0][0], '{"a": 1}')
+        self.assertEqual(state['testdataSets'], 6)
+        status = subprocess.run(['git', 'status', '--porcelain', '--untracked-files=all'], cwd=self.work, capture_output=True, text=True).stdout
+        self.assertNotIn('app.sqlite', status)
+        schema = dev_testdata.inspect(self.work, 'data/app.sqlite')
+        self.assertEqual({table['name']: table['rows'] for table in schema['tables']}, {'projects': 501, 'tags': 1, 'users': 5})
+        self.assertEqual(next(t for t in schema['tables'] if t['name'] == 'projects')['foreignKeys'][0]['table'], 'users')
+        content, name = dev_testdata.export(self.work, 'data/app.sqlite')
+        self.assertTrue(content.startswith(b'SQLite format 3\x00'))
+        self.assertEqual(name, 'app.sqlite')
+        self.assertIn('data/app.sqlite', dev_testdata.detect_targets(self.work))
+        dev_runtime.stop('session-td01')
+        self.assertEqual(self.boot(setup_command=seed)['setupState'], 'skipped')
+
+    def test_failing_import_stops_the_preparation_and_bad_uploads_are_rejected(self):
+        store, sid = self.store, 'session-td01'
+        with self.assertRaises(dev_testdata.TestDataError):
+            dev_testdata.add_upload(store, sid, 'kaputt.sqlite', b'keine datenbank')
+        with self.assertRaises(dev_testdata.TestDataError):
+            dev_testdata.add_upload(store, sid, 'bild.png', b'x')
+        with self.assertRaises(dev_testdata.TestDataError):
+            dev_testdata.configure(store, sid, target='../ausserhalb.sqlite')
+        dev_testdata.configure(store, sid, target='data/app.sqlite')
+        dev_testdata.add_upload(store, sid, 'fehler.sql', b'INSERT INTO gibtsnicht VALUES (1);')
+        state = self.boot()
+        self.assertEqual((state['state'], state['setupState']), ('failed', 'failed'))
+        self.assertIn('fehler.sql', state['error'])
+
+    def test_other_databases_are_filled_by_the_import_command(self):
+        store, sid = self.store, 'session-td01'
+        dev_testdata.configure(store, sid, engine='command', command='cat "$TESTDATA_FILE" >> data/imported.txt')
+        dev_testdata.add_upload(store, sid, 'dump.sql', b'INSERT INTO t VALUES (1);\n')
+        state = self.boot()
+        self.assertEqual(state['state'], 'running', state.get('error'))
+        with open(os.path.join(self.work, 'data', 'imported.txt')) as handle:
+            self.assertEqual(handle.read(), 'INSERT INTO t VALUES (1);\n')
+
+
+    def test_generator_trial_runs_on_a_copy_and_reports_rows_and_errors(self):
+        connection = sqlite3.connect(os.path.join(self.work, 'data', 'app.sqlite'))
+        connection.executescript("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT); INSERT INTO users VALUES (1, 'a@test');")
+        connection.close()
+        good = ('import os, sqlite3\nc = sqlite3.connect(os.environ["TESTDB_PATH"])\n'
+                'c.executemany("INSERT INTO users (email) VALUES (?)", [("u%d@test" % i,) for i in range(200)])\nc.commit()\nprint("200 Nutzer")\n')
+        result = dev_testdata.try_script(self.work, 'data/app.sqlite', good, 'python', dev_runtime.isolated_env(0))
+        self.assertTrue(result['ok'], result['output'])
+        self.assertEqual(result['tables'], [{'name': 'users', 'rows': 201, 'added': 200}])
+        self.assertIn('200 Nutzer', result['output'])
+        self.assertEqual(dev_testdata.inspect(self.work, 'data/app.sqlite')['tables'][0]['rows'], 1)
+        bad = dev_testdata.try_script(self.work, 'data/app.sqlite', 'import sqlite3\nraise ValueError("kaputt")\n', 'python', dev_runtime.isolated_env(0))
+        self.assertFalse(bad['ok'])
+        self.assertIn('ValueError: kaputt', bad['output'])
+
+
+if __name__ == '__main__':
+    unittest.main()

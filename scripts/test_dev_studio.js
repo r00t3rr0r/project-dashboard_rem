@@ -1365,3 +1365,43 @@ test('invented scripts, foreign paths and port variables are removed and test lo
   const steps=Object.fromEntries(api.liveCheckSteps({runtime:session.verification.runtime,rt:session.verification.runtimeState,check:{},live:null,testEnv:te}).map(step=>[step.id,step.state+': '+step.detail]));
   assert.match(steps.data,/^ok: Angelegt in 900 ms · 1\/1 Test-Logins geprüft/);
 });
+
+test('the AI test data generator sees schema and samples, is tried on a copy, repaired with its output and then imported',async()=>{
+  const calls=[],prompts=[];
+  let trials=0;
+  const fetch=async(url,init)=>{
+    const body=init&&init.body?JSON.parse(init.body):null;
+    calls.push({url,body});
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true});
+    if(url.startsWith('/api/dev/testdata?'))return reply({ok:true,config:{target:'data/app.sqlite',engine:'sqlite',command:''},datasets:[],targets:['data/app.sqlite'],
+      schema:{exists:true,size:8192,tables:[{name:'kv_store',rows:11,columns:[{name:'key',type:'TEXT',pk:true},{name:'value',type:'TEXT',pk:false}],foreignKeys:[]}]},
+      samples:url.includes('samples=1')?'kv_store: {"key": "pd_projects", "value": "[{\\"id\\": \\"prj-1\\"}]"}':undefined});
+    if(url==='/api/dev/search')return reply({snippets:[]});
+    if(url==='/api/dev/testdata/try'){trials++;return reply(trials===1?{ok:true,passed:false,exitCode:1,output:'KeyError: pd_tasks',tables:[]}
+      :{ok:true,passed:true,exitCode:0,output:'pd_projects: 30',durationMs:420,tables:[{name:'kv_store',rows:11,added:0}]});}
+    if(url==='/api/dev/testdata/script')return reply({ok:true,dataset:{id:'td-1'},config:{},datasets:[]});
+    return reply({ok:true});
+  };
+  const {api}=load({fetch,LocalOllama:{generate:async(_path,payload)=>{
+    const prompt=payload.devPrompt||payload.prompt;prompts.push(prompt);
+    return {text:JSON.stringify({name:'projekte',description:'30 Projekte',script:prompts.length===1?'raise KeyError':'print("ok")'}),model:'m'};
+  }}});
+  const session=api.createSession({id:'p1',title:'Dashboard',github:{owner:'acme',repo:'dash'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'Projekte',title:'Projekte',status:'verifying'});
+  session.analysis={tree:['storage_server.py']};
+  session.plan=api.normalizePlan({title:'x',steps:[{title:'x',files:['storage_server.py']}]});
+  const v=api.ensureVerification(session);
+  v.testEnv.accounts=[{role:'Admin',username:'pruef.admin',password:'Pruef-1234',loginPath:'/',note:''}];
+  Object.assign(api.testdataState(session),{prompt:'30 Projekte mit Aufgaben',size:'small'});
+  await api.generateTestData(session);
+  assert.equal(prompts.length,2);
+  assert.match(prompts[0],/30 Projekte mit Aufgaben[\s\S]*kv_store \(11 Zeilen\): key TEXT PK, value TEXT[\s\S]*Beispielzeilen[\s\S]*pd_projects[\s\S]*pruef\.admin[\s\S]*nicht löschen/);
+  assert.match(prompts[1],/letztes Skript ist fehlgeschlagen[\s\S]*raise KeyError[\s\S]*KeyError: pd_tasks/);
+  const saved=calls.filter(call=>call.url==='/api/dev/testdata/script');
+  assert.equal(saved.length,1);
+  assert.equal(saved[0].body.content,'print("ok")');
+  assert.equal(v.testEnv.resetNext,true,'imported with the next preparation');
+  assert.ok(session.log.some(entry=>/Generator „projekte“ erstellt und erprobt/.test(entry.msg)));
+});

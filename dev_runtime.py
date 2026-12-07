@@ -28,6 +28,7 @@ import subprocess
 import threading
 import time
 
+import dev_testdata
 import repo_search
 
 MAX_RUNTIMES = 3
@@ -122,7 +123,7 @@ def normalize_script(script):
 
 class _Runtime(object):
     def __init__(self, session_id, path, start_command, install_command, ready_path, setup_command='', env=None,
-                 setup_script=None, reset_setup=False):
+                 setup_script=None, reset_setup=False, testdata=None):
         self.session_id = session_id
         self.path = path
         self.start_command = start_command
@@ -131,6 +132,8 @@ class _Runtime(object):
         self.env = env or {}
         self.setup_script = setup_script
         self.reset_setup = reset_setup
+        self.testdata = testdata
+        self.testdata_result = None
         # none (nothing to prepare) | running | done | skipped (unchanged, already prepared) | failed
         self.setup_state = 'none'
         self.setup_ms = None
@@ -164,7 +167,8 @@ class _Runtime(object):
             phase = 'responding' if self.state == 'starting' and self.port_open else self.state
             return {'ok': True, 'state': self.state, 'phase': phase, 'setupState': self.setup_state, 'setupMs': self.setup_ms,
                     'envFile': self.env_file, 'envKeys': sorted(self.env), 'setupCommand': self.setup_command,
-                    'setupScript': bool(self.setup_script), 'port': self.port, 'baseUrl': 'http://127.0.0.1:' + str(self.port),
+                    'setupScript': bool(self.setup_script), 'testdata': self.testdata_result,
+                    'testdataSets': len((self.testdata or {}).get('datasets') or []), 'port': self.port, 'baseUrl': 'http://127.0.0.1:' + str(self.port),
                     'startCommand': self.start_command, 'installCommand': self.install_command, 'readyPath': self.ready_path,
                     'startedAt': self.started_at, 'readyAt': self.ready_at, 'readyStatus': self.ready_status, 'readyMs': self.ready_ms,
                     'exitCode': self.exit_code, 'error': self.error, 'logSeq': self.log_seq}
@@ -431,7 +435,8 @@ def prepare_env_file(path, env):
 
 
 def _setup_fingerprint(runtime):
-    data = json.dumps([runtime.setup_command, runtime.setup_script, sorted(runtime.env.items())], sort_keys=True)
+    data = json.dumps([runtime.setup_command, runtime.setup_script, sorted(runtime.env.items()), dev_testdata.fingerprint(runtime.testdata)],
+                      sort_keys=True)
     return hashlib.sha256(data.encode('utf-8')).hexdigest()
 
 
@@ -458,10 +463,35 @@ def _setup_commands(runtime):
     return commands
 
 
+def _fail_preparation(runtime, started, baseline, code, message):
+    with _lock:
+        runtime.state, runtime.setup_state, runtime.exit_code = 'failed', 'failed', code
+        runtime.setup_ms = int((time.monotonic() - started) * 1000)
+        runtime.error = message
+    _protect_generated(runtime, baseline)
+    return False
+
+
+def _import_testdata(runtime, env, phase):
+    def run_command(command, extra_env, label):
+        return _run_step(runtime, command, extra_env, 'setup', label)[0]
+    result = dev_testdata.apply(runtime.path, runtime.testdata, phase, env, lambda text: runtime.log(text, 'system'),
+                                run_command, exclude_locally)
+    if result:
+        with _lock:
+            previous = runtime.testdata_result or {}
+            counts = dict(previous.get('counts') or {}, **(result.get('counts') or {}))
+            merged = dict(previous)
+            merged.update(result)
+            merged['counts'] = counts
+            runtime.testdata_result = merged
+
+
 def _prepare(runtime, env, baseline):
-    """Runs setup command and seed script once per configuration. Returns False when the start must not continue."""
+    """Imports the test database and runs setup command and seed script once per configuration. Returns False when
+    the start must not continue."""
     commands = _setup_commands(runtime) if runtime.setup_command or runtime.setup_script else []
-    if not commands:
+    if not commands and not runtime.testdata:
         return True
     if not runtime.reset_setup and _setup_done(runtime):
         with _lock:
@@ -472,19 +502,27 @@ def _prepare(runtime, env, baseline):
         runtime.state, runtime.setup_state = 'preparing', 'running'
     started = time.monotonic()
     modified_before = _modified(runtime.path)
+    try:
+        _import_testdata(runtime, env, 'base')
+    except (dev_testdata.TestDataError, OSError, subprocess.SubprocessError) as exc:
+        return _fail_preparation(runtime, started, baseline, -1, 'Testdatenbank konnte nicht eingespielt werden: ' + str(exc)[:500])
     for command in commands:
         code, output = _run_step(runtime, command, env, 'setup', 'Vorbereitung')
         if runtime.stopping:
             return False
         if code != 0:
             last = next((line.strip() for line in reversed(output.splitlines()) if line.strip()), '')
-            with _lock:
-                runtime.state, runtime.setup_state, runtime.exit_code = 'failed', 'failed', code
-                runtime.setup_ms = int((time.monotonic() - started) * 1000)
-                runtime.error = ('Vorbereitung (Testdaten/Zugänge) fehlgeschlagen (Exit ' + str(code) + '): ' + command[:200]
-                                 + (' – ' + last[:300] if last else ''))
-            _protect_generated(runtime, baseline)
+            return _fail_preparation(runtime, started, baseline, code,
+                                     'Vorbereitung (Testdaten/Zugänge) fehlgeschlagen (Exit ' + str(code) + '): ' + command[:200]
+                                     + (' – ' + last[:300] if last else ''))
+    try:
+        _import_testdata(runtime, env, 'merge')
+    except (dev_testdata.TestDataError, OSError, subprocess.SubprocessError) as exc:
+        if runtime.stopping:
             return False
+        return _fail_preparation(runtime, started, baseline, -1, 'Testdatenbank konnte nicht eingespielt werden: ' + str(exc)[:500])
+    if runtime.stopping:
+        return False
     with _lock:
         runtime.setup_state, runtime.setup_ms = 'done', int((time.monotonic() - started) * 1000)
     try:
@@ -492,7 +530,8 @@ def _prepare(runtime, env, baseline):
             json.dump({'fingerprint': _setup_fingerprint(runtime), 'at': _now()}, handle)
     except OSError:
         pass
-    changed = sorted(_modified(runtime.path) - modified_before)
+    target = (runtime.testdata or {}).get('config', {}).get('target', '')
+    changed = sorted(path for path in _modified(runtime.path) - modified_before if path != target)
     if changed:
         runtime.log('Achtung: Die Vorbereitung hat versionierte Dateien geändert (' + ', '.join(changed[:8])
                     + ') – diese Änderungen würden mitcommittet. Testdaten besser in nicht versionierte Dateien schreiben.', 'system')
@@ -633,7 +672,7 @@ def _watch_exit(runtime):
 
 
 def start(session_id, path, start_command, install_command='', ready_path='/', setup_command='', env=None, setup_script=None,
-          reset_setup=False):
+          reset_setup=False, testdata=None):
     start_command = str(start_command or '').strip()
     install_command = str(install_command or '').strip()
     setup_command = str(setup_command or '').strip()
@@ -654,7 +693,7 @@ def start(session_id, path, start_command, install_command='', ready_path='/', s
         if len(active) >= MAX_RUNTIMES:
             raise RuntimeError_('Es laufen bereits ' + str(MAX_RUNTIMES) + ' Prüfserver. Bitte einen davon stoppen.', status=409)
         runtime = _Runtime(session_id, path, start_command, install_command, ready_path, setup_command, env, setup_script,
-                           bool(reset_setup))
+                           bool(reset_setup), testdata)
         _runtimes[session_id] = runtime
     threading.Thread(target=_boot, args=(runtime,), daemon=True).start()
     return runtime.snapshot()
