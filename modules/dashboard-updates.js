@@ -93,6 +93,26 @@ function loadCommits(signal){
   });
 }
 
+function setupKIEntwicklungToggle() {
+  var kIEntwicklungBtn = document.getElementById('ki-development-btn');
+  if (!kIEntwicklungBtn) return;
+
+  // Prüfen ob Admin-Authentifizierung aktiv ist
+  var isAdmin = window.AuthManager && typeof window.AuthManager.isAuthenticating === 'function';
+  var isAuthenticating = isAdmin ? window.AuthManager.isAuthenticating() : false;
+
+  // Toggle nur für Admins sichtbar und aktiv, wenn sie sich authentifizieren
+  if (isAuthenticating) {
+    kIEntwicklungBtn.disabled = false;
+    kIEntwicklungBtn.textContent = 'KI-Entwicklung freigeschaltet';
+    kIEntwicklungBtn.classList.add('active');
+  } else {
+    kIEntwicklungBtn.disabled = true;
+    kIEntwicklungBtn.textContent = 'KI-Entwicklung';
+    kIEntwicklungBtn.classList.remove('active');
+  }
+}
+
 function draftHtml(data){
   return '<p>Prüfen Sie die Änderungen und schreiben Sie für jeden gewünschten Commit eine nicht vertrauliche Beschreibung. Nur ausgewählte, selbst eingegebene Beschreibungen werden an die KI gesendet.</p>'
     +'<div class="update-topic-list">'+data.commits.map(function(commit,index){
