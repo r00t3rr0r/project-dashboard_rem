@@ -8924,3 +8924,17 @@ body.dl-resizing .dl-screen, body.dl-resizing .ds-main, body.dl-resizing .ds-sid
 .ds-testdb-schema td { white-space: normal; }
 .ds-round-state { white-space: nowrap; }
 .ds-testdb-ai .ds-dropzone-row select { flex: 0 1 auto; }
+.ds-dbconn { --db-color: var(--text-muted); margin: 0 0 10px; padding: 9px 11px; border-radius: 10px; border: 1px solid var(--border-color); border-left: 3px solid var(--db-color); background: var(--bg-primary); }
+.ds-dbconn.is-ok { --db-color: var(--accent-green); }
+.ds-dbconn.is-warn, .ds-dbconn.is-active { --db-color: var(--accent-yellow); }
+.ds-dbconn.is-error { --db-color: var(--accent-red); background: color-mix(in srgb, var(--accent-red) 7%, var(--bg-primary)); }
+.ds-dbconn-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.ds-dbconn-head > .material-symbols-rounded { color: var(--db-color); }
+.ds-dbconn-head > span:not(.material-symbols-rounded) { flex: 1 1 220px; min-width: 0; font-size: 12.5px; color: var(--text-secondary); }
+.ds-dbconn-head .btn { display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; font-size: 12px; }
+.ds-dbconn-head .btn .material-symbols-rounded { font-size: 16px; }
+.ds-dbconn-list { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 12px; margin: 8px 0 0; font-size: 12px; }
+.ds-dbconn-list dt { color: var(--text-muted); }
+.ds-dbconn-list dd { margin: 0; overflow-wrap: anywhere; }
+.ds-dbconn-list code { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; padding: 0 4px; border-radius: 4px; background: var(--bg-secondary); }
+.ds-dbconn-list em { color: var(--text-muted); font-style: normal; }

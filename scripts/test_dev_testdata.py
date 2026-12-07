@@ -213,5 +213,40 @@ class TestDataTest(unittest.TestCase):
         self.assertTrue(any('hat Daten der importierten Datenbank entfernt' in entry['text'] for entry in state['logs']))
 
 
+    def test_the_running_app_is_checked_against_the_test_database_even_for_short_connections(self):
+        app = (
+            'import http.server, os, sqlite3\n'
+            'DB = os.environ.get("APP_DB", "data/app.sqlite")\n'
+            'class H(http.server.BaseHTTPRequestHandler):\n'
+            '    def do_GET(self):\n'
+            '        c = sqlite3.connect(DB); c.execute("SELECT 1"); c.close()\n'
+            '        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")\n'
+            '    def log_message(self, *a):\n'
+            '        pass\n'
+            'http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()\n')
+        with open(os.path.join(self.work, 'dbapp.py'), 'w') as handle:
+            handle.write(app)
+        outside = os.path.join(self.tmp.name, 'produktion.sqlite')
+        dev_testdata.configure(self.store, 'session-td01', target='data/app.sqlite')
+        results = {}
+        for name, env in (('test', {}), ('andere', {'APP_DB': 'data/other.sqlite'}), ('extern', {'APP_DB': outside})):
+            dev_runtime.start('session-td01', self.work, sys.executable + ' dbapp.py', env=env,
+                              testdata=dev_testdata.for_runtime(self.store, 'session-td01'))
+            self.assertEqual(self.wait_for_state('session-td01')['state'], 'running')
+            results[name] = dev_runtime.probe_db('session-td01', 1.0)
+            dev_runtime.stop('session-td01')
+        self.assertEqual((results['test']['verdict'], results['test']['files']), ('connected', ['data/app.sqlite']))
+        self.assertEqual((results['andere']['verdict'], results['andere']['files']), ('other', ['data/other.sqlite']))
+        self.assertEqual(results['extern']['verdict'], 'outside')
+        self.assertEqual(results['extern']['outside'], [os.path.realpath(outside)])
+        status = subprocess.run(['git', 'status', '--porcelain', '--untracked-files=all'], cwd=self.work, capture_output=True, text=True).stdout
+        self.assertNotIn('.pd-testdata', status)
+        info = dev_testdata.connection_config(self.work, {'target': 'data/app.sqlite', 'engine': 'sqlite'}, {'DATABASE_URL': 'postgresql://app:geheim@db.local:6543/shop'})
+        self.assertEqual(info['references'][0]['path'], 'dbapp.py')
+        self.assertEqual({key: info['urls'][0][key] for key in ('system', 'host', 'port', 'database', 'source')},
+                         {'system': 'PostgreSQL', 'host': 'db.local', 'port': 6543, 'database': 'shop', 'source': 'Testumgebung'})
+        self.assertNotIn('geheim', json.dumps(info))
+
+
 if __name__ == '__main__':
     unittest.main()

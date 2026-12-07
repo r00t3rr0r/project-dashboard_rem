@@ -3162,10 +3162,16 @@ class StorageHandler(BaseHTTPRequestHandler):
                     workspace = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)[0]
                     result['targets'] = dev_testdata.detect_targets(workspace)
                     result['schema'] = dev_testdata.inspect(workspace, result['config'].get('target'))
+                    result['schema']['checkedAt'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                    result['connection'] = dev_testdata.connection_config(workspace, result['config'], dev_runtime.env_overrides(session_id))
+                    result['connection']['observed'] = dev_runtime.brief(session_id).get('db')
                     if param('samples') == '1' and result['schema'].get('exists'):
                         result['samples'] = dev_testdata.sample_rows(workspace, result['config'].get('target'))
                 except dev_workspace.DevWorkspaceError:
                     result['targets'], result['schema'] = [], {'exists': False, 'tables': []}
+            elif parsed.path == '/api/dev/testdata/probe':
+                session_id = dev_workspace.validate_session_id(param('sessionId'))
+                result = {'ok': True, 'db': dev_runtime.probe_db(session_id)}
             elif parsed.path == '/api/dev/testdata/dataset':
                 session_id = dev_workspace.validate_session_id(param('sessionId'))
                 item, content = dev_testdata.read_dataset(DEV_TESTDATA_DIR, session_id, param('id'))

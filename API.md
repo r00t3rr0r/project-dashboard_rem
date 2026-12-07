@@ -370,6 +370,7 @@ HTTP-Header des jeweiligen Befehls; er wird nie gespeichert. Jede Sitzung (`sess
 | `POST /api/dev/testdata/try` | `{sessionId, content, language?, target?}` | Generator auf einer Kopie der Testdatenbank erproben: Exit-Code, Ausgabe, Tabellen mit hinzugefügten Zeilen (nur mit `PROJECT_DASHBOARD_DEV_CHECKS=1`) |
 | `POST /api/dev/testdata/config` | `{sessionId, target?, engine?, command?}` | Zieldatenbank bzw. Import-Befehl festlegen |
 | `POST /api/dev/testdata/remove` | `{sessionId, id}` | Testdatensatz entfernen |
+| `GET /api/dev/testdata/probe?sessionId=` | – | Erzeugt Anfragen an den Prüfserver und beobachtet dabei seine Datenbankzugriffe; Antwort `db` mit `target`, `files`, `remotes`, `systems`, `outside`, `verdict` (`connected`/`other`/`outside`/`remote`/`unconfirmed`/`none`). Dasselbe Objekt liefert `GET /api/dev/runtime` als `db`, `GET /api/dev/testdata` zusätzlich `connection` (konfigurierte URLs ohne Passwort, Fundstellen im Code) |
 | `GET /api/dev/testdata/dataset?sessionId=&id=` | – | Inhalt eines Text-Datensatzes (Generator, SQL, JSON, CSV) |
 | `GET /api/dev/testdata/export?sessionId=` | – | Aktuelle Testdatenbank als SQLite-Datei herunterladen |
 | `POST /api/dev/runtime/stop` | `{sessionId}` | Prüfserver mit seinem gesamten Prozessbaum stoppen (auch abgelöste Dienste und Prozesse, die den Port noch halten); Antwort `{state, port, portFree, leftoverProcesses}` |

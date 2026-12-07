@@ -451,7 +451,11 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    übernommen (Seeds der Vorbereitung entfallen, nur Test-Logins werden ergänzt, eine Vollständigkeitskontrolle meldet
    veränderte oder fehlende Daten). Die Daten werden bei der Vorbereitung in
    die Testdatenbank der Prüfinstanz eingespielt (Pfad der SQLite-Datei bzw. Import-Befehl für andere Datenbanken),
-   die Karte zeigt Tabellen und Zeilen und exportiert die Testdatenbank; sie wird nie committet.
+   die Karte zeigt Tabellen und Zeilen und exportiert die Testdatenbank; sie wird nie committet. Ob der Prüfserver
+   wirklich die Testdatenbank nutzt, weist eine Datenbank-Sonde in der Anwendung nach (geöffnete Dateien bzw.
+   Verbindungen mit Host, Port und System); andere Dateien, entfernte Datenbanken und Datenbanken außerhalb der
+   Arbeitskopie werden als Fehler gemeldet. Schema und Beispielzeilen werden nach jedem Start neu gelesen und an alle
+   KI-Schritte übergeben.
    Optional gibt es weiterhin die **automatische KI-Prüfung**: Die KI erstellt aus Auftrag und Diffs HTTP-
    Funktionstests und ein Browser-Szenario, wertet Fehler aus und schlägt Befunde mit Korrekturen vor (Schwere,
    Beleg, bearbeitbarer Code); nach freigegebenen Korrekturen prüft eine neue Runde erneut. Das Browser-Szenario läuft

@@ -282,9 +282,10 @@ def listing(root_dir, session_id):
 
 
 def for_runtime(root_dir, session_id):
-    """Datasets with absolute file paths for the preparation; None when there is nothing to import."""
+    """Configuration and datasets with absolute file paths for the preparation; None when nothing is configured."""
     data = load(root_dir, session_id)
-    if not data['datasets']:
+    # The configuration travels along even without datasets: the instance is checked against the test database.
+    if not data['datasets'] and not data['config'].get('target'):
         return None
     folder = _session_dir(root_dir, session_id)
     return {'config': dict(data['config']),
@@ -326,7 +327,7 @@ def detect_targets(workspace):
         for name in files:
             if name.lower().endswith(SQLITE_SUFFIXES):
                 rel = os.path.relpath(os.path.join(root, name), workspace).replace(os.sep, '/')
-                if '.backup' not in rel:
+                if not re.search(r'\.tmp$|[._-]backup[._-]|[._-]bak$', rel, re.IGNORECASE):
                     found.append(rel)
     for env_name in ('.env', '.env.example', '.env.sample'):
         try:
@@ -338,7 +339,13 @@ def detect_targets(workspace):
                         found.append(path)
         except OSError:
             pass
-    return found[:20]
+    def weight(rel):
+        try:
+            return -os.path.getsize(os.path.join(workspace, rel))
+        except OSError:
+            return 1
+    # Existing databases with data first: they are the ones the application actually uses.
+    return sorted(found, key=weight)[:20]
 
 
 def inspect(workspace, target):
@@ -382,6 +389,96 @@ def sample_rows(workspace, target, per_table=2, max_chars=6000):
     except sqlite3.Error:
         return ''
     return '\n'.join(out)[:max_chars]
+
+
+# ----- connection of the instance -----
+
+DB_SYSTEMS = {'postgres': ('PostgreSQL', 5432), 'postgresql': ('PostgreSQL', 5432), 'mysql': ('MySQL', 3306), 'mariadb': ('MariaDB', 3306),
+              'mongodb': ('MongoDB', 27017), 'mongodb+srv': ('MongoDB', 27017), 'redis': ('Redis', 6379), 'rediss': ('Redis', 6379),
+              'mssql': ('SQL Server', 1433), 'sqlserver': ('SQL Server', 1433), 'sqlite': ('SQLite', None), 'sqlite3': ('SQLite', None)}
+PORT_SYSTEMS = {5432: 'PostgreSQL', 3306: 'MySQL/MariaDB', 27017: 'MongoDB', 6379: 'Redis', 1433: 'SQL Server', 1521: 'Oracle', 9042: 'Cassandra'}
+_DB_KEY = re.compile(r'(?:DATABASE|_DB|^DB|MONGO|REDIS|POSTGRES|PG|MYSQL|SQLITE)[A-Z_]*$', re.IGNORECASE)
+_CODE_SUFFIXES = ('.py', '.js', '.mjs', '.cjs', '.ts', '.json', '.yml', '.yaml', '.toml', '.ini', '.cfg', '.env', '.rb', '.php', '.go')
+
+
+def parse_db_url(url):
+    """System, host, port and database of a connection URL; the password is never returned."""
+    match = re.match(r'^([a-z0-9+]+)://(?:([^:@/]*)(?::[^@/]*)?@)?([^/:?]*)(?::(\d+))?/?([^?]*)', str(url or '').strip(), re.IGNORECASE)
+    if not match:
+        return None
+    scheme = match.group(1).lower().split('+')[0]
+    system = DB_SYSTEMS.get(scheme) or DB_SYSTEMS.get(match.group(1).lower())
+    if not system:
+        return None
+    if system[0] == 'SQLite':
+        path = _sqlite_url_path(url)
+        return {'system': 'SQLite', 'file': path, 'host': '', 'port': None, 'database': path}
+    return {'system': system[0], 'host': match.group(3) or 'localhost', 'port': int(match.group(4)) if match.group(4) else system[1],
+            'database': match.group(5) or '', 'user': match.group(2) or ''}
+
+
+def _env_file_values(workspace):
+    values = {}
+    for name in ('.env', '.env.local'):
+        try:
+            with open(os.path.join(workspace, name), encoding='utf-8', errors='replace') as handle:
+                for line in handle:
+                    match = re.match(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$', line)
+                    if match:
+                        values.setdefault(match.group(1), match.group(2).strip().strip('"\''))
+        except OSError:
+            pass
+    return values
+
+
+def code_references(workspace, needle, limit=6):
+    """Places in the project that name the database file (e.g. a fixed DB_PATH)."""
+    hits = []
+    if not needle:
+        return hits
+    for root, dirs, files in os.walk(workspace):
+        dirs[:] = [name for name in dirs if name not in _SKIP_DIRS and name != 'data']
+        for name in files:
+            if not name.endswith(_CODE_SUFFIXES) and not name.startswith('.env'):
+                continue
+            full = os.path.join(root, name)
+            try:
+                if os.path.getsize(full) > 2 * 1024 * 1024:
+                    continue
+                with open(full, encoding='utf-8', errors='replace') as handle:
+                    for number, line in enumerate(handle, 1):
+                        if needle in line:
+                            hits.append({'path': os.path.relpath(full, workspace).replace(os.sep, '/'), 'line': number, 'text': line.strip()[:200]})
+                            break
+            except OSError:
+                continue
+            if len(hits) >= limit:
+                return hits
+    return hits
+
+
+def connection_config(workspace, config, env_overrides=None):
+    """What the instance is configured to use: the test database setting, database URLs from the test environment and
+    .env, and code that names the database file."""
+    config = config or {}
+    result = {'engine': config.get('engine') or 'sqlite', 'target': config.get('target') or '', 'urls': [], 'references': []}
+    values = dict(_env_file_values(workspace), **(env_overrides or {}))
+    for key, value in values.items():
+        if _DB_KEY.search(key) or re.match(r'^[a-z0-9+]+://', value or ''):
+            parsed = parse_db_url(value)
+            if parsed:
+                parsed['key'] = key
+                parsed['source'] = 'Testumgebung' if key in (env_overrides or {}) else '.env'
+                result['urls'].append(parsed)
+    target = result['target']
+    if target and result['engine'] == 'sqlite':
+        path = os.path.join(workspace, target)
+        result['exists'] = os.path.isfile(path)
+        result['size'] = os.path.getsize(path) if result['exists'] else 0
+        result['references'] = code_references(workspace, os.path.basename(target))
+        sqlite_urls = [item for item in result['urls'] if item['system'] == 'SQLite' and item.get('file')]
+        result['urlMismatch'] = [item for item in sqlite_urls if os.path.normpath(item['file']) != os.path.normpath(target)]
+    return result
 
 
 # ----- import -----

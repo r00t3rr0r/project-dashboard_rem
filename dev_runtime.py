@@ -134,6 +134,12 @@ class _Runtime(object):
         self.reset_setup = reset_setup
         self.testdata = testdata
         self.testdata_result = None
+        # Databases the running app was seen using: {relative file or host:port: last seen}.
+        self.db_files = {}
+        self.db_remotes = {}
+        self.db_checked_at = ''
+        self.db_log = ''
+        self.db_log_offset = 0
         # none (nothing to prepare) | running | done | skipped (unchanged, already prepared) | failed
         self.setup_state = 'none'
         self.setup_ms = None
@@ -167,11 +173,30 @@ class _Runtime(object):
             phase = 'responding' if self.state == 'starting' and self.port_open else self.state
             return {'ok': True, 'state': self.state, 'phase': phase, 'setupState': self.setup_state, 'setupMs': self.setup_ms,
                     'envFile': self.env_file, 'envKeys': sorted(self.env), 'setupCommand': self.setup_command,
-                    'setupScript': bool(self.setup_script), 'testdata': self.testdata_result,
+                    'setupScript': bool(self.setup_script), 'testdata': self.testdata_result, 'db': self.db_state(),
                     'testdataSets': len((self.testdata or {}).get('datasets') or []), 'port': self.port, 'baseUrl': 'http://127.0.0.1:' + str(self.port),
                     'startCommand': self.start_command, 'installCommand': self.install_command, 'readyPath': self.ready_path,
                     'startedAt': self.started_at, 'readyAt': self.ready_at, 'readyStatus': self.ready_status, 'readyMs': self.ready_ms,
                     'exitCode': self.exit_code, 'error': self.error, 'logSeq': self.log_seq}
+
+    def db_state(self):
+        """Which database the running app uses compared to the configured test database."""
+        config = (self.testdata or {}).get('config') or {}
+        target = config.get('target') or ''
+        files = sorted(self.db_files)
+        remotes = sorted(self.db_remotes)
+        outside = [item for item in files if os.path.isabs(item)]
+        if outside:
+            verdict = 'outside'
+        elif target and config.get('engine', 'sqlite') == 'sqlite':
+            verdict = 'connected' if target in files else 'other' if files else 'unconfirmed'
+        elif remotes:
+            verdict = 'remote' if any(not _loopback(item) for item in remotes) else 'connected'
+        else:
+            verdict = 'connected' if files else 'none'
+        return {'target': target, 'engine': config.get('engine', 'sqlite'), 'files': files, 'remotes': remotes,
+                'systems': sorted({system for system in (dev_testdata.PORT_SYSTEMS.get(_remote_port(item)) for item in remotes) if system}),
+                'outside': outside, 'verdict': verdict, 'checkedAt': self.db_checked_at}
 
     def snapshot(self, since=0):
         data = self.brief()
@@ -299,6 +324,263 @@ def _release_port(runtime):
                     + ') – der abgelöste Prozess wird beendet.', 'system')
     survivors = _terminate(owners, grace=3)
     return _wait_port_free(runtime.port, 2), survivors
+
+
+def _loopback(endpoint):
+    host = endpoint.rsplit(':', 1)[0].strip('[]')
+    return host in ('127.0.0.1', 'localhost', '::1') or host.startswith('127.')
+
+
+def _remote_port(endpoint):
+    try:
+        return int(endpoint.rsplit(':', 1)[1])
+    except (IndexError, ValueError):
+        return None
+
+
+_DB_FILE = re.compile(r'\.(?:sqlite3?|db3?)(?:-wal|-journal|-shm)?$', re.IGNORECASE)
+# Temporary copies and backups an app writes next to its database are not the database it works with.
+_DB_NOISE = re.compile(r'\.tmp$|[._-]backup[._-]|[._-]bak$', re.IGNORECASE)
+
+
+def _open_files_proc(pids):
+    found = set()
+    for pid in pids:
+        try:
+            for fd in os.listdir('/proc/%d/fd' % pid):
+                try:
+                    found.add(os.readlink('/proc/%d/fd/%s' % (pid, fd)))
+                except OSError:
+                    pass
+        except OSError:
+            continue
+    return found
+
+
+def _lsof(pids, network):
+    if not pids:
+        return []
+    args = ['lsof', '-nP', '-F', 'n', '-a', '-p', ','.join(str(pid) for pid in pids)] + (['-i', 'TCP'] if network else [])
+    try:
+        output = subprocess.run(args, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line[1:] for line in output.splitlines() if line.startswith('n')]
+
+
+# Probes injected into the app process: they report every database file and connection the app opens, so even
+# connections that live only for one request are seen. They never raise and only append to PD_DBWATCH_FILE.
+PY_PROBE = r'''
+import os as _pd_os, sys as _pd_sys
+_pd_out = _pd_os.environ.get('PD_DBWATCH_FILE', '')
+_pd_seen = set()
+_pd_busy = [False]
+
+
+def _pd_record(kind, value):
+    if not _pd_out or _pd_busy[0]:
+        return
+    key = kind + '\t' + str(value)
+    if key in _pd_seen:
+        return
+    _pd_seen.add(key)
+    _pd_busy[0] = True
+    try:
+        with open(_pd_out, 'a', encoding='utf-8') as handle:
+            handle.write(key + '\n')
+    except Exception:
+        pass
+    finally:
+        _pd_busy[0] = False
+
+
+def _pd_hook(event, args):
+    try:
+        if event == 'sqlite3.connect' and args:
+            database = args[0]
+            if isinstance(database, bytes):
+                database = database.decode('utf-8', 'replace')
+            database = str(database)
+            if database and not database.startswith(':memory:') and database != '':
+                if database.startswith('file:'):
+                    database = database[5:].split('?', 1)[0]
+                _pd_record('file', _pd_os.path.abspath(database))
+        elif event == 'socket.connect' and len(args) > 1 and isinstance(args[1], tuple) and len(args[1]) >= 2:
+            _pd_record('tcp', str(args[1][0]) + ':' + str(args[1][1]))
+    except Exception:
+        pass
+
+
+if _pd_out:
+    _pd_sys.addaudithook(_pd_hook)
+    if _pd_sys.version_info < (3, 10):
+        try:
+            import sqlite3 as _pd_sqlite3
+            _pd_connect = _pd_sqlite3.connect
+
+            def _pd_wrapped(database, *args, **kwargs):
+                _pd_hook('sqlite3.connect', (database,))
+                return _pd_connect(database, *args, **kwargs)
+            _pd_sqlite3.connect = _pd_sqlite3.dbapi2.connect = _pd_wrapped
+        except Exception:
+            pass
+'''
+
+NODE_PROBE = r'''
+'use strict';
+const pdFs = require('fs'), pdNet = require('net'), pdPath = require('path'), PdModule = require('module');
+const pdOut = process.env.PD_DBWATCH_FILE || '';
+const pdSeen = new Set();
+function pdRecord(kind, value) {
+  try {
+    const key = kind + '\t' + value;
+    if (!pdOut || pdSeen.has(key)) return;
+    pdSeen.add(key);
+    pdFs.appendFileSync(pdOut, key + '\n');
+  } catch (_err) {}
+}
+function pdFile(file) {
+  try {
+    const name = String(file || '');
+    if (name && name !== ':memory:') pdRecord('file', pdPath.resolve(name.replace(/^file:/, '').split('?')[0]));
+  } catch (_err) {}
+}
+const pdConnect = pdNet.Socket.prototype.connect;
+pdNet.Socket.prototype.connect = function (...args) {
+  try {
+    let options = Array.isArray(args[0]) ? args[0][0] : args[0];
+    if (options && typeof options === 'object' && options.port) pdRecord('tcp', (options.host || 'localhost') + ':' + options.port);
+    else if (typeof options === 'number' || /^\d+$/.test(String(options))) pdRecord('tcp', (typeof args[1] === 'string' ? args[1] : 'localhost') + ':' + options);
+  } catch (_err) {}
+  return pdConnect.apply(this, args);
+};
+function pdWrap(Original) {
+  if (typeof Original !== 'function' || Original.__pdWrapped) return Original;
+  const Wrapped = function (file, ...rest) { pdFile(file); return Reflect.construct(Original, [file, ...rest], new.target || Original); };
+  Wrapped.prototype = Original.prototype;
+  Object.setPrototypeOf(Wrapped, Original);
+  Wrapped.__pdWrapped = true;
+  return Wrapped;
+}
+const pdLoad = PdModule._load;
+PdModule._load = function (request) {
+  const exported = pdLoad.apply(this, arguments);
+  try {
+    if (request === 'better-sqlite3') return pdWrap(exported);
+    if (request === 'sqlite3' && exported && exported.Database) exported.Database = pdWrap(exported.Database);
+    if ((request === 'node:sqlite' || request === 'sqlite') && exported && exported.DatabaseSync) exported.DatabaseSync = pdWrap(exported.DatabaseSync);
+  } catch (_err) {}
+  return exported;
+};
+'''
+
+
+def install_probes(runtime, env):
+    """Adds the database probes to the start environment of the app (not to installation or preparation)."""
+    folder = os.path.join(runtime.path, SCRIPT_DIR, 'probe')
+    os.makedirs(folder, exist_ok=True)
+    exclude_locally(runtime.path, [SCRIPT_DIR + '/'])
+    with open(os.path.join(folder, 'sitecustomize.py'), 'w', encoding='utf-8') as handle:
+        handle.write(PY_PROBE)
+    with open(os.path.join(folder, 'pd-dbwatch.cjs'), 'w', encoding='utf-8') as handle:
+        handle.write(NODE_PROBE)
+    runtime.db_log = os.path.join(runtime.path, SCRIPT_DIR, 'db-access.log')
+    runtime.db_log_offset = 0
+    try:
+        os.unlink(runtime.db_log)
+    except OSError:
+        pass
+    probe_env = dict(env, PD_DBWATCH_FILE=runtime.db_log)
+    probe_env['PYTHONPATH'] = folder + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+    probe_env['NODE_OPTIONS'] = ('--require=' + os.path.join(folder, 'pd-dbwatch.cjs') + ' ' + env.get('NODE_OPTIONS', '')).strip()
+    return probe_env
+
+
+def _db_entry(runtime, path):
+    """Path relative to the working copy; databases outside it keep their absolute path (e.g. production data)."""
+    root = os.path.realpath(runtime.path)
+    real = os.path.realpath(path)
+    return os.path.relpath(real, root).replace(os.sep, '/') if real.startswith(root + os.sep) else real
+
+
+def _read_probe_log(runtime):
+    log_path = getattr(runtime, 'db_log', '')
+    if not log_path:
+        return
+    try:
+        with open(log_path, encoding='utf-8', errors='replace') as handle:
+            handle.seek(runtime.db_log_offset)
+            lines = handle.read().splitlines()
+            runtime.db_log_offset = handle.tell()
+    except OSError:
+        return
+    now = _now()
+    with _lock:
+        for line in lines:
+            kind, _sep, value = line.partition('\t')
+            if kind == 'file' and value and not _DB_NOISE.search(value):
+                runtime.db_files[re.sub(r'-(?:wal|journal|shm)$', '', _db_entry(runtime, value))] = now
+            elif kind == 'tcp' and value and _remote_port(value) in dev_testdata.PORT_SYSTEMS:
+                runtime.db_remotes[value] = now
+
+
+def sample_db(runtime):
+    """Records database files and TCP connections the app's processes currently hold open."""
+    process = runtime.process
+    if not process or process.poll() is not None:
+        return
+    _read_probe_log(runtime)
+    pids = _tree({process.pid})
+    files = _open_files_proc(pids) if os.path.isdir('/proc/self/fd') else set(_lsof(pids, False))
+    now = _now()
+    with _lock:
+        for name in files:
+            if _DB_FILE.search(name) and not _DB_NOISE.search(name):
+                runtime.db_files[re.sub(r'-(?:wal|journal|shm)$', '', _db_entry(runtime, name))] = now
+        runtime.db_checked_at = now
+    for name in _lsof(pids, True):
+        if '->' in name:
+            remote = name.split('->', 1)[1].split()[0]
+            if _remote_port(remote) in dev_testdata.PORT_SYSTEMS:
+                with _lock:
+                    runtime.db_remotes[remote] = now
+
+
+def _watch_db(runtime):
+    """Samples often right after the start (pages and logins open the database), then less often."""
+    started = time.monotonic()
+    while not runtime.stopping and runtime.state == 'running':
+        sample_db(runtime)
+        time.sleep(0.5 if time.monotonic() - started < 120 else 3.0)
+
+
+def probe_db(session_id, duration=3.0):
+    """Samples densely while requests reach the app, so short-lived database connections are noticed."""
+    with _lock:
+        runtime = _runtimes.get(session_id)
+    if not runtime or runtime.state != 'running':
+        raise RuntimeError_('Der Prüfserver läuft nicht.', status=409)
+    deadline = time.monotonic() + duration
+
+    def traffic():
+        while time.monotonic() < deadline:
+            try:
+                _probe(runtime.port, runtime.ready_path, timeout=2)
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(0.3)
+    threading.Thread(target=traffic, daemon=True).start()
+    while time.monotonic() < deadline:
+        sample_db(runtime)
+        time.sleep(0.1)
+    sample_db(runtime)
+    return runtime.db_state()
+
+
+def env_overrides(session_id):
+    with _lock:
+        runtime = _runtimes.get(session_id)
+    return dict(runtime.env) if runtime else {}
 
 
 def _probe(port, path, timeout=3):
@@ -501,7 +783,7 @@ def _prepare(runtime, env, baseline):
     script_commands = [command for command in script_commands if command != runtime.setup_command]
     full = dev_testdata.has_full_database(runtime.testdata)
     commands = ([runtime.setup_command] if runtime.setup_command and not full else []) + script_commands
-    if not commands and not runtime.testdata and not runtime.setup_command:
+    if not commands and not (runtime.testdata or {}).get('datasets') and not runtime.setup_command:
         return True
     if not runtime.reset_setup and _setup_done(runtime):
         with _lock:
@@ -646,7 +928,12 @@ def _boot(runtime):
     with _lock:
         runtime.state = 'starting'
     runtime.log('$ ' + runtime.start_command + '   (PORT=' + str(runtime.port) + ')', 'system')
-    process = _spawn(runtime, runtime.start_command, env)
+    try:
+        start_env = install_probes(runtime, env)
+    except OSError as exc:
+        start_env = env
+        runtime.log('Datenbank-Sonde konnte nicht eingerichtet werden: ' + str(exc), 'system')
+    process = _spawn(runtime, runtime.start_command, start_env)
     if not process:
         return
     threading.Thread(target=_pump, args=(runtime, process.stdout, 'app'), daemon=True).start()
@@ -688,6 +975,7 @@ def _boot(runtime):
                     + ' nach ' + '{:.1f}'.format(runtime.ready_ms / 1000.0) + ' s).', 'system')
         _protect_generated(runtime, baseline)
         threading.Thread(target=_watch_exit, args=(runtime,), daemon=True).start()
+        threading.Thread(target=_watch_db, args=(runtime,), daemon=True).start()
         return
     _protect_generated(runtime, baseline)
     if not runtime.stopping:

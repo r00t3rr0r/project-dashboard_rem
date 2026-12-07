@@ -3403,7 +3403,8 @@ async function ensureTestEnvironment(session,force){
   var proposal=null;
   try{
     var context=await testEnvContext(session);
-    var answer=await aiJson(session,'Testumgebung',buildTestEnvPrompt(session,context.files,context.snippets),{maxTokens:4000});
+    var answer=await aiJson(session,'Testumgebung',buildTestEnvPrompt(session,context.files,context.snippets)+context.db
+      +(context.db?'\nNutze diese Testdatenbank (Tabellen und Spalten wie oben); setupCommand nur, wenn Schema oder Daten fehlen.':''),{maxTokens:4000});
     proposal=await validateTestEnv(session,normalizeTestEnv(answer.data));
     te.source='KI';
   }catch(error){
@@ -3421,7 +3422,7 @@ async function testEnvContext(session){
   var files=tree.filter(function(path){return TESTENV_FILE_RE.test(path)&&!/node_modules\//.test(path);})
     .sort(function(a,b){return (/README/i.test(a)?1:0)-(/README/i.test(b)?1:0);}).slice(0,10);
   var budget=Math.floor((Number(session.settings.contextChars)||60000)*0.2);
-  var result={files:files.length?await readFilesBlock(session,files,budget):'',snippets:''};
+  var result={files:files.length?await readFilesBlock(session,files,budget):'',snippets:'',db:await testDbContext(session,true)};
   try{
     // Password storage and the login handler first: test logins only work in exactly that format.
     var auth=(await api('POST','/api/dev/search',{sessionId:session.id,terms:AUTH_TERMS,maxBytes:9000})).snippets||[];
@@ -3456,7 +3457,7 @@ async function repairTestEnv(session,error,details){
     var failure='\n## Fehlgeschlagene Vorbereitung – korrigieren\nDie bisherige Konfiguration ist beim Ausführen fehlgeschlagen. Finde die Ursache in der Ausgabe und liefere eine korrigierte, vollständige Konfiguration (gleiches JSON-Format). Behalte funktionierende Teile bei; nutze vorhandene Projekt-Skripte nur, wenn sie wirklich fehlerfrei laufen.\n'
       +'### Bisherige Konfiguration\n'+clip(before,12000)+'\n### Fehler\n'+clip(error.message||String(error),600)+'\n### Ausgabe (letzte Zeilen)\n'+clip(setupLogTail(session,80),6000)
       +(details?'\n### Ergebnis der Login-Prüfung\n'+clip(details,4000):'');
-    var answer=await aiJson(session,'Testumgebung-Korrektur',buildTestEnvPrompt(session,context.files,context.snippets)+failure,{maxTokens:5000});
+    var answer=await aiJson(session,'Testumgebung-Korrektur',buildTestEnvPrompt(session,context.files,context.snippets)+context.db+failure,{maxTokens:5000});
     var proposal=await validateTestEnv(session,normalizeTestEnv(answer.data));
     if(!proposal.setupCommand&&!proposal.setupScript&&!proposal.accounts.length)return false;
     v.testEnv.source='KI-Korrektur';
@@ -3621,6 +3622,22 @@ function buildGeneratorPrompt(session,data,snippets,request,size){
   ].filter(function(line){return line!=='';}).join('\n');
 }
 
+// Current database (connection, tables, columns, example rows) for prompts; always read fresh from the instance.
+async function testDbContext(session,samples){
+  try{
+    var data=await api('GET','/api/dev/testdata?sessionId='+encodeURIComponent(session.id)+(samples?'&samples=1':''));
+    testdataState(session).data=data;
+    var config=data.config||{};
+    if(!config.target&&config.engine!=='command'&&!(data.datasets||[]).length)return '';
+    var connection=data.connection||{};
+    var full=(data.datasets||[]).some(function(item){return (item.kind==='sqlite'||item.kind==='sql')&&item.mode==='replace';});
+    return '\n## Testdatenbank der Prüfinstanz (aktueller Stand)\n'
+      +(config.engine==='command'?'Externe Datenbank, befüllt per Import-Befehl.'+((connection.urls||[]).length?' Verbindung: '+connection.urls.map(function(url){return url.system+' '+url.host+':'+url.port+'/'+url.database;}).join(', '):''):'SQLite-Datei '+config.target+(full?' (vollständige Datenbank importiert – sie ist die Grundlage, nicht die Seeds)':''))
+      +'\n'+schemaText(data.schema,samples?6000:3500)
+      +(data.samples?'\nBeispielzeilen:\n'+clip(data.samples,samples?5000:2000):'');
+  }catch(error){if(isAbort(error))throw error;return '';}
+}
+
 async function modelSnippets(session){
   try{
     return snippetsBlock(((await api('POST','/api/dev/search',{sessionId:session.id,terms:MODEL_TERMS,maxBytes:10000})).snippets||[]).slice(0,10));
@@ -3699,6 +3716,44 @@ async function viewTestData(session,id){
   render();
 }
 
+async function probeTestDb(session,quiet){
+  var state=testdataState(session);
+  try{
+    var result=await api('GET','/api/dev/testdata/probe?sessionId='+encodeURIComponent(session.id));
+    var v=ensureVerification(session);
+    if(v.runtimeState)v.runtimeState.db=result.db;
+    state.probedAt=Date.now();
+    var verdict=dbCheckState(v.runtimeState||{},v.testEnv,{config:state.data&&state.data.config,probed:true});
+    if(!quiet||verdict[0]!=='ok')log(session,verdict[0]==='ok'?'success':verdict[0]==='error'?'error':'warn','Testdatenbank','Verbindung des Prüfservers: '+verdict[1]);
+    await loadTestData(session);
+  }catch(error){if(!quiet)toast('Verbindung prüfen: '+error.message,true);}
+  updateLiveChecks(session);render();
+}
+
+function connectionHtml(session,data){
+  var connection=data.connection;
+  if(!connection)return '';
+  var rt=session.verification.runtimeState||{},db=rt.state==='running'?rt.db||connection.observed:null;
+  var verdict=dbCheckState(rt,session.verification.testEnv,{config:data.config,probed:!!testdataState(session).probedAt});
+  var system=connection.engine==='command'?(connection.urls[0]?connection.urls[0].system:'Andere Datenbank'):'SQLite';
+  var rows=[];
+  rows.push(['Datenbanksystem',esc(system)]);
+  rows.push(['Testdatenbank',connection.engine==='command'?'Import-Befehl: <code>'+esc(data.config.command||'–')+'</code>'
+    :connection.target?'<code>'+esc(connection.target)+'</code> '+(connection.exists?'('+formatBytes(connection.size)+')':'<em>noch nicht angelegt</em>'):'<em>nicht festgelegt</em>']);
+  connection.urls.forEach(function(url){
+    rows.push([esc(url.key)+' <small>('+esc(url.source)+')</small>',esc(url.system)+(url.file?' · <code>'+esc(url.file)+'</code>':' · '+esc(url.host)+':'+esc(url.port)+(url.database?' / '+esc(url.database):''))]);
+  });
+  if(connection.references&&connection.references.length)rows.push(['Im Code',connection.references.slice(0,3).map(function(ref){return '<code title="'+esc(ref.text)+'">'+esc(ref.path)+':'+ref.line+'</code>';}).join(', ')]);
+  if(db)rows.push(['Beobachtet',(db.files.length||db.remotes.length)?(db.files.concat(db.remotes)).map(function(item){return '<code>'+esc(item)+'</code>';}).join(', ')+(db.systems&&db.systems.length?' ('+esc(db.systems.join(', '))+')':''):'<em>noch kein Zugriff</em>']);
+  var adopt=db&&db.verdict==='other'&&db.files.length===1&&db.files[0].charAt(0)!=='/'?'<button type="button" class="btn btn-secondary" data-ds-action="testdata-adopt" data-target="'+esc(db.files[0])+'">'+icon('swap_horiz')+'„'+esc(db.files[0])+'“ als Testdatenbank verwenden</button>':'';
+  var mismatch=(connection.urlMismatch||[]).length?'<p class="ds-kp-warn">'+icon('warning')+'Die Anwendung ist per '+esc(connection.urlMismatch.map(function(url){return url.key+' auf '+url.file;}).join(', '))+' konfiguriert, die Testdatenbank ist '+esc(connection.target)+'.</p>':'';
+  return '<div class="ds-dbconn is-'+verdict[0]+'"><div class="ds-dbconn-head">'+icon(verdict[0]==='ok'?'link':verdict[0]==='error'?'link_off':'help')
+    +'<strong>Verbindung des Prüfservers</strong><span>'+esc(verdict[1])+'</span>'
+    +'<button type="button" class="btn btn-secondary" data-ds-action="testdata-probe"'+(rt.state==='running'?'':' disabled title="Erst den Prüfserver starten"')+'>'+icon('network_check')+'Verbindung prüfen</button></div>'
+    +'<dl class="ds-dbconn-list">'+rows.map(function(row){return '<dt>'+row[0]+'</dt><dd>'+row[1]+'</dd>';}).join('')+'</dl>'
+    +mismatch+(adopt?'<div class="ds-actions-inline">'+adopt+'</div>':'')+'</div>';
+}
+
 function completenessHtml(result){
   var complete=result&&result.complete;
   if(!complete)return '';
@@ -3731,6 +3786,7 @@ function renderTestDataCard(session,caps){
     +'<p class="ds-hint">Testdaten für die mit dem Prüfserver verbundene Datenbank – hochladen oder von der KI erzeugen lassen. Eine vollständige Datenbank wird komplett übernommen (Seeds der Vorbereitung entfallen), danach werden Test-Logins und alle übrigen Datensätze ergänzt. Die Testdatenbank wird nie committet.</p>'
     +(state.error?'<p class="ds-error">'+icon('error')+esc(state.error)+'</p>':'')
     +(state.busy?'<p class="ds-kp-state">'+icon('progress_activity','ds-spin')+esc(state.busy)+'</p>':'')
+    +connectionHtml(session,data)
     +completenessHtml(rt.testdata)
     +(rt.testdata&&rt.testdata.counts&&Object.keys(rt.testdata.counts).length?'<p class="ds-testdata">'+icon('task_alt')+'<span>Zuletzt eingespielt: '+esc(Object.keys(rt.testdata.counts).map(function(name){return name+' ('+rt.testdata.counts[name]+')';}).join(', '))+'</span></p>':'')
     +'<div class="ds-field-row ds-testdb-target"><label class="ds-field"><span>Datenbank</span><select data-ds-field="testdata-engine"'+locked+'>'
@@ -3762,7 +3818,7 @@ function renderTestDataCard(session,caps){
         +'<span class="ds-testdb-actions">'+(item.kind!=='sqlite'?'<button type="button" class="ds-icon-btn" data-ds-action="testdata-view" data-id="'+esc(item.id)+'" title="Inhalt anzeigen" aria-label="Inhalt anzeigen">'+icon(state.view[item.id]!==undefined?'visibility_off':'visibility')+'</button>':'')
         +'<button type="button" class="ds-icon-btn" data-ds-action="testdata-remove" data-id="'+esc(item.id)+'" title="Entfernen" aria-label="Entfernen"'+locked+'>'+icon('delete')+'</button></span></li>';
     }).join('')+'</ol>':'<p class="ds-empty-note">'+icon('info')+'Noch keine Testdaten – Datei hochladen oder Generator erstellen.</p>')
-    +(schema.exists&&schema.tables.length?'<details class="ds-diff-wrap" data-ds-keep="testdb-schema"><summary>'+icon('schema')+'Aktueller Inhalt der Testdatenbank ('+schema.tables.length+' Tabellen, '+formatBytes(schema.size||0)+')</summary>'
+    +(schema.exists&&schema.tables.length?'<details class="ds-diff-wrap" data-ds-keep="testdb-schema"><summary>'+icon('schema')+'Aktueller Inhalt der Testdatenbank ('+schema.tables.length+' Tabellen, '+formatBytes(schema.size||0)+(schema.checkedAt?', Stand '+esc(formatTime(schema.checkedAt)):'')+')</summary>'
       +'<table class="ds-accounts ds-testdb-schema"><thead><tr><th>Tabelle</th><th>Zeilen</th><th>Spalten</th></tr></thead><tbody>'+schema.tables.map(function(table){
         return '<tr><td><code>'+esc(table.name)+'</code></td><td>'+table.rows.toLocaleString('de-DE')+'</td><td><small>'+esc(table.columns.map(function(column){return column.name;}).join(', '))
           +(table.foreignKeys.length?' · FK: '+table.foreignKeys.map(function(key){return key.column+'→'+key.table;}).join(', '):'')+'</small></td></tr>';
@@ -4026,7 +4082,8 @@ async function copilotVerifyRound(session,round,runtime){
   setVerifyPhase(session,round,'agent','active','Copilot prüft aktiv …');
   var before=await api('POST','/api/dev/diff',{sessionId:session.id});
   try{
-    job=await runCopilotTurn(session,null,label,buildCopilotVerifyPrompt(session,round,runtime),false,{mode:'verify',role:'verify',feedId:'verify-'+round.id,
+    var dbContext=await testDbContext(session,false);
+    job=await runCopilotTurn(session,null,label,buildCopilotVerifyPrompt(session,round,runtime)+dbContext,false,{mode:'verify',role:'verify',feedId:'verify-'+round.id,
       onPoll:async function(snapshot,tools){
         setVerifyPhase(session,round,'agent','active','Copilot prüft · '+tools+' Aktionen'+(snapshot.intent?' · '+snapshot.intent:''));
         // Requests of the agent go straight to the server port; polling keeps the isolated server from idling out.
@@ -4118,7 +4175,7 @@ function sleep(ms){return new Promise(function(resolve){setTimeout(resolve,ms);}
 function runtimeStateOf(state){
   return {state:state.state,phase:state.phase||state.state,port:state.port,error:state.error||'',exitCode:state.exitCode,
     setupState:state.setupState||'',setupMs:state.setupMs===undefined?null:state.setupMs,envFile:state.envFile||'',
-    testdata:state.testdata||null,testdataSets:state.testdataSets||0,
+    testdata:state.testdata||null,testdataSets:state.testdataSets||0,db:state.db||null,
     readyStatus:state.readyStatus===undefined?null:state.readyStatus,readyMs:state.readyMs===undefined?null:state.readyMs,readyPath:state.readyPath||''};
 }
 
@@ -4133,7 +4190,10 @@ function takeRuntimeSnapshot(session,state,quiet){
   });
   if(v.runtimeLogs.length>300)v.runtimeLogs.splice(0,v.runtimeLogs.length-300);
   v.runtimeLogSeq=state.logSeq||v.runtimeLogSeq||0;
+  var wasRunning=v.runtimeState&&v.runtimeState.state==='running'&&v.runtimeState.port===state.port;
   v.runtimeState=runtimeStateOf(state);
+  // A fresh instance has just imported its test data: tables and rows shown and used in prompts must match it.
+  if(state.state==='running'&&!wasRunning&&typeof document!=='undefined')loadTestData(session);
 }
 
 async function pollRuntime(session,until){
@@ -4357,7 +4417,8 @@ async function runVerificationRound(session){
     setVerifyPhase(session,round,'plan','active','KI erstellt den Prüfplan …');
     var testPlan;
     try{
-      var plan=await aiJson(session,'Prüfplan',buildTestPlanPrompt(session,codeText,manifestText),{maxTokens:5000,salvage:function(data){
+      var dbContext=await testDbContext(session,false);
+      var plan=await aiJson(session,'Prüfplan',buildTestPlanPrompt(session,codeText,manifestText)+dbContext,{maxTokens:5000,salvage:function(data){
         var partial=normalizeTestPlan(data,scenarioName(session));return partial.tests.length>0||!!partial.browser;
       }});
       testPlan=normalizeTestPlan(plan.data,scenarioName(session));
@@ -5939,6 +6000,7 @@ var LIVE_CHECK_STEPS=[
   {id:'data',icon:'badge',title:'Testdaten & Zugänge'},
   {id:'server',icon:'dns',title:'Prüfserver gestartet'},
   {id:'respond',icon:'sync_alt',title:'Prüfserver antwortet'},
+  {id:'db',icon:'database',title:'Testdatenbank verbunden'},
   {id:'browser',icon:'travel_explore',title:'Live-Browser verbunden'},
   {id:'page',icon:'web',title:'Seite geladen'},
   {id:'frame',icon:'live_tv',title:'Live-Bild übertragen'}
@@ -5988,6 +6050,8 @@ function liveCheckSteps(input){
   }else if(phase==='responding')result.respond=['active','Port offen – warte auf die erste Antwort. Entwicklungsserver brauchen beim ersten Aufruf oft etwas länger …'];
   else result.respond=['pending','–'];
 
+  result.db=dbCheckState(rt,te,input.testdb);
+
   var status=live?live.status:'idle';
   if(status==='running')result.browser=live.connectionLost?['error','Verbindung zum Dashboard-Server unterbrochen – neuer Versuch läuft …']:['ok','Chromium auf dem Server ist verbunden.'];
   else if(status==='starting'||(check.step==='browser'&&status!=='failed'))result.browser=['active','Chromium wird gestartet …'];
@@ -6017,7 +6081,33 @@ function liveCheckSteps(input){
 function liveCheckInput(session){
   var v=ensureVerification(session);
   var controller=liveControllers[session.id];
-  return {runtime:v.runtime,rt:v.runtimeState,check:liveChecks[session.id],live:controller?controller.info():null,testEnv:v.testEnv};
+  var td=ui.testdata[session.id];
+  return {runtime:v.runtime,rt:v.runtimeState,check:liveChecks[session.id],live:controller?controller.info():null,testEnv:v.testEnv,
+    testdb:td&&td.data?{config:td.data.config,connection:td.data.connection,probed:td.probedAt}:null};
+}
+
+function dbLabel(db){
+  if(!db)return '';
+  if(db.remotes&&db.remotes.length)return db.remotes.map(function(remote){return remote+(db.systems&&db.systems.length?'':'');}).join(', ')+(db.systems&&db.systems.length?' ('+db.systems.join(', ')+')':'');
+  return (db.files||[]).join(', ');
+}
+
+// Whether the running instance really uses the test database (files/connections seen by the probe in the app).
+function dbCheckState(rt,te,testdb){
+  var phase=rt.phase||rt.state;
+  if(phase!=='running')return ['pending',phase==='responding'||phase==='starting'?'Wird geprüft, sobald der Prüfserver läuft …':'–'];
+  var db=rt.db||{},target=db.target||(testdb&&testdb.config&&testdb.config.target)||'';
+  var loginsOk=te&&te.verified&&te.verified.results.length&&te.verified.results.every(function(item){return item.ok;});
+  if(db.verdict==='outside')return ['error','Nutzt eine Datenbank außerhalb der Arbeitskopie: '+db.outside.join(', ')+' – mögliche Produktivdaten! Pfad bzw. DATABASE_URL auf die Testdatenbank setzen.'];
+  if(db.verdict==='other')return ['error','Nutzt '+db.files.join(', ')+' statt der Testdatenbank '+target+' – Testdaten werden nicht gesehen.'];
+  if(db.verdict==='remote')return ['warn','Verbunden mit '+dbLabel(db)+' – entfernte Datenbank, keine isolierte Testdatenbank.'];
+  if(db.verdict==='connected')return ['ok','Nutzt '+(db.remotes&&db.remotes.length?dbLabel(db):(db.files||[]).join(', ')+' (SQLite)')+(target&&db.files.indexOf(target)!==-1?' = Testdatenbank':'')];
+  if(db.verdict==='unconfirmed'){
+    if(loginsOk)return ['ok','Test-Logins funktionieren – die Instanz liest die Testdatenbank '+target+'.'];
+    return testdb&&testdb.probed?['warn','Kein Zugriff auf '+target+' beobachtet – nutzt die Anwendung eine andere Datenbank oder erst nach Anmeldung?']
+      :['active','Warte auf den ersten Datenbankzugriff der Anwendung …'];
+  }
+  return ['ok','Keine Testdatenbank festgelegt und kein Datenbankzugriff beobachtet.'];
 }
 
 function renderLiveChecks(session){
@@ -6197,6 +6287,7 @@ async function openLiveVerification(session){
     else if(result.pageStatus>=400)log(session,'warn','Live-Prüfung','Live-Browser verbunden, der Prüfserver antwortet auf '+path+' aber mit HTTP '+result.pageStatus+'.');
     else log(session,'success','Live-Prüfung','Alle Schritte erfolgreich: Live-Browser verbunden, '+(result.url||path)+' geladen'+(result.pageStatus?' (HTTP '+result.pageStatus+(result.loadMs?' in '+seconds(result.loadMs):'')+')':'')+', Live-Bild wird übertragen.');
     check.step='';check.doneAt=Date.now();
+    probeTestDb(session,true);
   }catch(error){
     if(!check.failed&&!isAbort(error))check.failed=check.step;
     check.error=isAbort(error)?'':error.message;check.step='';
@@ -6828,6 +6919,13 @@ function handleAction(action,target){
       return;
     }
     case 'testdata-refresh':loadTestData(session);return;
+    case 'testdata-probe':probeTestDb(session);return;
+    case 'testdata-adopt':
+      saveTestDataConfig(session,{target:target.getAttribute('data-target')}).then(function(){
+        log(session,'info','Testdatenbank','Testdatenbank auf „'+target.getAttribute('data-target')+'“ umgestellt – die Datei, die die Anwendung tatsächlich nutzt.');
+        return importTestDataSoon(session);
+      });
+      return;
     case 'testdata-generate':generateTestData(session);return;
     case 'testdata-import':if(!isRunning(session))importTestDataSoon(session);return;
     case 'testdata-view':viewTestData(session,target.getAttribute('data-id'));return;
@@ -7143,7 +7241,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,copilotFeed:copilotFeed,editStreamFeed:editStreamFeed,liveFeedItems:liveFeedItems,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderRoundPanel:renderRoundPanel,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,liveCheckSteps:liveCheckSteps,generateTestData:generateTestData,buildGeneratorPrompt:buildGeneratorPrompt,renderTestDataCard:renderTestDataCard,testdataState:testdataState,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,copilotFeed:copilotFeed,editStreamFeed:editStreamFeed,liveFeedItems:liveFeedItems,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderRoundPanel:renderRoundPanel,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,liveCheckSteps:liveCheckSteps,testDbContext:testDbContext,generateTestData:generateTestData,buildGeneratorPrompt:buildGeneratorPrompt,renderTestDataCard:renderTestDataCard,testdataState:testdataState,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

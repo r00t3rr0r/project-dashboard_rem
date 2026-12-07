@@ -1405,3 +1405,21 @@ test('the AI test data generator sees schema and samples, is tried on a copy, re
   assert.equal(v.testEnv.resetNext,true,'imported with the next preparation');
   assert.ok(session.log.some(entry=>/Generator „projekte“ erstellt und erprobt/.test(entry.msg)));
 });
+
+test('the check step tells whether the instance uses the test database and the test plan sees its current tables',async()=>{
+  const {api}=load();
+  const check=(db,extra={})=>Object.fromEntries(api.liveCheckSteps(Object.assign({runtime:{startCommand:'npm start'},rt:{state:'running',phase:'running',port:4700,db},check:{},live:null,testEnv:{accounts:[]}},extra)).map(step=>[step.id,step.state+': '+step.detail])).db;
+  assert.match(check({target:'data/app.sqlite',files:['data/app.sqlite'],remotes:[],verdict:'connected'}),/^ok: Nutzt data\/app\.sqlite \(SQLite\) = Testdatenbank/);
+  assert.match(check({target:'data/app.sqlite',files:['data/other.sqlite'],remotes:[],verdict:'other'}),/^error: Nutzt data\/other\.sqlite statt der Testdatenbank data\/app\.sqlite/);
+  assert.match(check({target:'data/app.sqlite',files:['/opt/app/data/prod.sqlite'],outside:['/opt/app/data/prod.sqlite'],remotes:[],verdict:'outside'}),/^error: .*außerhalb der Arbeitskopie: \/opt\/app\/data\/prod\.sqlite – mögliche Produktivdaten/);
+  assert.match(check({target:'',files:[],remotes:['10.0.0.5:5432'],systems:['PostgreSQL'],verdict:'remote'}),/^warn: Verbunden mit 10\.0\.0\.5:5432 \(PostgreSQL\)/);
+  assert.match(check({target:'data/app.sqlite',files:[],remotes:[],verdict:'unconfirmed'},{testEnv:{accounts:[{}],verified:{results:[{ok:true}]}}}),/^ok: Test-Logins funktionieren/);
+  assert.match(check({target:'data/app.sqlite',files:[],remotes:[],verdict:'unconfirmed'},{testdb:{config:{target:'data/app.sqlite'},probed:Date.now()}}),/^warn: Kein Zugriff auf data\/app\.sqlite beobachtet/);
+
+  const fetch=async(url)=>({ok:true,status:200,json:async()=>url.startsWith('/api/dev/testdata?')?{ok:true,config:{target:'data/app.sqlite',engine:'sqlite'},datasets:[{kind:'sqlite',mode:'replace'}],
+    schema:{exists:true,tables:[{name:'orders',rows:120,columns:[{name:'id',type:'INTEGER',pk:true},{name:'customer_id',type:'INTEGER'}],foreignKeys:[{column:'customer_id',table:'customers',to:'id'}]}]},connection:{}}:{ok:true}});
+  const loaded=load({fetch});
+  const session=loaded.api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  const text=await loaded.api.testDbContext(session,false);
+  assert.match(text,/SQLite-Datei data\/app\.sqlite \(vollständige Datenbank importiert[\s\S]*orders \(120 Zeilen\): id INTEGER PK, customer_id INTEGER \| FK: customer_id → customers\.id/);
+});
