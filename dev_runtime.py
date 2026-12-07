@@ -26,6 +26,8 @@ import repo_search
 MAX_RUNTIMES = 3
 IDLE_SECONDS = 30 * 60
 READY_TIMEOUT_SECONDS = 120
+# Once the port accepts connections, the first response may take long (dev servers compile on demand).
+PROBE_TIMEOUT_SECONDS = 30
 INSTALL_TIMEOUT_SECONDS = 900
 MAX_LOG_LINES = 600
 MAX_BODY_CHARS = 30000
@@ -78,6 +80,9 @@ class _Runtime(object):
         self.error = ''
         self.started_at = _now()
         self.ready_at = ''
+        self.port_open = False
+        self.ready_status = None
+        self.ready_ms = None
         self.last_used = time.monotonic()
         self.stopping = False
 
@@ -87,13 +92,21 @@ class _Runtime(object):
             self.log_seq += 1
             self.logs.append({'seq': self.log_seq, 'source': source, 'text': text})
 
-    def snapshot(self, since=0):
+    def brief(self):
+        """State without logs; `phase` tells apart a started process ('starting'), an open port that has not
+        answered yet ('responding') and a server that answered the ready path ('running')."""
         with _lock:
-            logs = [entry for entry in self.logs if entry['seq'] > since]
-            return {'ok': True, 'state': self.state, 'port': self.port, 'baseUrl': 'http://127.0.0.1:' + str(self.port),
+            phase = 'responding' if self.state == 'starting' and self.port_open else self.state
+            return {'ok': True, 'state': self.state, 'phase': phase, 'port': self.port, 'baseUrl': 'http://127.0.0.1:' + str(self.port),
                     'startCommand': self.start_command, 'installCommand': self.install_command, 'readyPath': self.ready_path,
-                    'startedAt': self.started_at, 'readyAt': self.ready_at, 'exitCode': self.exit_code, 'error': self.error,
-                    'logs': logs[-300:], 'logSeq': self.log_seq}
+                    'startedAt': self.started_at, 'readyAt': self.ready_at, 'readyStatus': self.ready_status, 'readyMs': self.ready_ms,
+                    'exitCode': self.exit_code, 'error': self.error, 'logSeq': self.log_seq}
+
+    def snapshot(self, since=0):
+        data = self.brief()
+        with _lock:
+            data['logs'] = [entry for entry in self.logs if entry['seq'] > since][-300:]
+        return data
 
 
 def _pump(runtime, stream, source):
@@ -217,8 +230,8 @@ def _release_port(runtime):
     return _wait_port_free(runtime.port, 2), survivors
 
 
-def _probe(port, path):
-    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+def _probe(port, path, timeout=3):
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
     try:
         connection.request('GET', path or '/')
         return connection.getresponse().status
@@ -305,8 +318,9 @@ def _boot(runtime):
     if not process:
         return
     threading.Thread(target=_pump, args=(runtime, process.stdout, 'app'), daemon=True).start()
-    deadline = time.monotonic() + READY_TIMEOUT_SECONDS
-    while time.monotonic() < deadline and not runtime.stopping:
+    booted = time.monotonic()
+    deadline = booted + READY_TIMEOUT_SECONDS
+    while not runtime.stopping:
         if process.poll() is not None:
             # Services the start command spawned (e.g. a backend next to the frontend) must not outlive it.
             _kill(process, grace=2)
@@ -314,21 +328,42 @@ def _boot(runtime):
                 runtime.state, runtime.exit_code = 'failed', process.returncode
                 runtime.error = 'Der Server hat sich beendet (Exit ' + str(process.returncode) + '), bevor er erreichbar war.'
             return
-        try:
-            status = _probe(runtime.port, runtime.ready_path)
+        # A server that already accepts connections gets extra time for its first (possibly slow) answer.
+        limit = deadline + (PROBE_TIMEOUT_SECONDS if runtime.port_open else 0)
+        if time.monotonic() >= limit:
+            break
+        if not runtime.port_open:
+            if not _port_in_use(runtime.port):
+                time.sleep(0.5)
+                continue
             with _lock:
-                runtime.state, runtime.ready_at = 'running', _now()
-            runtime.log('Erreichbar auf Port ' + str(runtime.port) + ' (HTTP ' + str(status) + ' auf ' + runtime.ready_path + ').', 'system')
-            threading.Thread(target=_watch_exit, args=(runtime,), daemon=True).start()
-            return
-        except OSError:
+                runtime.port_open = True
+            runtime.log('Port ' + str(runtime.port) + ' ist offen – warte auf die erste Antwort auf ' + runtime.ready_path + ' …', 'system')
+        try:
+            status = _probe(runtime.port, runtime.ready_path, timeout=max(1.0, min(PROBE_TIMEOUT_SECONDS, limit - time.monotonic())))
+        except socket.timeout:
+            runtime.log('Noch keine Antwort auf ' + runtime.ready_path + ' nach ' + str(int(time.monotonic() - booted))
+                        + ' s – der Server antwortet langsam, es wird weiter gewartet.', 'system')
+            continue
+        except (OSError, http.client.HTTPException):
             time.sleep(0.5)
+            continue
+        with _lock:
+            runtime.state, runtime.ready_at = 'running', _now()
+            runtime.ready_status, runtime.ready_ms = status, int((time.monotonic() - booted) * 1000)
+        runtime.log('Erreichbar auf Port ' + str(runtime.port) + ' (HTTP ' + str(status) + ' auf ' + runtime.ready_path
+                    + ' nach ' + '{:.1f}'.format(runtime.ready_ms / 1000.0) + ' s).', 'system')
+        threading.Thread(target=_watch_exit, args=(runtime,), daemon=True).start()
+        return
     if not runtime.stopping:
         _kill(process)
         with _lock:
             runtime.state = 'failed'
-            runtime.error = ('Der Server war nach ' + str(READY_TIMEOUT_SECONDS) + ' s nicht auf Port ' + str(runtime.port)
-                             + ' erreichbar. Lauscht er auf $PORT und 127.0.0.1?')
+            runtime.error = (('Der Server hat auf Port ' + str(runtime.port) + ' nicht innerhalb von '
+                              + str(READY_TIMEOUT_SECONDS + PROBE_TIMEOUT_SECONDS) + ' s auf ' + runtime.ready_path + ' geantwortet.')
+                             if runtime.port_open else
+                             ('Der Server war nach ' + str(READY_TIMEOUT_SECONDS) + ' s nicht auf Port ' + str(runtime.port)
+                              + ' erreichbar. Lauscht er auf $PORT und 127.0.0.1?'))
 
 
 def _watch_exit(runtime):
@@ -386,8 +421,14 @@ def status(session_id, since=0):
     with _lock:
         runtime = _runtimes.get(session_id)
     if not runtime:
-        return {'ok': True, 'state': 'stopped', 'logs': [], 'logSeq': 0}
+        return {'ok': True, 'state': 'stopped', 'phase': 'stopped', 'logs': [], 'logSeq': 0}
     return runtime.snapshot(since)
+
+
+def brief(session_id):
+    with _lock:
+        runtime = _runtimes.get(session_id)
+    return runtime.brief() if runtime else {'ok': True, 'state': 'stopped', 'phase': 'stopped', 'logSeq': 0}
 
 
 def base_url(session_id):
@@ -399,7 +440,7 @@ def base_url(session_id):
         return 'http://127.0.0.1:' + str(runtime.port)
 
 
-def request(session_id, method, path, headers=None, body=None, timeout=20):
+def request(session_id, method, path, headers=None, body=None, timeout=45):
     method = str(method or 'GET').upper()
     path = str(path or '/')
     if method not in METHODS:
@@ -420,7 +461,7 @@ def request(session_id, method, path, headers=None, body=None, timeout=20):
         if not any(key.lower() == 'content-type' for key in clean_headers):
             clean_headers['Content-Type'] = 'application/json' if not isinstance(body, str) or body.lstrip()[:1] in '{[' else 'text/plain'
     started = time.monotonic()
-    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=max(1, min(60, int(timeout or 20))))
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=max(1, min(60, int(timeout or 45))))
     try:
         connection.request(method, path, body=payload, headers=clean_headers)
         response = connection.getresponse()

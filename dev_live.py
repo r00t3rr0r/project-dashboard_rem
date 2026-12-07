@@ -25,6 +25,9 @@ from urllib.parse import urlparse
 MAX_SESSIONS = 2
 IDLE_SECONDS = 10 * 60
 COMMAND_TIMEOUT = 15
+# Pages of the isolated app may answer slowly (dev servers compile on the first request).
+NAV_TIMEOUT = 60
+NAV_COMMANDS = ('goto', 'back', 'forward', 'reload')
 MAX_CONSOLE = 500
 MAX_NETWORK = 400
 MAX_BODY_CHARS = 60000
@@ -272,11 +275,17 @@ class _Live(object):
         self.viewport = VIEWPORTS[self.viewport_name]
         self.state = 'starting'
         self.error = ''
+        # launching (Chromium starts) › loading (main document requested) › ready (DOM loaded) | error (load failed)
+        self.phase = 'launching'
+        self.page_status = None
+        self.load_error = ''
+        self.nav_started = None
+        self.load_ms = None
         self.frame = ''
         self.frame_seq = 0
+        self.frame_at = None
         self.url = ''
         self.title = ''
-        self.loading = False
         self.console = []
         self.console_seq = 0
         self.network = []
@@ -342,15 +351,41 @@ class _Live(object):
         with _lock:
             self.frame = params.get('data') or ''
             self.frame_seq += 1
+            self.frame_at = time.monotonic()
         self.pending_ack = params.get('sessionId')
+
+    def navigation_started(self):
+        with _lock:
+            self.phase, self.load_error, self.page_status, self.load_ms = 'loading', '', None, None
+            self.nav_started = time.monotonic()
+
+    def navigation_answered(self, status):
+        with _lock:
+            self.page_status = status
+
+    def navigation_loaded(self):
+        with _lock:
+            if self.phase == 'loading':
+                self.phase = 'ready'
+                self.load_ms = int((time.monotonic() - self.nav_started) * 1000) if self.nav_started else None
+
+    def navigation_failed(self, message):
+        with _lock:
+            self.phase, self.load_error = 'error', str(message)[:400]
+            self.load_ms = int((time.monotonic() - self.nav_started) * 1000) if self.nav_started else None
+        self.add_console('error', 'Seite konnte nicht geladen werden: ' + str(message)[:400])
 
     # ----- state for the HTTP handlers -----
 
     def snapshot(self, since_frame, since_console, since_network):
         with _lock:
             self.last_poll = time.monotonic()
+            now = time.monotonic()
             data = {'ok': True, 'state': self.state, 'error': self.error, 'url': self.url, 'title': self.title,
-                    'loading': self.loading, 'viewport': {'name': self.viewport_name, 'width': self.viewport[0], 'height': self.viewport[1]},
+                    'phase': self.phase, 'loading': self.phase == 'loading', 'pageStatus': self.page_status, 'loadError': self.load_error,
+                    'loadMs': int((now - self.nav_started) * 1000) if self.phase == 'loading' and self.nav_started else self.load_ms,
+                    'frameAgeMs': int((now - self.frame_at) * 1000) if self.frame_at else None, 'navTimeout': NAV_TIMEOUT,
+                    'viewport': {'name': self.viewport_name, 'width': self.viewport[0], 'height': self.viewport[1]},
                     'frameSeq': self.frame_seq, 'consoleSeq': self.console_seq, 'networkSeq': self.network_seq,
                     'console': [dict(item) for item in self.console if item['seq'] > since_console][-200:],
                     'network': [{key: value for key, value in item.items() if key != 'started'}
@@ -401,16 +436,13 @@ def _session_loop(live, browser):
     page.on('requestfinished', live.on_finished)
     page.on('requestfailed', live.on_failed)
     page.on('popup', lambda popup: live.popups.append(popup))
-    page.on('load', lambda _page: setattr(live, 'loading', False))
-    page.on('framenavigated', lambda frame: frame == page.main_frame and setattr(live, 'loading', True))
+    _track_navigation(live, page)
     cdp = context.new_cdp_session(page)
     cdp.on('Page.screencastFrame', live.on_frame)
     _start_screencast(live, cdp)
-    try:
-        page.goto(resolve_url(live.base_url, live.start_path), wait_until='domcontentloaded')
-    except Exception as exc:
-        live.add_console('error', 'Seite konnte nicht geladen werden: ' + str(exc).split('\nCall log:')[0][:400])
     live.state = 'running'
+    # Waits only for the server's answer: the loop keeps streaming frames while the page itself loads.
+    _navigate(live, lambda: page.goto(resolve_url(live.base_url, live.start_path), wait_until='commit', timeout=NAV_TIMEOUT * 1000))
     last_meta = 0
     while not live.stop_requested:
         if live.pending_ack is not None:
@@ -458,6 +490,38 @@ def _session_loop(live, browser):
         page.wait_for_timeout(15 if handled else 30)
 
 
+def _is_main_navigation(page, request):
+    try:
+        return request.is_navigation_request() and request.frame == page.main_frame
+    except Exception:
+        return False
+
+
+def _track_navigation(live, page):
+    """Follows main-document loads, also those the user starts by clicking links or submitting forms."""
+    page.on('request', lambda request: _is_main_navigation(page, request) and live.navigation_started())
+    page.on('response', lambda response: _is_main_navigation(page, response.request) and live.navigation_answered(response.status))
+    page.on('domcontentloaded', lambda _page: live.navigation_loaded())
+    # ERR_ABORTED means another navigation replaced this one (or a download); that is no load error.
+    page.on('requestfailed', lambda request: _is_main_navigation(page, request) and 'ERR_ABORTED' not in str(request.failure or '').upper()
+            and live.navigation_failed(request.failure or 'Netzwerkfehler'))
+
+
+def _navigate(live, action):
+    try:
+        response = action()
+    except Exception as exc:
+        message = str(exc).split('\nCall log:')[0][:400]
+        if 'Timeout' in message:
+            message = 'Keine Antwort des Prüfservers innerhalb von ' + str(NAV_TIMEOUT) + ' s.'
+        if live.phase != 'error':
+            live.navigation_failed(message)
+        return None
+    if response is not None:
+        live.navigation_answered(response.status)
+    return response
+
+
 def _start_screencast(live, cdp):
     cdp.send('Page.startScreencast', {'format': 'jpeg', 'quality': 62, 'maxWidth': live.viewport[0],
                                       'maxHeight': live.viewport[1], 'everyNthFrame': 1})
@@ -498,18 +562,13 @@ def _execute(live, page, cdp, command):
     name, args = command.name, command.args
     if name == 'input':
         return _input(page, args)
-    if name == 'goto':
-        page.goto(resolve_url(live.base_url, args.get('target')), wait_until='domcontentloaded')
-        return {'url': page.url}
-    if name == 'back':
-        page.go_back(wait_until='domcontentloaded')
-        return {'url': page.url}
-    if name == 'forward':
-        page.go_forward(wait_until='domcontentloaded')
-        return {'url': page.url}
-    if name == 'reload':
-        page.reload(wait_until='domcontentloaded')
-        return {'url': page.url}
+    if name in NAV_COMMANDS:
+        target = resolve_url(live.base_url, args.get('target')) if name == 'goto' else ''
+        options = {'wait_until': 'commit', 'timeout': NAV_TIMEOUT * 1000}
+        actions = {'goto': lambda: page.goto(target, **options), 'back': lambda: page.go_back(**options),
+                   'forward': lambda: page.go_forward(**options), 'reload': lambda: page.reload(**options)}
+        _navigate(live, actions[name])
+        return {'url': page.url, 'phase': live.phase, 'pageStatus': live.page_status, 'loadError': live.load_error}
     if name == 'viewport':
         live.viewport_name = args.get('name') if args.get('name') in VIEWPORTS else 'desktop'
         live.viewport = VIEWPORTS[live.viewport_name]
@@ -680,8 +739,9 @@ def command(session_id, name, args=None):
     live = _get(session_id)
     item = _Command(name, args if isinstance(args, dict) else {})
     live.commands.put(item)
-    if not item.event.wait(COMMAND_TIMEOUT + 5):
-        raise LiveError('Der Live-Browser hat nicht rechtzeitig geantwortet.', status=504)
+    if not item.event.wait((NAV_TIMEOUT if name in NAV_COMMANDS else COMMAND_TIMEOUT) + 5):
+        raise LiveError('Der Live-Browser wartet noch auf die Antwort des Prüfservers – bitte gleich erneut versuchen.'
+                        if live.phase == 'loading' else 'Der Live-Browser hat nicht rechtzeitig geantwortet.', status=504)
     if item.error:
         raise LiveError(item.error)
     return dict(item.result or {}, ok=True)

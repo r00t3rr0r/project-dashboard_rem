@@ -12,7 +12,8 @@
 (function(){
 'use strict';
 
-var POLL_ACTIVE_MS=110,POLL_IDLE_MS=1200;
+var POLL_ACTIVE_MS=110,POLL_IDLE_MS=1200,LOST_AFTER_FAILURES=3,SLOW_LOAD_MS=3000;
+var LAYOUT_KEY='devStudioLayout';
 var VIEWPORT_LABELS={desktop:'Desktop 1280×800',laptop:'Laptop 1024×700',tablet:'Tablet 820×1100',mobile:'Smartphone 390×780'};
 var CONSOLE_FILTERS={all:'Alle',error:'Fehler',warning:'Warnungen',log:'Logs & Infos'};
 var NETWORK_TYPES={all:'Alle',fetch:'Fetch/XHR',document:'Dokument',script:'JS',stylesheet:'CSS',image:'Bilder',other:'Andere'};
@@ -20,7 +21,7 @@ var NETWORK_TYPES={all:'Alle',fetch:'Fetch/XHR',document:'Dokument',script:'JS',
 function esc(value){
   return String(value===undefined||value===null?'':value).replace(/[&<>"']/g,function(ch){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch];});
 }
-function icon(name){return '<span class="material-symbols-rounded" aria-hidden="true">'+name+'</span>';}
+function icon(name,extra){return '<span class="material-symbols-rounded'+(extra?' '+extra:'')+'" aria-hidden="true">'+name+'</span>';}
 function button(action,name,label,extra){
   return '<button type="button" class="dl-btn" data-dl="'+action+'" title="'+esc(label)+'" aria-label="'+esc(label)+'"'+(extra||'')+'>'+icon(name)+'</button>';
 }
@@ -41,6 +42,29 @@ function networkKind(type){
   return ['document','script','stylesheet','image'].indexOf(type)!==-1?type:'other';
 }
 
+// Section sizes the user dragged; read once and written only when a drag ends (localStorage is synced to the server).
+function readLayout(){
+  try{var data=JSON.parse(window.localStorage.getItem(LAYOUT_KEY)||'{}');return data&&typeof data==='object'?data:{};}catch(_err){return {};}
+}
+function writeLayout(patch){
+  try{window.localStorage.setItem(LAYOUT_KEY,JSON.stringify(Object.assign(readLayout(),patch)));}catch(_err){}
+}
+
+// Drags a separator; `apply` receives the pointer offset since the drag started, `done` runs once on release.
+function dragSeparator(handle,event,apply,done){
+  event.preventDefault();
+  var startX=event.clientX,startY=event.clientY;
+  handle.classList.add('is-dragging');
+  document.body.classList.add('dl-resizing');
+  function move(moveEvent){apply(moveEvent.clientX-startX,moveEvent.clientY-startY);}
+  function up(){
+    window.removeEventListener('pointermove',move);window.removeEventListener('pointerup',up);window.removeEventListener('pointercancel',up);
+    handle.classList.remove('is-dragging');document.body.classList.remove('dl-resizing');
+    if(done)done();
+  }
+  window.addEventListener('pointermove',move);window.addEventListener('pointerup',up);window.addEventListener('pointercancel',up);
+}
+
 async function request(method,path,body){
   var init={method:method,headers:{'Content-Type':'application/json'},credentials:'same-origin'};
   if(body!==undefined)init.body=JSON.stringify(body);
@@ -56,7 +80,8 @@ function create(options){
   var sessionId=opts.sessionId;
   var state={status:'idle',error:'',url:'',title:'',viewport:{name:'desktop',width:1280,height:800},frameSeq:-1,consoleSeq:0,networkSeq:0,
     console:[],network:[],networkIndex:{},selected:null,inspect:false,tab:'elements',consoleFilter:'all',networkFilter:'',networkType:'all',
-    networkSelected:null,networkDetail:null,storage:null,history:[],historyIndex:-1,markOpen:false,busy:'',polling:false,timer:null,destroyed:false};
+    networkSelected:null,networkDetail:null,storage:null,history:[],historyIndex:-1,markOpen:false,busy:'',polling:false,timer:null,destroyed:false,
+    phase:'',pageStatus:null,loadError:'',loadMs:null,navTimeout:60,framesSeen:false,pollFailures:0,runtime:null,waiting:0,lastInfo:''};
   var el=document.createElement('div');
   el.className='dl';
   el.innerHTML=''
@@ -68,10 +93,13 @@ function create(options){
     +'<span class="dl-state" data-dl-ref="state"></span>'
     +button('stop','power_settings_new','Live-Browser beenden')
     +'</div>'
+    +'<div class="dl-loadbar" data-dl-ref="loadbar" hidden></div>'
     +'<div class="dl-body">'
-    +'<div class="dl-screen-wrap"><div class="dl-screen" tabindex="0" data-dl-ref="screen" aria-label="Live-Ansicht der geprüften Anwendung – klicken und tippen wie im Browser">'
+    +'<div class="dl-screen-wrap"><div class="dl-banner" data-dl-ref="banner" role="status" hidden></div>'
+    +'<div class="dl-screen" tabindex="0" data-dl-ref="screen" aria-label="Live-Ansicht der geprüften Anwendung – klicken und tippen wie im Browser">'
     +'<img class="dl-frame" data-dl-ref="frame" alt="" draggable="false" hidden><div class="dl-placeholder" data-dl-ref="placeholder"></div></div>'
     +'<p class="dl-hint">'+icon('mouse')+'Klicken, scrollen und tippen wie im Browser. '+icon('frame_inspect')+' wählt Elemente aus; Esc beendet die Auswahl.</p></div>'
+    +'<div class="dl-split" data-dl-ref="split" role="separator" tabindex="0" aria-label="Größe von Live-Ansicht und Entwicklerwerkzeugen ändern (Pfeiltasten, Doppelklick setzt zurück)" title="Ziehen, um die Größe zu ändern – Doppelklick setzt zurück"></div>'
     +'<div class="dl-devtools"><div class="dl-tabs" role="tablist">'
     +'<button type="button" class="dl-tab" data-dl-tab="elements" role="tab">'+icon('code')+'Elemente</button>'
     +'<button type="button" class="dl-tab" data-dl-tab="console" role="tab">'+icon('terminal')+'Konsole<span class="dl-badge" data-dl-ref="console-badge"></span></button>'
@@ -82,6 +110,44 @@ function create(options){
   function ref(name){return el.querySelector('[data-dl-ref="'+name+'"]');}
   var screen=ref('screen'),frame=ref('frame');
 
+  /* ----- resizable split between live view and devtools ----- */
+
+  var layout=readLayout();
+  function applyLayout(){
+    el.style.setProperty('--dl-tools-w',layout.dlToolsW?layout.dlToolsW+'px':'');
+    el.style.setProperty('--dl-screen-h',layout.dlScreenH?layout.dlScreenH+'px':'');
+  }
+  applyLayout();
+  // Side by side (maximized window) the separator sets the devtools width; stacked it sets the height of the live view.
+  function sideBySide(){
+    var tools=el.querySelector('.dl-devtools'),wrap=el.querySelector('.dl-screen-wrap');
+    return Math.abs(tools.getBoundingClientRect().top-wrap.getBoundingClientRect().top)<24;
+  }
+  function resizeBy(dx,dy,base){
+    var body=el.querySelector('.dl-body').getBoundingClientRect();
+    if(base.side)layout.dlToolsW=Math.round(Math.max(260,Math.min(body.width-427,base.size-dx)));
+    else layout.dlScreenH=Math.round(Math.max(180,Math.min(window.innerHeight*0.9,base.size+dy)));
+    applyLayout();
+  }
+  function splitBase(){
+    var side=sideBySide();
+    return {side:side,size:side?el.querySelector('.dl-devtools').getBoundingClientRect().width:screen.getBoundingClientRect().height};
+  }
+  var split=ref('split');
+  split.addEventListener('pointerdown',function(event){
+    if(event.button!==0)return;
+    var base=splitBase();
+    dragSeparator(split,event,function(dx,dy){resizeBy(dx,dy,base);},function(){writeLayout({dlToolsW:layout.dlToolsW,dlScreenH:layout.dlScreenH});});
+  });
+  split.addEventListener('dblclick',function(){layout.dlToolsW=0;layout.dlScreenH=0;applyLayout();writeLayout({dlToolsW:0,dlScreenH:0});});
+  split.addEventListener('keydown',function(event){
+    var step={ArrowLeft:[-24,0],ArrowRight:[24,0],ArrowUp:[0,-24],ArrowDown:[0,24]}[event.key];
+    if(!step)return;
+    event.preventDefault();event.stopPropagation();
+    resizeBy(step[0],step[1],splitBase());
+    writeLayout({dlToolsW:layout.dlToolsW,dlScreenH:layout.dlScreenH});
+  });
+
   /* ----- polling ----- */
 
   function active(){return state.status==='starting'||state.status==='running';}
@@ -89,29 +155,47 @@ function create(options){
     clearTimeout(state.timer);
     if(state.destroyed||!state.polling)return;
     var visible=el.isConnected&&(typeof document.hidden!=='boolean'||!document.hidden);
-    state.timer=setTimeout(poll,active()&&visible?POLL_ACTIVE_MS:POLL_IDLE_MS);
+    state.timer=setTimeout(poll,(active()&&visible)||state.waiting?POLL_ACTIVE_MS:POLL_IDLE_MS);
   }
   var pollBusy=false;
   async function poll(){
     if(state.destroyed||pollBusy)return;
-    if(!el.isConnected){schedule();return;}
+    // A pending waitReady() keeps polling while the host shows another stage.
+    if(!el.isConnected&&!state.waiting){schedule();return;}
     clearTimeout(state.timer);
     pollBusy=true;
     try{
       var data=await request('GET','/api/dev/live?sessionId='+encodeURIComponent(sessionId)+'&sinceFrame='+state.frameSeq
         +'&sinceConsole='+state.consoleSeq+'&sinceNetwork='+state.networkSeq);
+      state.pollFailures=0;
       apply(data);
     }catch(error){
       if(error.status===401||error.status===403){state.status='failed';state.error=error.message;state.polling=false;}
+      else state.pollFailures++;
     }
     pollBusy=false;
-    if(!active()&&state.status!=='idle')state.polling=false;
+    // Keeps polling through connection losses so the view recovers on its own.
+    if(!active()&&state.status!=='idle'&&!state.pollFailures)state.polling=false;
     renderChrome();
+    notifyInfo();
     schedule();
+  }
+  function connectionLost(){return state.pollFailures>=LOST_AFTER_FAILURES;}
+  function info(){
+    return {status:state.status,error:state.error,phase:state.phase,pageStatus:state.pageStatus,loadError:state.loadError,
+      loadSeconds:state.loadMs===null?null:Math.floor(state.loadMs/1000),loadMs:state.phase==='loading'?null:state.loadMs,navTimeout:state.navTimeout,
+      framesSeen:state.framesSeen,connectionLost:connectionLost(),runtime:state.runtime,url:shortUrl(state.url)};
+  }
+  function notifyInfo(){
+    if(!opts.onInfo)return;
+    var current=info(),key=JSON.stringify(current);
+    if(key===state.lastInfo)return;
+    state.lastInfo=key;
+    opts.onInfo(current);
   }
   function resetLogs(){
     state.console=[];state.consoleSeq=0;state.network=[];state.networkIndex={};state.networkSeq=0;
-    state.networkSelected=null;state.networkDetail=null;state.storage=null;state.frameSeq=-1;
+    state.networkSelected=null;state.networkDetail=null;state.storage=null;state.frameSeq=-1;state.framesSeen=false;
   }
   function apply(data){
     var previous=state.status;
@@ -122,7 +206,13 @@ function create(options){
     if(data.viewport)state.viewport=data.viewport;
     if(data.url!==undefined)state.url=data.url;
     state.title=data.title||'';
-    if(data.frame){frame.src='data:image/jpeg;base64,'+data.frame;frame.hidden=false;}
+    state.phase=data.phase||'';
+    state.pageStatus=data.pageStatus===undefined?null:data.pageStatus;
+    state.loadError=data.loadError||'';
+    state.loadMs=data.loadMs===undefined?null:data.loadMs;
+    if(data.navTimeout)state.navTimeout=data.navTimeout;
+    if(data.runtime)state.runtime=data.runtime;
+    if(data.frame){frame.src='data:image/jpeg;base64,'+data.frame;frame.hidden=false;state.framesSeen=true;}
     if(data.frameSeq!==undefined)state.frameSeq=data.frameSeq;
     var fresh=(data.console||[]).filter(function(item){return item.seq>state.consoleSeq;});
     if(fresh.length){
@@ -393,12 +483,54 @@ function create(options){
 
   /* ----- rendering ----- */
 
+  function stateLabel(){
+    if(connectionLost())return ['Verbindung unterbrochen','warn'];
+    if(state.status==='running'){
+      if(state.phase==='loading')return ['Lädt …'+(state.loadMs>=1000?' '+Math.floor(state.loadMs/1000)+' s':''),'loading'];
+      if(state.phase==='error')return ['Ladefehler','failed'];
+      if(state.pageStatus>=400)return ['Live · HTTP '+state.pageStatus,'warn'];
+      return ['Live','running'];
+    }
+    return [{idle:'Nicht gestartet',starting:'Browser startet …',stopped:'Beendet',failed:'Fehler'}[state.status]||state.status,state.status];
+  }
+  // Explains slow answers, load errors and a stopped test server above the view (outside the clickable screen).
+  function bannerState(){
+    if(connectionLost())return {kind:'warn',icon:'wifi_off',text:'Keine Verbindung zum Dashboard-Server – es wird weiter versucht …'};
+    if(!active())return null;
+    var runtime=state.runtime;
+    if(runtime&&runtime.state!=='running'&&runtime.state!=='starting'&&runtime.state!=='installing'){
+      return {kind:'error',icon:'dns',text:runtime.state==='failed'?'Der Prüfserver ist ausgefallen'+(runtime.error?': '+runtime.error:'.')+' Die Ansicht zeigt den letzten Stand.'
+        :'Der Prüfserver ist gestoppt – die Anwendung antwortet nicht mehr.',action:opts.onStartRequest?['start','restart_alt','Neu starten']:null};
+    }
+    if(state.phase==='loading'&&state.loadMs>=SLOW_LOAD_MS){
+      return {kind:'info',icon:'hourglass_top',text:'Warte auf die Antwort des Prüfservers – erste Aufrufe können dauern (max. '+state.navTimeout+' s).',seconds:true};
+    }
+    if(state.phase==='error')return {kind:'error',icon:'error',text:'Seite konnte nicht geladen werden: '+(state.loadError||'unbekannter Fehler'),action:['reload','refresh','Neu laden']};
+    if(state.pageStatus>=400)return {kind:'warn',icon:'warning',text:'Der Prüfserver antwortet mit HTTP '+state.pageStatus+' – die Seite zeigt vermutlich eine Fehlermeldung.',action:['reload','refresh','Neu laden']};
+    return null;
+  }
+  function renderBanner(){
+    var banner=ref('banner'),item=bannerState();
+    var key=item?JSON.stringify(item):'';
+    if(banner.getAttribute('data-key')!==key){
+      banner.setAttribute('data-key',key);
+      banner.hidden=!item;
+      banner.className='dl-banner'+(item?' is-'+item.kind:'');
+      banner.innerHTML=item?icon(item.icon)+'<span>'+esc(item.text)+(item.seconds?' <strong data-dl-ref="banner-secs"></strong>':'')+'</span>'
+        +(item.action?'<button type="button" class="btn btn-secondary" data-dl="'+item.action[0]+'">'+icon(item.action[1])+item.action[2]+'</button>':''):'';
+    }
+    var secs=banner.querySelector('[data-dl-ref="banner-secs"]');
+    if(secs)secs.textContent=Math.floor((state.loadMs||0)/1000)+' s';
+    var loadbar=ref('loadbar');
+    loadbar.hidden=!(active()&&state.phase==='loading');
+  }
+
   function renderChrome(){
-    var label={idle:'Nicht gestartet',starting:'Startet …',running:'Live',stopped:'Beendet',failed:'Fehler'}[state.status]||state.status;
+    var label=stateLabel();
     var stateEl=ref('state');
-    stateEl.className='dl-state is-'+state.status;
-    stateEl.innerHTML=(state.status==='running'?'<span class="dl-dot"></span>':'')+esc(state.busy||label);
-    stateEl.title=state.error||state.title||'';
+    stateEl.className='dl-state is-'+label[1];
+    stateEl.innerHTML=(label[1]==='running'?'<span class="dl-dot"></span>':label[1]==='loading'?icon('progress_activity'):'')+esc(state.busy||label[0]);
+    stateEl.title=state.error||state.loadError||state.title||'';
     var url=el.querySelector('[data-dl-input="url"]');
     if(url&&document.activeElement!==url)url.value=shortUrl(state.url);
     var viewport=el.querySelector('[data-dl-input="viewport"]');
@@ -406,12 +538,14 @@ function create(options){
     Array.prototype.forEach.call(el.querySelectorAll('.dl-toolbar [data-dl]'),function(item){
       if(item.getAttribute('data-dl')!=='start')item.disabled=!active();
     });
+    renderBanner();
     var placeholder=ref('placeholder');
     var showFrame=active()&&!frame.hidden;
     placeholder.hidden=showFrame;
     screen.classList.toggle('is-off',!active());
     if(!showFrame){
-      var html=state.status==='starting'||(active()&&frame.hidden)?icon('progress_activity')+'<span>Browser startet …</span>'
+      var html=state.status==='starting'?icon('progress_activity','dl-spin')+'<span>Chromium wird auf dem Server gestartet …</span>'
+        :active()&&frame.hidden?icon('progress_activity','dl-spin')+'<span>Verbunden – warte auf das erste Bild der Anwendung …</span>'
         :state.status==='failed'?icon('error')+'<span>'+esc(state.error||'Live-Browser fehlgeschlagen.')+'</span>'+(opts.onStartRequest?'<button type="button" class="btn btn-primary" data-dl="start">'+icon('refresh')+'Erneut starten</button>':'')
         :icon('travel_explore')+'<span>'+(state.status==='stopped'?'Live-Browser beendet.':'Live-Browser ist noch nicht gestartet.')+'</span>'+(opts.onStartRequest?'<button type="button" class="btn btn-primary" data-dl="start">'+icon('play_arrow')+'Prüfserver & Live-Browser starten</button>':'');
       // Rewriting unchanged markup on every poll would replace the button under the user's pointer.
@@ -558,16 +692,36 @@ function create(options){
       if(!state.polling){state.polling=true;poll();}
     },
     start:async function(path){
-      state.status='starting';state.error='';frame.hidden=true;resetLogs();renderPanel();
+      state.status='starting';state.error='';state.phase='launching';state.pageStatus=null;state.loadError='';state.loadMs=null;state.pollFailures=0;
+      frame.hidden=true;resetLogs();renderPanel();
       try{
         apply(await request('POST','/api/dev/live/start',{sessionId:sessionId,path:path||'/',viewport:state.viewport.name}));
       }catch(error){state.status='failed';state.error=error.message;}
       state.polling=true;
-      renderChrome();poll();
+      renderChrome();notifyInfo();poll();
+    },
+    info:info,
+    // Resolves once the browser shows the loaded page (or failed); never rejects, the host judges the result.
+    waitReady:function(timeoutMs){
+      var until=Date.now()+(timeoutMs||90000);
+      state.waiting++;
+      return new Promise(function(resolve){
+        (function check(){
+          var current=info();
+          var done=current.status==='failed'||current.status==='stopped'||current.status==='idle'
+            ||(current.status==='running'&&(current.phase==='error'||(current.phase==='ready'&&current.framesSeen)));
+          if(done||Date.now()>=until){
+            state.waiting--;
+            resolve(done?current:Object.assign(current,{timedOut:true}));
+            return;
+          }
+          setTimeout(check,250);
+        })();
+      });
     },
     stop:async function(){
       try{await request('POST','/api/dev/live/stop',{sessionId:sessionId});}catch(_err){}
-      state.status='stopped';setInspect(false);renderChrome();
+      state.status='stopped';setInspect(false);renderChrome();notifyInfo();
       if(opts.onState)opts.onState(state.status,'');
     },
     status:function(){return state.status;},
@@ -593,5 +747,5 @@ function create(options){
   return controller;
 }
 
-window.DevLiveBrowser={create:create};
+window.DevLiveBrowser={create:create,layout:{read:readLayout,write:writeLayout,drag:dragSeparator}};
 })();

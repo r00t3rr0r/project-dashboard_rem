@@ -78,6 +78,26 @@ class RuntimeTest(unittest.TestCase):
         state = wait_for(lambda: dev_runtime.status('session-0002')['state'] == 'failed' and dev_runtime.status('session-0002'))
         self.assertEqual(state['exitCode'], 3)
 
+    def test_waits_for_a_slow_first_answer_once_the_port_is_open(self):
+        with open(os.path.join(self.tmp.name, 'slow.py'), 'w') as handle:
+            handle.write(APP.replace('    def do_GET(self):\n', '    def do_GET(self):\n        Handler.warm = getattr(Handler, "warm", 0) or __import__("time").sleep(1.5) or 1\n'))
+        dev_runtime.start('session-0005', self.tmp.name, sys.executable + ' slow.py')
+        phases = set()
+
+        def ready():
+            brief = dev_runtime.brief('session-0005')
+            phases.add(brief['phase'])
+            return brief['state'] in ('running', 'failed') and brief
+        with mock.patch.object(dev_runtime, '_probe', wraps=dev_runtime._probe) as probe, \
+                mock.patch.object(dev_runtime, 'PROBE_TIMEOUT_SECONDS', 1):
+            state = wait_for(ready)
+        self.assertEqual((state['state'], state['readyStatus']), ('running', 200), state.get('error'))
+        self.assertGreaterEqual(state['readyMs'], 1500)
+        self.assertIn('responding', phases)
+        self.assertGreaterEqual(probe.call_count, 2)
+        self.assertTrue(any('antwortet langsam' in entry['text'] for entry in dev_runtime.status('session-0005')['logs']))
+        self.assertNotIn('logs', state)
+
     def test_install_recovers_from_node_modules_left_by_an_interrupted_install(self):
         os.makedirs(os.path.join(self.tmp.name, 'node_modules', '.expo-sqlite-hT364vgp', 'build'))
         os.makedirs(os.path.join(self.tmp.name, 'apps', 'api', 'node_modules', '.semver-MioEpeGM'))

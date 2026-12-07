@@ -3158,6 +3158,7 @@ class StorageHandler(BaseHTTPRequestHandler):
                 dev_runtime.touch(session_id)
                 result = dev_live.snapshot(session_id, int(param('sinceFrame') or -1), int(param('sinceConsole') or 0),
                                            int(param('sinceNetwork') or 0))
+                result['runtime'] = dev_runtime.brief(session_id)
             else:
                 self._send_json({'error': 'Nicht gefunden.'}, status=404)
                 return
@@ -3306,7 +3307,7 @@ class StorageHandler(BaseHTTPRequestHandler):
                                      payload.get('readyPath') or '/')
         if path == '/api/dev/runtime/request':
             return dev_runtime.request(session_id, payload.get('method'), payload.get('path'), payload.get('headers'),
-                                       payload.get('body'), payload.get('timeout') or 20)
+                                       payload.get('body'), payload.get('timeout') or 45)
         if path == '/api/dev/browser/run':
             return dev_browser.start(session_id, dev_runtime.base_url(session_id), payload.get('steps'), payload.get('slowMo', 350))
         if path == '/api/dev/live/start':

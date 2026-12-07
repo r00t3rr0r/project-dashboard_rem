@@ -82,7 +82,7 @@ var sessions={};
 var runners={};
 var saveTimers={};
 var ui={open:false,minimized:false,maximized:false,view:'session',sessionId:'',projectId:'',stageView:'',
-  logFilter:'all',verbose:false,expandedSteps:{},savedAt:{},listCache:{},listLoading:false,branches:{},feedOpen:{}};
+  logFilter:'all',verbose:false,expandedSteps:{},savedAt:{},listCache:{},listLoading:false,branches:{},feedOpen:{},runtimeChecked:{}};
 var capabilities=null;
 var liveTimer=null;
 
@@ -3481,22 +3481,48 @@ function setVerifyPhase(session,round,id,status,detail){
 
 function sleep(ms){return new Promise(function(resolve){setTimeout(resolve,ms);});}
 
+function runtimeStateOf(state){
+  return {state:state.state,phase:state.phase||state.state,port:state.port,error:state.error||'',exitCode:state.exitCode,
+    readyStatus:state.readyStatus===undefined?null:state.readyStatus,readyMs:state.readyMs===undefined?null:state.readyMs,readyPath:state.readyPath||''};
+}
+
+// Appends new server output; `quiet` skips copying it into the protocol (used by background refreshes).
+function takeRuntimeSnapshot(session,state,quiet){
+  var v=session.verification;
+  // A restarted dashboard server numbers the log from zero again.
+  if((state.logSeq||0)<(v.runtimeLogSeq||0))v.runtimeLogSeq=0;
+  (state.logs||[]).forEach(function(entry){
+    v.runtimeLogs.push({source:entry.source,text:entry.text});
+    if(!quiet&&(entry.source==='system'||/error|exception|traceback|fehler/i.test(entry.text)))log(session,entry.source==='system'?'info':'warn','Prüfserver',entry.text);
+  });
+  if(v.runtimeLogs.length>300)v.runtimeLogs.splice(0,v.runtimeLogs.length-300);
+  v.runtimeLogSeq=state.logSeq||v.runtimeLogSeq||0;
+  v.runtimeState=runtimeStateOf(state);
+}
+
 async function pollRuntime(session,until){
-  var v=session.verification,since=v.runtimeLogSeq||0;
+  var v=session.verification;
   for(;;){
     checkAbort(session);
-    var state=await api('GET','/api/dev/runtime?sessionId='+encodeURIComponent(session.id)+'&since='+since);
-    (state.logs||[]).forEach(function(entry){
-      v.runtimeLogs.push({source:entry.source,text:entry.text});
-      if(entry.source==='system'||/error|exception|traceback|fehler/i.test(entry.text))log(session,entry.source==='system'?'info':'warn','Prüfserver',entry.text);
-    });
-    if(v.runtimeLogs.length>300)v.runtimeLogs.splice(0,v.runtimeLogs.length-300);
-    since=v.runtimeLogSeq=state.logSeq||since;
-    v.runtimeState={state:state.state,port:state.port,error:state.error||'',exitCode:state.exitCode};
+    var state=await api('GET','/api/dev/runtime?sessionId='+encodeURIComponent(session.id)+'&since='+(v.runtimeLogSeq||0));
+    takeRuntimeSnapshot(session,state);
     render();
     if(!until||until(state))return state;
     await sleep(800);
   }
+}
+
+// Reads the real server state outside of a running process (after reloads, crashes or a stop by another tab).
+var runtimeRefreshing={};
+async function refreshRuntime(session){
+  if(runtimeRefreshing[session.id])return;
+  runtimeRefreshing[session.id]=true;
+  var v=ensureVerification(session);
+  try{
+    takeRuntimeSnapshot(session,await api('GET','/api/dev/runtime?sessionId='+encodeURIComponent(session.id)+'&since='+(v.runtimeLogSeq||0)),true);
+  }catch(_err){}
+  runtimeRefreshing[session.id]=false;
+  render();
 }
 
 // The running server may only be reused when it runs the current code with the current start configuration.
@@ -4545,6 +4571,7 @@ function ensureRoot(){
     root.setAttribute('role','dialog');root.setAttribute('aria-modal','false');root.setAttribute('aria-labelledby','ds-title');
     document.body.appendChild(root);
     bindRoot(root);
+    bindSplitters(root);
   }
   return root;
 }
@@ -4591,6 +4618,7 @@ function renderNow(){
   if(!ui.open||ui.minimized){root.hidden=true;return;}
   root.hidden=false;
   root.classList.toggle('is-maximized',ui.maximized);
+  applyRootLayout(root);
   var main=root.querySelector('.ds-main'),mainScroll=main?main.scrollTop:0;
   var list=document.getElementById('ds-log-list');
   var logStick=!list||list.scrollHeight-list.scrollTop-list.clientHeight<40,logScroll=list?list.scrollTop:0;
@@ -4602,7 +4630,8 @@ function renderNow(){
   Array.prototype.forEach.call(root.querySelectorAll('details[data-ds-keep]'),function(item){openDetails[item.getAttribute('data-ds-keep')]=item.open;});
   var session=currentSession();
   if(session&&liveControllers[session.id])liveControllers[session.id].saveView();
-  root.innerHTML=ui.view==='list'||!session?renderListView():renderSessionView(session);
+  root.innerHTML=(ui.maximized?'':'<div class="ds-grip" data-ds-split="window" role="separator" tabindex="0" aria-label="Fenstergröße ändern (Pfeiltasten, Doppelklick setzt zurück)" title="Ziehen, um die Fenstergröße zu ändern – Doppelklick setzt zurück"></div>')
+    +(ui.view==='list'||!session?renderListView():renderSessionView(session));
   Array.prototype.forEach.call(root.querySelectorAll('details[data-ds-keep]'),function(item){
     var id=item.getAttribute('data-ds-keep');
     if(Object.prototype.hasOwnProperty.call(openDetails,id))item.open=openDetails[id];
@@ -4676,7 +4705,99 @@ function renderSessionView(session){
     +(runner?'<span class="ds-elapsed">'+icon('timer')+'<span data-ds-since="'+runner.startedAt+'">'+formatDuration(Date.now()-runner.startedAt)+'</span></span>':'')
     +'<span id="ds-save-indicator" class="ds-save-indicator">'+(ui.savedAt[session.id]?'Gespeichert '+esc(formatTime(ui.savedAt[session.id])):'')+'</span></div>'
     +'<nav class="ds-stepper" aria-label="Ablauf">'+stepper+'</nav>'
-    +'<div class="ds-body"><section class="ds-main">'+main+'</section>'+renderSide(session)+'</div>';
+    +'<div class="ds-body"><section class="ds-main">'+main+'</section>'
+    +splitter('side','vertical','Breite des Protokolls ändern')+renderSide(session)+'</div>';
+}
+
+/* ---------- resizable sections ---------- */
+
+var LAYOUT_LIMITS={sideW:[260,760],liveH:[80,900],winW:[640,4000],winH:[420,3000]};
+
+function splitter(kind,orientation,label){
+  return '<div class="ds-split is-'+orientation+'" data-ds-split="'+kind+'" role="separator" tabindex="0" aria-orientation="'+orientation+'"'
+    +' aria-label="'+esc(label)+' (Pfeiltasten, Doppelklick setzt zurück)" title="Ziehen, um die Größe zu ändern – Doppelklick setzt zurück"></div>';
+}
+
+function layoutStore(){
+  var live=typeof window!=='undefined'&&window.DevLiveBrowser;
+  return live&&live.layout?live.layout:null;
+}
+
+function layoutState(){
+  if(!ui.layout){var store=layoutStore();ui.layout=store?store.read():{};}
+  return ui.layout;
+}
+
+// Section sizes live as CSS variables on the persistent root, so re-renders keep them without extra work.
+function applyRootLayout(root){
+  var layout=layoutState();
+  root.style.setProperty('--ds-side-w',layout.sideW?layout.sideW+'px':'');
+  root.style.setProperty('--ds-live-h',layout.liveH?layout.liveH+'px':'');
+  root.style.width=!ui.maximized&&layout.winW?Math.min(layout.winW,window.innerWidth-24)+'px':'';
+  root.style.height=!ui.maximized&&layout.winH?Math.min(layout.winH,window.innerHeight-24)+'px':'';
+}
+
+function setLayout(root,key,value){
+  var limits=LAYOUT_LIMITS[key];
+  ui.layout[key]=value?Math.round(Math.max(limits[0],Math.min(limits[1],value))):0;
+  applyRootLayout(root);
+}
+
+function saveLayout(){
+  var store=layoutStore();
+  if(store)store.write({sideW:ui.layout.sideW||0,liveH:ui.layout.liveH||0,winW:ui.layout.winW||0,winH:ui.layout.winH||0});
+}
+
+// Returns a function that maps the pointer offset (dx, dy) to the new size of the dragged section.
+function splitResizer(root,kind){
+  layoutState();
+  if(kind==='side'){
+    var side=root.querySelector('.ds-side'),body=root.querySelector('.ds-body');
+    if(!side||!body)return null;
+    var width=side.getBoundingClientRect().width,max=body.getBoundingClientRect().width-487;
+    return function(dx){setLayout(root,'sideW',Math.min(max,width-dx));};
+  }
+  if(kind==='live'){
+    var box=document.getElementById('ds-live-text');
+    if(!box)return null;
+    var height=box.getBoundingClientRect().height;
+    return function(_dx,dy){setLayout(root,'liveH',height+dy);};
+  }
+  if(kind==='window'){
+    var rect=root.getBoundingClientRect();
+    // The window is anchored bottom right, so the grip in the top-left corner grows it to the left and up.
+    return function(dx,dy){
+      setLayout(root,'winW',Math.min(window.innerWidth-24,rect.width-dx));
+      setLayout(root,'winH',Math.min(window.innerHeight-24,rect.height-dy));
+    };
+  }
+  return null;
+}
+
+function bindSplitters(root){
+  root.addEventListener('pointerdown',function(event){
+    var handle=event.target.closest('[data-ds-split]');
+    var store=layoutStore();
+    if(!handle||event.button!==0||!store)return;
+    var resize=splitResizer(root,handle.getAttribute('data-ds-split'));
+    if(resize)store.drag(handle,event,resize,saveLayout);
+  });
+  root.addEventListener('dblclick',function(event){
+    var handle=event.target.closest('[data-ds-split]');
+    if(!handle)return;
+    var keys={side:['sideW'],live:['liveH'],window:['winW','winH']}[handle.getAttribute('data-ds-split')]||[];
+    layoutState();
+    keys.forEach(function(key){ui.layout[key]=0;});
+    applyRootLayout(root);saveLayout();
+  });
+  root.addEventListener('keydown',function(event){
+    var handle=event.target.closest&&event.target.closest('[data-ds-split]');
+    var step={ArrowLeft:[-24,0],ArrowRight:[24,0],ArrowUp:[0,-24],ArrowDown:[0,24]}[event.key];
+    if(!handle||!step)return;
+    event.preventDefault();event.stopPropagation();
+    var resize=splitResizer(root,handle.getAttribute('data-ds-split'));
+    if(resize){resize(step[0],step[1]);saveLayout();}
+  });
 }
 
 function readinessItem(ok,label,detail,level){
@@ -5132,6 +5253,124 @@ function renderFindings(session,round){
 /* ---------- live browser & marks ---------- */
 
 var liveControllers={};
+// Progress of the step-by-step connection check per session: {step, failed, error, doneAt}.
+var liveChecks={};
+var liveCheckTimer=null;
+// Launching Chromium plus the browser's own navigation timeout (60 s) for slow first answers.
+var LIVE_READY_WAIT_MS=100000;
+
+var LIVE_CHECK_STEPS=[
+  {id:'config',icon:'tune',title:'Startkonfiguration'},
+  {id:'server',icon:'dns',title:'Prüfserver gestartet'},
+  {id:'respond',icon:'sync_alt',title:'Prüfserver antwortet'},
+  {id:'browser',icon:'travel_explore',title:'Live-Browser verbunden'},
+  {id:'page',icon:'web',title:'Seite geladen'},
+  {id:'frame',icon:'live_tv',title:'Live-Bild übertragen'}
+];
+
+function seconds(ms){return ms<1000?Math.round(ms)+' ms':(Math.round(ms/100)/10).toLocaleString('de-DE')+' s';}
+
+// Pure: derives the state of every connection step from the start configuration, the test server and the live browser.
+function liveCheckSteps(input){
+  var runtime=input.runtime||{},rt=input.rt||{state:'unknown'},check=input.check||{},live=input.live;
+  var phase=rt.phase||rt.state;
+  var result={};
+  if(check.step==='config')result.config=['active','Startbefehl wird ermittelt (KI-Vorschlag oder Dateibaum) …'];
+  else if(check.failed==='config')result.config=['error',check.error||'Kein Startbefehl ermittelbar.'];
+  else if(runtime.startCommand)result.config=['ok',clip(runtime.startCommand,90)];
+  else result.config=['pending','Noch kein Startbefehl – wird beim Start ermittelt.'];
+
+  if(phase==='installing')result.server=['active','Installation läuft'+(runtime.installCommand?': '+clip(runtime.installCommand,60):'')+' …'];
+  else if(phase==='starting')result.server=['active','Prozess läuft – wartet, bis der Port geöffnet wird …'];
+  else if(phase==='responding'||phase==='running')result.server=['ok','Läuft isoliert auf 127.0.0.1:'+rt.port];
+  else if(phase==='failed')result.server=['error',rt.error||'Der Prüfserver ist nicht gestartet.'];
+  else if(check.step==='server')result.server=['active','Wird gestartet …'];
+  else result.server=['pending','Nicht gestartet.'];
+
+  if(phase==='running'){
+    var answer=rt.readyStatus?'HTTP '+rt.readyStatus+' auf '+(rt.readyPath||runtime.readyPath||'/')+(rt.readyMs!==null&&rt.readyMs!==undefined?' nach '+seconds(rt.readyMs):''):'Erreichbar';
+    result.respond=[rt.readyStatus>=500?'warn':'ok',answer];
+  }else if(phase==='responding')result.respond=['active','Port offen – warte auf die erste Antwort. Entwicklungsserver brauchen beim ersten Aufruf oft etwas länger …'];
+  else result.respond=['pending','–'];
+
+  var status=live?live.status:'idle';
+  if(status==='running')result.browser=live.connectionLost?['error','Verbindung zum Dashboard-Server unterbrochen – neuer Versuch läuft …']:['ok','Chromium auf dem Server ist verbunden.'];
+  else if(status==='starting'||(check.step==='browser'&&status!=='failed'))result.browser=['active','Chromium wird gestartet …'];
+  else if(status==='failed')result.browser=['error',live.error||check.error||'Live-Browser konnte nicht gestartet werden.'];
+  else result.browser=['pending',status==='stopped'?'Beendet.':'Nicht gestartet.'];
+
+  if(status==='running'&&live.phase==='loading'){
+    var waited=live.loadSeconds||0;
+    result.page=['active','Wartet auf die Antwort des Prüfservers'+(waited?' · '+waited+' s':'')+(waited>=3?' (max. '+(live.navTimeout||60)+' s)':'')+' …'];
+  }else if(status==='running'&&live.phase==='error')result.page=['error',live.loadError||'Seite konnte nicht geladen werden.'];
+  else if(status==='running'&&live.phase==='ready'){
+    var page=(live.pageStatus?'HTTP '+live.pageStatus+' · ':'')+(live.url||'/')+(live.loadMs?' · '+seconds(live.loadMs):'');
+    result.page=[live.pageStatus>=400?'warn':'ok',page];
+  }else result.page=['pending','–'];
+
+  if(status==='running')result.frame=live.framesSeen?['ok','Bild wird live übertragen.']:['active','Warte auf das erste Bild …'];
+  else result.frame=['pending','–'];
+
+  // The step that was running when the check aborted shows the reason, even before the server reported a state.
+  if(check.failed&&result[check.failed]&&result[check.failed][0]!=='error')result[check.failed]=['error',check.error||'Fehlgeschlagen.'];
+
+  return LIVE_CHECK_STEPS.map(function(step){
+    return {id:step.id,icon:step.icon,title:step.title,state:result[step.id][0],detail:result[step.id][1]};
+  });
+}
+
+function liveCheckInput(session){
+  var v=ensureVerification(session);
+  var controller=liveControllers[session.id];
+  return {runtime:v.runtime,rt:v.runtimeState,check:liveChecks[session.id],live:controller?controller.info():null};
+}
+
+function renderLiveChecks(session){
+  var steps=liveCheckSteps(liveCheckInput(session));
+  var failedIndex=steps.findIndex(function(step){return step.state==='error';});
+  var activeIndex=steps.findIndex(function(step){return step.state==='active';});
+  var okCount=steps.filter(function(step){return step.state==='ok'||step.state==='warn';}).length;
+  var summary=failedIndex!==-1?['error','error','Schritt '+(failedIndex+1)+' fehlgeschlagen: '+steps[failedIndex].title]
+    :activeIndex!==-1?['active','progress_activity','Prüfe Schritt '+(activeIndex+1)+' von '+steps.length+': '+steps[activeIndex].title+' …']
+    :okCount===steps.length?(steps.some(function(step){return step.state==='warn';})?['warn','warning','Verbunden – mit Hinweisen']:['ok','check_circle','Alles verbunden – die Anwendung kann live geprüft werden.'])
+    :['pending','radio_button_unchecked','Noch nicht verbunden'];
+  return '<div class="ds-conn-head is-'+summary[0]+'">'+icon(summary[1],summary[0]==='active'?'ds-spin':'')+'<span>'+esc(summary[2])+'</span>'
+    +'<small>'+okCount+'/'+steps.length+'</small></div>'
+    +'<ol class="ds-conn">'+steps.map(function(step,index){
+      var stateIcon={ok:'check_circle',warn:'warning',error:'cancel',active:'progress_activity'}[step.state]||step.icon;
+      return '<li class="ds-conn-step is-'+step.state+'" title="'+esc(step.title+': '+step.detail)+'">'
+        +'<span class="ds-conn-icon">'+icon(stateIcon,step.state==='active'?'ds-spin':'')+'</span>'
+        +'<span class="ds-conn-text"><strong><em>'+(index+1)+'</em>'+esc(step.title)+'</strong><small>'+esc(step.detail)+'</small></span></li>';
+    }).join('')+'</ol>';
+}
+
+function updateLiveChecks(session){
+  var box=typeof document!=='undefined'&&document.getElementById('ds-live-checks');
+  if(box&&session&&box.getAttribute('data-session')===session.id)box.innerHTML=renderLiveChecks(session);
+}
+
+// Elapsed times of active steps tick while the check is visible.
+function ensureLiveCheckTicker(){
+  if(liveCheckTimer)return;
+  liveCheckTimer=setInterval(function(){
+    var box=document.getElementById('ds-live-checks');
+    if(!box){clearInterval(liveCheckTimer);liveCheckTimer=null;return;}
+    var session=sessions[box.getAttribute('data-session')];
+    if(session&&box.querySelector('.ds-conn-step.is-active'))updateLiveChecks(session);
+  },1000);
+}
+
+// The live poll carries the test server's state, so crashes show up without a separate poll.
+function syncRuntimeFromLive(session,brief){
+  if(!brief)return;
+  var v=ensureVerification(session),current=v.runtimeState||{};
+  if(current.state===brief.state&&(current.phase||current.state)===(brief.phase||brief.state)&&current.port===brief.port)return;
+  if(isRunning(session)&&brief.state==='stopped')return;
+  v.runtimeState=Object.assign({},current,runtimeStateOf(brief));
+  if(brief.state==='failed'&&current.state==='running')log(session,'error','Prüfserver',brief.error||'Der Prüfserver hat sich beendet.');
+  if(!isRunning(session))refreshRuntime(session);
+  else render();
+}
 
 function liveController(session){
   if(typeof window==='undefined'||!window.DevLiveBrowser||typeof document==='undefined')return null;
@@ -5144,6 +5383,7 @@ function liveController(session){
         if(status==='failed'&&error)log(session,'error','Live-Browser',error);
         if(status==='running'){ensureVerification(session).liveUsed=true;scheduleSave(session);}
       },
+      onInfo:function(info){syncRuntimeFromLive(session,info.runtime);updateLiveChecks(session);},
       onMark:function(mark){addMark(session,mark);}
     });
   }
@@ -5154,14 +5394,19 @@ function mountLive(session){
   var host=document.getElementById('ds-live-host');
   var controller=host&&liveController(session);
   if(controller){controller.attach(host);controller.restoreView();}
+  if(document.getElementById('ds-live-checks')){updateLiveChecks(session);ensureLiveCheckTicker();}
 }
 
 function renderLiveCard(session,caps){
-  var v=ensureVerification(session);
   var available=caps.liveAvailable!==false&&caps.runtimeEnabled!==false;
+  var running=isRunning(session);
+  var controller=liveControllers[session.id];
+  var connected=controller&&controller.status()==='running';
   return '<section class="ds-card ds-live-card"><h4>'+icon('travel_explore')+'Live-Browser'
-    +'<span class="ds-hint">'+(v.runtime.startCommand?esc(clip(v.runtime.startCommand,70)):'Startbefehl wird beim Öffnen ermittelt')+'</span></h4>'
-    +(available?'<div id="ds-live-host" class="ds-live-host"></div>'
+    +(available?'<span class="ds-card-actions"><button type="button" class="btn btn-secondary" data-ds-action="live-connect"'+(running?' disabled':'')+'>'
+      +icon(connected?'sync':'play_arrow')+(connected?'Verbindung erneut prüfen':'Prüfserver & Live-Browser starten')+'</button></span>':'')+'</h4>'
+    +(available?'<div id="ds-live-checks" class="ds-live-checks" data-session="'+esc(session.id)+'" aria-live="polite">'+renderLiveChecks(session)+'</div>'
+      +'<div id="ds-live-host" class="ds-live-host"></div>'
       :'<p class="ds-hint">'+icon('info')+(caps.runtimeEnabled===false?'Nicht verfügbar, solange das Ausführen von Projektcode deaktiviert ist.':'Playwright ist auf dem Server nicht installiert (pip install playwright && python3 -m playwright install --with-deps chromium).')+'</p>')
     +'</section>';
 }
@@ -5202,10 +5447,13 @@ async function openLiveVerification(session){
   session.status=session.status==='completed'?'verifying':session.status;
   v.finishedAt=null;v.skipped=false;
   ui.stageView='verify';
+  var check=liveChecks[session.id]={step:'config',startedAt:Date.now()};
+  function stepTo(id,message){check.step=id;if(message)log(session,'info','Live-Prüfung',message);updateLiveChecks(session);}
   startRunner(session,'verify');
   render();
   var runtimeReady=false;
   try{
+    stepTo('config','Schritt 1/6 · Startkonfiguration prüfen …');
     var manifestText=await readProjectSetup(session);
     if(!v.runtime.startCommand){
       try{
@@ -5222,15 +5470,29 @@ async function openLiveVerification(session){
         adoptRuntime(session,guessed,'Start aus dem Dateibaum abgeleitet');
       }
     }
-    await ensureRuntime(session,manifestText);
+    stepTo('server','Schritt 2–3/6 · Prüfserver starten und auf seine Antwort warten (Startbefehl: '+clip(v.runtime.startCommand,120)+') …');
+    var runtime=await ensureRuntime(session,manifestText);
     runtimeReady=true;
+    var rt=v.runtimeState||{};
+    log(session,'success','Live-Prüfung','Prüfserver antwortet auf 127.0.0.1:'+runtime.port+(rt.readyStatus?' (HTTP '+rt.readyStatus+(rt.readyMs!==null&&rt.readyMs!==undefined?' nach '+seconds(rt.readyMs):'')+')':'')+'.');
     var controller=liveController(session);
-    if(controller){
-      await controller.start(v.runtime.readyPath||'/');
-      log(session,'success','Live-Browser','Geöffnet auf '+(v.runtime.readyPath||'/')+' – die Anwendung kann jetzt live geprüft werden.');
-    }
+    if(!controller)throw new Error('Die Live-Browser-Komponente ist nicht geladen – bitte die Seite neu laden.');
+    var path=v.runtime.readyPath||'/';
+    stepTo('browser','Schritt 4–6/6 · Live-Browser verbinden und '+path+' laden …');
+    await controller.start(path);
+    var result=await controller.waitReady(LIVE_READY_WAIT_MS);
+    checkAbort(session);
+    if(result.status==='failed'){check.failed='browser';throw new Error(result.error||'Der Live-Browser konnte nicht gestartet werden.');}
+    if(result.status!=='running'){check.failed='browser';throw new Error('Der Live-Browser wurde beendet, bevor die Seite geladen war.');}
+    if(result.timedOut)log(session,'warn','Live-Prüfung','Die Seite lädt nach '+Math.round(LIVE_READY_WAIT_MS/1000)+' s noch – der Prüfserver antwortet sehr langsam. Die Ansicht aktualisiert sich, sobald die Antwort da ist.');
+    else if(result.phase==='error')log(session,'error','Live-Prüfung','Live-Browser verbunden, aber '+path+' konnte nicht geladen werden: '+(result.loadError||'unbekannter Fehler')+'. Server-Log prüfen und „Neu laden“ nutzen.');
+    else if(result.pageStatus>=400)log(session,'warn','Live-Prüfung','Live-Browser verbunden, der Prüfserver antwortet auf '+path+' aber mit HTTP '+result.pageStatus+'.');
+    else log(session,'success','Live-Prüfung','Alle Schritte erfolgreich: Live-Browser verbunden, '+(result.url||path)+' geladen'+(result.pageStatus?' (HTTP '+result.pageStatus+(result.loadMs?' in '+seconds(result.loadMs):'')+')':'')+', Live-Bild wird übertragen.');
+    check.step='';check.doneAt=Date.now();
   }catch(error){
-    if(!isAbort(error)){log(session,'error','Live-Browser',error.message);toast('Live-Browser: '+error.message,true);}
+    if(!check.failed&&!isAbort(error))check.failed=check.step;
+    check.error=isAbort(error)?'':error.message;check.step='';
+    if(!isAbort(error)){log(session,'error','Live-Prüfung',error.message);toast('Live-Browser: '+error.message,true);}
     if(!runtimeReady)await stopRuntime(session,'Gestoppt, weil der Start '+(isAbort(error)?'abgebrochen wurde':'fehlgeschlagen ist')+'.');
   }finally{
     endRunner(session);updateProgress(session);syncTask(session);scheduleSave(session,true);render();
@@ -5316,40 +5578,75 @@ async function requestMarkFixes(session){
   }
 }
 
+function runtimeLogHtml(entries){
+  if(!entries.length)return '<span class="ds-log-muted">Noch keine Ausgabe.</span>';
+  return entries.map(function(entry){
+    var cls=entry.source==='system'?'is-system':/error|exception|traceback|fehler|failed|cannot|refused/i.test(entry.text)?'is-error':/warn/i.test(entry.text)?'is-warn':'';
+    return '<span'+(cls?' class="'+cls+'"':'')+'>'+(entry.source==='system'?'▸ ':'')+esc(entry.text)+'</span>';
+  }).join('\n');
+}
+
+function verifyOverview(session,rt,stateLabels){
+  var v=session.verification;
+  var openMarks=v.marks.filter(function(mark){return mark.status!=='done';}).length;
+  var rounds=v.rounds.filter(function(item){return item.kind!=='marks';});
+  var last=rounds[rounds.length-1];
+  var problems=last?roundProblems(last).total:0;
+  function tile(name,state,label,value,detail){
+    return '<div class="ds-ov-tile is-'+state+'">'+icon(name)+'<span><small>'+esc(label)+'</small><strong>'+esc(value)+'</strong>'+(detail?'<em>'+esc(detail)+'</em>':'')+'</span></div>';
+  }
+  var rtState=rt.state==='running'?'ok':rt.state==='failed'?'error':rt.state==='starting'||rt.state==='installing'?'active':'idle';
+  return '<div class="ds-verify-overview">'
+    +tile('dns',rtState,'Prüfserver',stateLabels[rt.phase||rt.state]||stateLabels[rt.state]||rt.state,rt.state==='running'&&rt.port?'127.0.0.1:'+rt.port:rt.state==='failed'?'Server-Log prüfen':'')
+    +tile('flag',openMarks?'warn':'idle','Markierungen',openMarks?openMarks+' offen':'Keine offen',v.marks.length?v.marks.length+' insgesamt':'Im Inspektor markieren')
+    +tile('smart_toy',!last?'idle':last.status==='running'?'active':problems?'warn':last.status==='done'?'ok':'error','KI-Prüfung',
+      !last?'Nicht gestartet':last.status==='running'?'Runde '+last.n+' läuft':problems?problems+' Auffälligkeit(en)':last.status==='done'?'Bestanden':'Abgebrochen',last?'Runde '+last.n:'Optional')
+    +'</div>';
+}
+
 function renderVerifyStage(session){
   var v=ensureVerification(session);
   var round=currentRound(session);
   var running=isRunning(session);
   var verifying=running&&runners[session.id].kind==='verify';
   if(!capabilities)loadCapabilities().then(function(){render();});
+  if(!ui.runtimeChecked[session.id]&&!running){ui.runtimeChecked[session.id]=true;refreshRuntime(session);}
   var caps=capabilities||{};
   var rt=v.runtimeState||{state:'unknown'};
-  var stateLabels={running:'läuft',starting:'startet',installing:'installiert',failed:'Fehler',stopped:'gestoppt',unknown:'unbekannt'};
+  var stateLabels={running:'läuft',starting:'startet',responding:'wartet auf Antwort',installing:'installiert',failed:'Fehler',stopped:'gestoppt',unknown:'wird geprüft …'};
   var finished=!!v.finishedAt||session.status==='completed';
-  var logs=(v.runtimeLogs||[]).slice(-150).map(function(entry){return (entry.source==='system'?'▸ ':'')+entry.text;}).join('\n');
   var consoleState=Object.assign({method:'GET',path:'/',body:''},v.console||{});
   var history=v.rounds.slice(0,-1).reverse();
-  return '<div class="ds-stage-intro">'+icon('bug_report')+'<div><h3>Implementierung prüfen</h3><p>Die Anwendung läuft isoliert auf dem Server und öffnet sich im Live-Browser: Klicke, tippe und scrolle wie gewohnt, um die umgesetzte Funktion selbst auszuprobieren. Der Inspektor markiert Seitenelemente; Konsole, Netzwerk und Speicher helfen beim Debuggen. Markierte Elemente mit Notiz werden auf Wunsch zu Korrekturvorschlägen der KI. Eine automatische KI-Prüfung ist optional.</p></div></div>'
-    +(caps.runtimeEnabled===false?'<p class="ds-error">'+icon('block')+'Das Ausführen von Projektcode ist auf dem Server deaktiviert. Freischalten mit PROJECT_DASHBOARD_DEV_CHECKS=1 – oder die Prüfung überspringen.</p>':'')
+  var disabledNote=caps.runtimeEnabled===false?'<p class="ds-error">'+icon('block')+'Das Ausführen von Projektcode ist auf dem Server deaktiviert. Freischalten mit PROJECT_DASHBOARD_DEV_CHECKS=1 – oder die Prüfung überspringen.</p>':'';
+  var fieldsLocked=running?' disabled':'';
+  return '<div class="ds-stage-intro">'+icon('bug_report')+'<div><h3>Implementierung prüfen</h3><p>Die Anwendung läuft isoliert auf dem Server. Probiere die Umsetzung im Live-Browser aus, markiere Auffälligkeiten für KI-Korrekturen oder lass die KI automatisch prüfen.</p>'
+    +'<details class="ds-help" data-ds-keep="verify-help"><summary>'+icon('help')+'So läuft die Prüfung ab</summary><ol>'
+    +'<li><strong>Verbinden:</strong> Prüfserver starten, auf seine Antwort warten und den Live-Browser verbinden – jeder Schritt wird einzeln geprüft und angezeigt.</li>'
+    +'<li><strong>Ausprobieren:</strong> Im Live-Browser klicken, tippen und scrollen. Konsole, Netzwerk und Speicher helfen beim Debuggen.</li>'
+    +'<li><strong>Markieren:</strong> Mit dem Inspektor Elemente auswählen und mit einer Notiz markieren – daraus erstellt die KI Korrekturvorschläge.</li>'
+    +'<li><strong>Optional automatisch:</strong> Die KI erstellt Funktionstests und ein Browser-Szenario und wertet Fehler aus.</li>'
+    +'<li><strong>Abschließen:</strong> Prüfung abschließen startet Pull Request und Dokumentation.</li></ol></details></div></div>'
+    +disabledNote
+    +verifyOverview(session,rt,stateLabels)
     +renderLiveCard(session,caps)
     +renderMarks(session)
-    +(caps.runtimeEnabled===false?'<p class="ds-error">'+icon('block')+'Das Ausführen von Projektcode ist auf dem Server deaktiviert. Freischalten mit PROJECT_DASHBOARD_DEV_CHECKS=1 – oder die Prüfung überspringen.</p>':'')
     +'<div class="ds-verify-grid">'
-    +'<section class="ds-card"><h4>'+icon('dns')+'Isolierter Prüfserver <span class="ds-runtime-state is-'+esc(rt.state)+'">'+esc(stateLabels[rt.state]||rt.state)+(rt.state==='running'&&rt.port?' · 127.0.0.1:'+rt.port:'')+'</span></h4>'
-    +'<label class="ds-field"><span>Installation (optional)</span><input type="text" class="ds-mono" data-ds-field="runtime-installCommand" value="'+esc(v.runtime.installCommand)+'" placeholder="z. B. npm ci"'+(running?' disabled':'')+'></label>'
-    +'<label class="ds-field"><span>Startbefehl ($PORT wird gesetzt)</span><input type="text" class="ds-mono" data-ds-field="runtime-startCommand" value="'+esc(v.runtime.startCommand)+'" placeholder="Wird von der KI vorgeschlagen, z. B. npm start"'+(running?' disabled':'')+'></label>'
-    +'<label class="ds-field"><span>Bereit, wenn erreichbar</span><input type="text" class="ds-mono" data-ds-field="runtime-readyPath" value="'+esc(v.runtime.readyPath)+'"'+(running?' disabled':'')+'></label>'
+    +'<section class="ds-card ds-runtime-card"><h4>'+icon('dns')+'Isolierter Prüfserver <span class="ds-runtime-state is-'+esc(rt.phase==='responding'?'starting':rt.state)+'">'+esc(stateLabels[rt.phase||rt.state]||stateLabels[rt.state]||rt.state)+(rt.state==='running'&&rt.port?' · 127.0.0.1:'+rt.port:'')+'</span></h4>'
+    +'<label class="ds-field"><span>Startbefehl ($PORT wird gesetzt)</span><input type="text" class="ds-mono" data-ds-field="runtime-startCommand" value="'+esc(v.runtime.startCommand)+'" placeholder="Wird von der KI vorgeschlagen, z. B. npm start"'+fieldsLocked+'></label>'
+    +'<div class="ds-field-row"><label class="ds-field"><span>Installation (optional)</span><input type="text" class="ds-mono" data-ds-field="runtime-installCommand" value="'+esc(v.runtime.installCommand)+'" placeholder="z. B. npm ci"'+fieldsLocked+'></label>'
+    +'<label class="ds-field ds-field-narrow"><span>Bereit, wenn erreichbar</span><input type="text" class="ds-mono" data-ds-field="runtime-readyPath" value="'+esc(v.runtime.readyPath)+'"'+fieldsLocked+'></label></div>'
     +(rt.error?'<p class="ds-error">'+icon('error')+esc(rt.error)+'</p>':'')
-    +'<div class="ds-actions-inline"><button type="button" class="btn btn-secondary" data-ds-action="runtime-start"'+(running||!v.runtime.startCommand||caps.runtimeEnabled===false?' disabled':'')+'>'+icon('play_arrow')+(rt.state==='running'?'Neu starten':'Starten')+'</button>'
+    +'<div class="ds-actions-inline"><button type="button" class="btn btn-secondary" data-ds-action="runtime-start"'+(running||!v.runtime.startCommand||caps.runtimeEnabled===false?' disabled':'')+'>'+icon(rt.state==='running'?'restart_alt':'play_arrow')+(rt.state==='running'?'Neu starten':'Nur Server starten')+'</button>'
     +'<button type="button" class="btn btn-secondary" data-ds-action="runtime-stop"'+(rt.state==='running'||rt.state==='starting'||rt.state==='installing'?'':' disabled')+'>'+icon('stop')+'Stoppen</button></div>'
-    +'<details class="ds-diff-wrap" data-ds-keep="runtime-logs"><summary>'+icon('terminal')+'Server-Log ('+(v.runtimeLogs||[]).length+')</summary><pre class="ds-raw ds-runtime-log">'+esc(logs||'Noch keine Ausgabe.')+'</pre></details>'
+    +'<details class="ds-diff-wrap ds-runtime-logwrap" data-ds-keep="runtime-logs"'+(rt.state==='failed'?' open':'')+'><summary>'+icon('terminal')+'Server-Log <span class="ds-count">'+(v.runtimeLogs||[]).length+'</span></summary><pre class="ds-raw ds-runtime-log">'+runtimeLogHtml((v.runtimeLogs||[]).slice(-150))+'</pre></details>'
     +'</section>'
-    +'<section class="ds-card"><h4>'+icon('smart_toy')+'Automatische KI-Prüfung (optional)</h4><p class="ds-hint">Die KI erstellt Funktionstests und ein Browser-Szenario und wertet Fehler aus.</p>'
-    +'<label class="ds-field"><span>Prüfauftrag (optional) – was soll die KI besonders prüfen?</span><textarea rows="3" data-ds-field="verify-focus" placeholder="z. B. Liefert /api/login bei falschem Passwort 401? Funktioniert die Suche mit Umlauten?"'+(running?' disabled':'')+'>'+esc(v.focus)+'</textarea></label>'
+    +'<section class="ds-card"><h4>'+icon('smart_toy')+'Automatische KI-Prüfung <span class="ds-chip">optional</span></h4><p class="ds-hint">Die KI erstellt Funktionstests und ein Browser-Szenario, führt sie gegen den Prüfserver aus und wertet Fehler aus.</p>'
+    +'<label class="ds-field"><span>Prüfauftrag – was soll die KI besonders prüfen?</span><textarea rows="3" data-ds-field="verify-focus" placeholder="z. B. Liefert /api/login bei falschem Passwort 401? Funktioniert die Suche mit Umlauten?"'+fieldsLocked+'>'+esc(v.focus)+'</textarea></label>'
+    +'<fieldset class="ds-optgroup"><legend>Umfang</legend>'
     +'<label class="ds-check"><input type="checkbox" data-ds-field="verify-opt-api"'+(v.options.api?' checked':'')+'><span>Funktionstests (Verhalten & Antworten per HTTP)</span></label>'
-    +'<label class="ds-check"><input type="checkbox" data-ds-field="verify-opt-browser"'+(v.options.browser?' checked':'')+(caps.browserAvailable?'':' disabled')+'><span>Live-Browser-Prüfung'+(caps.browserAvailable?'':' (Playwright auf dem Server nicht verfügbar)')+'</span></label>'
-    +'<label class="ds-check"><input type="checkbox" data-ds-field="verify-opt-autoRecheck"'+(v.options.autoRecheck?' checked':'')+'><span>Nach Korrekturen automatisch erneut prüfen</span></label>'
-    +'<label class="ds-field"><span>Browser-Tempo zum Zuschauen</span><select data-ds-field="verify-opt-slowMo">'
+    +'<label class="ds-check"><input type="checkbox" data-ds-field="verify-opt-browser"'+(v.options.browser?' checked':'')+(caps.browserAvailable?'':' disabled')+'><span>Browser-Szenario'+(caps.browserAvailable?'':' (Playwright auf dem Server nicht verfügbar)')+'</span></label>'
+    +'<label class="ds-check"><input type="checkbox" data-ds-field="verify-opt-autoRecheck"'+(v.options.autoRecheck?' checked':'')+'><span>Nach Korrekturen automatisch erneut prüfen</span></label></fieldset>'
+    +'<label class="ds-field ds-field-inline"><span>Browser-Tempo zum Zuschauen</span><select data-ds-field="verify-opt-slowMo">'
     +[[900,'Langsam'],[350,'Normal'],[0,'Schnell']].map(function(item){return '<option value="'+item[0]+'"'+(Number(v.options.slowMo)===item[0]?' selected':'')+'>'+item[1]+'</option>';}).join('')+'</select></label>'
     +'<div class="ds-actions-inline">'+(verifying?'<button type="button" class="btn btn-secondary ds-danger" data-ds-action="verify-stop">'+icon('stop_circle')+'Prüfung stoppen</button>'
       :'<button type="button" class="btn btn-primary" data-ds-action="verify-start"'+(running||caps.runtimeEnabled===false?' disabled':'')+'>'+icon('play_arrow')+'KI-Prüfung starten (Runde '+(v.rounds.length+1)+')</button>')+'</div>'
@@ -5483,6 +5780,7 @@ function renderSide(session){
   var entries=session.log.filter(logPassesFilter).slice(-LOG_RENDER_LIMIT);
   return '<aside class="ds-side">'
     +'<details class="ds-live" data-ds-keep="live" open><summary>'+icon('stream')+'KI-Live-Ausgabe <span id="ds-live-meta" class="ds-live-meta"></span></summary><div id="ds-live-text" class="ds-live-text" role="log" aria-live="polite"></div></details>'
+    +splitter('live','horizontal','Höhe der KI-Live-Ausgabe ändern')
     +'<div class="ds-log-head"><h4>'+icon('receipt_long')+'Protokoll <span id="ds-log-count" class="ds-count">'+session.log.length+'</span></h4>'
     +'<div class="ds-log-tools">'+filters.map(function(item){return '<button type="button" class="ds-filter'+(ui.logFilter===item[0]?' is-active':'')+'" data-ds-action="log-filter" data-filter="'+item[0]+'">'+item[1]+'</button>';}).join('')
     +'<label class="ds-verbose" title="Zeigt vollständige Prompts und KI-Antworten"><input type="checkbox" data-ds-action="toggle-verbose"'+(ui.verbose?' checked':'')+'>Verbose</label>'
@@ -5731,7 +6029,10 @@ function handleAction(action,target){
       startRuntime(session).catch(function(error){if(!isAbort(error)){log(session,'error','Prüfserver',error.message);toast('Prüfserver: '+error.message,true);}})
         .then(function(){endRunner(session);scheduleSave(session);render();});
       return;
-    case 'runtime-stop':stopRuntime(session).then(function(){log(session,'info','Prüfserver','Gestoppt.');});return;
+    case 'runtime-stop':
+      delete liveChecks[session.id];
+      stopRuntime(session).then(function(){log(session,'info','Prüfserver','Gestoppt.');});return;
+    case 'live-connect':openLiveVerification(session);return;
     case 'console-send':sendManualRequest(session);return;
     case 'findings-apply':applyFindings(session);return;
     case 'finding-accept':case 'finding-reject':{
@@ -5968,7 +6269,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,copilotFeed:copilotFeed,editStreamFeed:editStreamFeed,liveFeedItems:liveFeedItems,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderBrowserCard:renderBrowserCard,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,copilotFeed:copilotFeed,editStreamFeed:editStreamFeed,liveFeedItems:liveFeedItems,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderBrowserCard:renderBrowserCard,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,liveCheckSteps:liveCheckSteps,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

@@ -1171,3 +1171,32 @@ test('a lost browser run fails the round and the card shows the planned steps in
   assert.match(unrun,/Szenario wurde nicht ausgeführt/);
   assert.match(unrun,/Klicken[\s\S]*#dark[\s\S]*Dunkelmodus einschalten/);
 });
+
+test('connection check reports each step from config to live frame and explains slow answers and failures',()=>{
+  const {api}=load();
+  const states=input=>Object.fromEntries(api.liveCheckSteps(input).map(step=>[step.id,step.state+': '+step.detail]));
+  const runtime={startCommand:'npm start',installCommand:'',readyPath:'/'};
+  const waiting=states({runtime,rt:{state:'starting',phase:'responding',port:4100},check:{step:'server'},live:null});
+  assert.match(waiting.config,/^ok: npm start/);
+  assert.match(waiting.server,/^ok: .*127\.0\.0\.1:4100/);
+  assert.match(waiting.respond,/^active: Port offen/);
+  assert.match(waiting.browser,/^pending/);
+  const loading=states({runtime,rt:{state:'running',phase:'running',port:4100,readyStatus:200,readyMs:4500,readyPath:'/'},check:{step:'browser'},
+    live:{status:'running',phase:'loading',loadSeconds:12,navTimeout:60,framesSeen:false,connectionLost:false}});
+  assert.match(loading.respond,/^ok: HTTP 200 auf \/ nach 4,5 s/);
+  assert.match(loading.browser,/^ok/);
+  assert.match(loading.page,/^active: .*12 s \(max\. 60 s\)/);
+  assert.match(loading.frame,/^active/);
+  const ready=states({runtime,rt:{state:'running',port:4100,readyStatus:200},check:{},
+    live:{status:'running',phase:'ready',pageStatus:500,url:'/app',loadMs:800,framesSeen:true,connectionLost:false}});
+  assert.match(ready.page,/^warn: HTTP 500 · \/app/);
+  assert.match(ready.frame,/^ok/);
+  const broken=states({runtime:{startCommand:''},rt:{state:'failed',error:'Exit 1'},check:{failed:'config',error:'Kein Startbefehl'},
+    live:{status:'running',phase:'error',loadError:'net::ERR_CONNECTION_REFUSED',connectionLost:true}});
+  assert.equal(broken.config,'error: Kein Startbefehl');
+  assert.equal(broken.server,'error: Exit 1');
+  assert.match(broken.browser,/^error: Verbindung/);
+  assert.equal(broken.page,'error: net::ERR_CONNECTION_REFUSED');
+  const rejected=states({runtime,rt:{state:'stopped'},check:{failed:'server',error:'Kein gültiger Startbefehl'},live:null});
+  assert.equal(rejected.server,'error: Kein gültiger Startbefehl');
+});

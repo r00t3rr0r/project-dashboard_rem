@@ -424,6 +424,14 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    Stoppen beendet den gesamten Prozessbaum (auch abgelöste Dienste und Prozesse, die den Port noch halten); wird eine
    Prüfrunde gestoppt oder wird der Server nicht bereit, wird er sofort beendet. Der Live-Browser erreicht nur
    die geprüfte App und öffentliche Adressen, keine internen Dienste.
+   Die **Verbindungsprüfung** über dem Live-Browser zeigt Schritt für Schritt, wo der Start steht: Startkonfiguration →
+   Prüfserver gestartet → Prüfserver antwortet (HTTP-Status und Dauer) → Live-Browser verbunden → Seite geladen
+   (HTTP-Status, Ladezeit) → Live-Bild übertragen; ein fehlgeschlagener Schritt nennt den Grund. Langsame Antworten
+   werden abgewartet: Sobald der Port offen ist, bekommt die erste Antwort bis zu 30 s zusätzlich, Seitenaufrufe im
+   Live-Browser bis zu 60 s (mit Hinweis und Sekundenanzeige). Stürzt der Prüfserver ab oder bricht die Verbindung
+   ab, zeigt der Live-Browser das sofort mit „Neu starten“ an. Die Grenzen zwischen Hauptbereich und Protokoll,
+   KI-Live-Ausgabe und Protokoll, Live-Ansicht und Entwicklerwerkzeugen sowie die Fenstergröße (Griff oben links)
+   lassen sich ziehen (Pfeiltasten, Doppelklick setzt zurück); die Größen bleiben gespeichert.
    Optional gibt es weiterhin die **automatische KI-Prüfung**: Die KI erstellt aus Auftrag und Diffs HTTP-
    Funktionstests und ein Browser-Szenario, wertet Fehler aus und schlägt Befunde mit Korrekturen vor (Schwere,
    Beleg, bearbeitbarer Code); nach freigegebenen Korrekturen prüft eine neue Runde erneut. Eine Anfrage-Konsole
