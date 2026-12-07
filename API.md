@@ -364,7 +364,7 @@ HTTP-Header des jeweiligen Befehls; er wird nie gespeichert. Jede Sitzung (`sess
 | `POST /api/dev/runtime/start` | `{sessionId, startCommand, installCommand?, readyPath?}` | Anwendung isoliert starten (`$PORT`, Host 127.0.0.1, Umgebung ohne Secrets; max. 3 gleichzeitig, Leerlauf-Stopp 30 min) |
 | `GET /api/dev/runtime?sessionId=&since=` | – | Status (`installing`/`starting`/`running`/`failed`/`stopped`), Port, Fehler und neue Logzeilen |
 | `POST /api/dev/runtime/request` | `{sessionId, method, path, headers?, body?}` | HTTP-Anfrage nur an den isolierten Server (relativer Pfad, keine Weiterleitungen); Antwort mit Status, Headern, Body (gekürzt, Secrets maskiert), Dauer |
-| `POST /api/dev/runtime/stop` | `{sessionId}` | Prüfserver stoppen |
+| `POST /api/dev/runtime/stop` | `{sessionId}` | Prüfserver mit seinem gesamten Prozessbaum stoppen (auch abgelöste Dienste und Prozesse, die den Port noch halten); Antwort `{state, port, portFree, leftoverProcesses}` |
 | `POST /api/dev/browser/run` | `{sessionId, steps[], slowMo?}` | Browser-Szenario in Headless-Chromium starten; Aktionen `goto`, `click`, `fill`, `press`, `select`, `check`, `waitFor`, `expectText`, `expectVisible`, `expectHidden`, `expectUrl`, `wait` |
 | `GET /api/dev/browser?sessionId=&sinceFrame=` | – | Live-Stand: Schritte mit Status/Fehler, aktueller Screenshot (JPEG, nur wenn neu), Konsole, JavaScript- und Netzwerkfehler |
 | `POST /api/dev/browser/stop` | `{sessionId}` | Szenario abbrechen |

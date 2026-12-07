@@ -2817,14 +2817,88 @@ function touchesUi(session){
   });
 }
 
+// The verification has to run the whole project (backend, API and UI as in operation), not only the part a change
+// touches. Server entry points in the repository root are detected from the file tree; their contents (read by
+// loadProjectFacts) tell which environment variables select port and host.
+var STANDARD_ENTRIES=['app.py','main.py','server.py','server.js','app.js','server.mjs'];
+var SERVER_ENTRY_RE=/^(?![\w.-]*test)[\w.-]*(?:server|app|main|serve|wsgi|asgi)\.(?:py|js|mjs|cjs)$/i;
+var SERVER_CODE_RE=/serve_forever|HTTPServer|uvicorn|gunicorn|waitress|Flask\(|FastAPI\(|aiohttp|\.run\(|createServer|\.listen\(|express\(|runserver/;
+var STATIC_SERVER_RE=/\bhttp\.server\b|(?:^|[\s;&|])(?:npx\s+(?:-y\s+)?)?(?:serve|http-server|live-server|lite-server)(?=\s|$)/;
+var PARTIAL_DIR_RE=/^\s*cd\s+(?!\.\/?(?:\s|&|;))([^\s;&]+)\s*(?:&&|;)|\s(?:--prefix|--workspace|--filter|--cwd|-w|-C)[=\s]+([^\s;&]+)/;
+
+function serverEntryCandidates(tree){
+  var root=tree.filter(function(path){return path.indexOf('/')===-1;});
+  var standard=STANDARD_ENTRIES.filter(function(name){return root.indexOf(name)!==-1;});
+  return standard.concat(root.filter(function(path){return SERVER_ENTRY_RE.test(path)&&standard.indexOf(path)===-1;})).slice(0,6);
+}
+
+// Env assignments so a server that reads its own port/host variables (e.g. MYAPP_PORT) listens on $PORT/127.0.0.1.
+function entryEnvPrefix(content){
+  var names=[],re=/(?:os\.environ\.get|os\.getenv|os\.environ\[|process\.env\.|process\.env\[)\s*\(?\s*['"]?([A-Z][A-Z0-9_]*)/g,match;
+  while((match=re.exec(String(content||''))))if(names.indexOf(match[1])===-1)names.push(match[1]);
+  names=names.filter(function(name){return name!=='PORT'&&name!=='HOST'&&!/DB|DATABASE|REDIS|OLLAMA|SMTP|MAIL|POSTGRES|MYSQL|MONGO|PROXY|DEBUG/.test(name);});
+  var port=names.find(function(name){return /(?:^|_)PORT$/.test(name);});
+  var host=names.find(function(name){return /(?:^|_)(?:HOST|BIND|ADDR|ADDRESS)$/.test(name);});
+  return [port?port+'=$PORT':'',host?host+'=127.0.0.1':''].filter(Boolean).join(' ');
+}
+
+async function loadProjectFacts(session){
+  var v=ensureVerification(session),tree=session.analysis&&session.analysis.tree||[];
+  var paths=['package.json','Procfile'].filter(function(name){return tree.indexOf(name)!==-1;}).concat(serverEntryCandidates(tree));
+  var facts={scripts:null,procfileWeb:'',entries:[]};
+  if(paths.length){
+    var files=(await api('POST','/api/dev/files',{sessionId:session.id,paths:paths,maxChars:60000})).files||[];
+    files.filter(function(file){return file.exists;}).forEach(function(file){
+      if(file.path==='package.json'){
+        try{var pkg=JSON.parse(file.content);facts.scripts=Object.keys(pkg&&pkg.scripts||{});}catch(_err){}
+      }else if(file.path==='Procfile'){
+        facts.procfileWeb=((String(file.content).match(/^web:\s*(.+)$/m)||[])[1]||'').trim();
+      }else if(STANDARD_ENTRIES.indexOf(file.path)!==-1||SERVER_CODE_RE.test(file.content)){
+        facts.entries.push({path:file.path,env:entryEnvPrefix(file.content)});
+      }
+    });
+  }
+  v.projectFacts=facts;
+  return facts;
+}
+
+function defaultInstall(tree){
+  function has(name){return tree.indexOf(name)!==-1;}
+  return [has('package.json')?(has('package-lock.json')?'npm ci':'npm install'):'',has('requirements.txt')?'pip install -r requirements.txt':''].filter(Boolean).join(' && ');
+}
+
+// Start of the complete project from the repository root; null when the project has no server of its own.
+function fullProjectStart(session){
+  var tree=session.analysis&&session.analysis.tree||[];
+  function has(name){return tree.indexOf(name)!==-1;}
+  var facts=session.verification&&session.verification.projectFacts||null;
+  if(facts&&facts.procfileWeb)return {installCommand:defaultInstall(tree),startCommand:facts.procfileWeb,readyPath:'/'};
+  if(has('package.json')){
+    var scripts=facts&&facts.scripts;
+    var script=!scripts||scripts.indexOf('start')!==-1?'npm start':scripts.indexOf('dev')!==-1?'npm run dev':'';
+    if(script)return {installCommand:has('package-lock.json')?'npm ci':'npm install',startCommand:script,readyPath:'/'};
+  }
+  if(has('manage.py'))return {installCommand:has('requirements.txt')?'pip install -r requirements.txt':'',startCommand:'python3 manage.py runserver 127.0.0.1:$PORT',readyPath:'/'};
+  var entries=facts?facts.entries:serverEntryCandidates(tree).map(function(path){return {path:path,env:''};});
+  var entry=entries[0];
+  if(!entry)return null;
+  var runner=/\.py$/.test(entry.path)?'python3 ':'node ';
+  return {installCommand:/\.py$/.test(entry.path)&&has('requirements.txt')?'pip install -r requirements.txt':'',startCommand:(entry.env?entry.env+' ':'')+runner+entry.path,readyPath:'/'};
+}
+
+// Why a start command only runs part of a project that has its own server ('' when it is not partial).
+function partialStartReason(start,full){
+  if(!start||!full||STATIC_SERVER_RE.test(full.startCommand)||start===full.startCommand)return '';
+  if(STATIC_SERVER_RE.test(start))return 'liefert nur statische Dateien aus';
+  var dir=start.match(PARTIAL_DIR_RE);
+  return dir?'startet nur „'+(dir[1]||dir[2])+'“':'';
+}
+
 // Fallback when the AI proposes no start command: derived from the files in the repository.
 function guessRuntime(session){
   var tree=session.analysis&&session.analysis.tree||[];
-  function has(name){return tree.indexOf(name)!==-1;}
-  if(has('package.json'))return {installCommand:has('package-lock.json')?'npm ci':'npm install',startCommand:'npm start',readyPath:'/'};
-  if(has('manage.py'))return {installCommand:has('requirements.txt')?'pip install -r requirements.txt':'',startCommand:'python3 manage.py runserver 127.0.0.1:$PORT',readyPath:'/'};
-  var entry=['app.py','main.py','server.py'].find(has);
-  if(entry)return {installCommand:has('requirements.txt')?'pip install -r requirements.txt':'',startCommand:'python3 '+entry,readyPath:'/'};
+  var full=fullProjectStart(session);
+  if(full)return full;
   var page=tree.find(function(path){return /(?:^|\/)index\.html?$/i.test(path);})||tree.find(function(path){return /^[^/]+\.html?$/i.test(path);});
   if(page)return {installCommand:'',startCommand:'python3 -m http.server $PORT --bind 127.0.0.1',readyPath:/(?:^|\/)index\.html?$/i.test(page)?'/'+page.replace(/index\.html?$/i,''):'/'+page};
   return null;
@@ -2857,6 +2931,12 @@ function sanitizeRuntime(session,runtime){
     start=fixed;
   }
   if(/http\.server/.test(start)&&!/--bind\b|\s-b\s/.test(start))start+=' --bind 127.0.0.1';
+  var full=fullProjectStart(session),partial=partialStartReason(start,full);
+  if(partial){
+    notes.push('Startbefehl „'+start+'“ '+partial+' – ersetzt durch den Start des gesamten Projekts');
+    start=full.startCommand;
+    if(!result.installCommand)result.installCommand=full.installCommand;
+  }
   result.startCommand=start;
   result.readyPath=/^\//.test(String(result.readyPath||''))?result.readyPath:'/';
   return {runtime:result,notes:notes};
@@ -2889,14 +2969,26 @@ function buildBrowserScenarioPrompt(session,codeText){
   ].filter(function(line){return line!=='';}).join('\n');
 }
 
+var WHOLE_PROJECT_RULE='- Starte immer das gesamte Projekt (Backend/API, Oberfläche und alle Dienste, die es im Betrieb braucht) aus dem Wurzelverzeichnis – so, wie es im Betrieb läuft. Nie nur statische Dateien (python3 -m http.server, serve) oder ein Teilpaket (cd unterordner, --prefix, --workspace), wenn das Projekt einen eigenen Server hat. Liest der Server Port oder Host aus eigenen Variablen, setze sie im Startbefehl (z. B. "APP_PORT=$PORT APP_HOST=127.0.0.1 python3 server.py").';
+
+function fullStartHint(session){
+  var full=fullProjectStart(session);
+  if(!full||STATIC_SERVER_RE.test(full.startCommand))return '';
+  var entries=(session.verification&&session.verification.projectFacts&&session.verification.projectFacts.entries||[]).map(function(entry){return entry.path;});
+  return '\n## Erkannter Start des gesamten Projekts\n'+(full.installCommand?'Installation: '+full.installCommand+'\n':'')+'Start: '+full.startCommand
+    +(entries.length?'\nServer-Einstiegspunkte: '+entries.join(', '):'');
+}
+
 function buildRuntimeRepairPrompt(session,error,manifestText){
   var v=session.verification;
   return [
     'Der isolierte Prüfserver einer Anwendung startet nicht. Korrigiere Installation, Startbefehl und Bereit-Pfad.',
     'Der Server muss auf 127.0.0.1 und dem Port aus der Umgebungsvariable $PORT lauschen; er läuft ohne Secrets in der Arbeitskopie.',
+    WHOLE_PROJECT_RULE,
     '','## Bisherige Konfiguration','Installation: '+(v.runtime.installCommand||'keine'),'Start: '+v.runtime.startCommand,'Bereit-Pfad: '+v.runtime.readyPath,
     '','## Fehler',clip(error.message||String(error),1500),
     '','## Server-Log (letzte Zeilen)',clip((v.runtimeLogs||[]).slice(-40).map(function(entry){return entry.text;}).join('\n'),4000)||'Keine Ausgabe.',
+    fullStartHint(session),
     '','## Dateibaum (Auszug)',treeForPrompt(session.analysis.tree||[],3000),
     manifestText?'\n## Projekt- und Startdateien\n'+manifestText:'',
     '','Antworte ausschließlich mit genau einem JSON-Objekt: {"installCommand":"","startCommand":"","readyPath":"/","reason":""}',
@@ -2965,6 +3057,7 @@ function buildTestPlanPrompt(session,codeText,manifestText){
     v.focus.trim()?'\n## Prüfauftrag des Nutzers (besonders prüfen)\n'+v.focus.trim():'',
     previousRoundsSummary(session)?'\n## Bisherige Prüfrunden\n'+previousRoundsSummary(session):'',
     v.runtime.startCommand?'\n## Konfigurierter Start\nInstallation: '+(v.runtime.installCommand||'keine')+'\nStart: '+v.runtime.startCommand+'\nBereit-Pfad: '+v.runtime.readyPath:'',
+    fullStartHint(session),
     '','## Dateibaum (Auszug)',treeForPrompt(session.analysis.tree||[],3000),
     manifestText?'\n## Projekt- und Startdateien\n'+manifestText:'',
     '','## Geänderter Code',codeText||'Nicht verfügbar.',
@@ -2973,10 +3066,11 @@ function buildTestPlanPrompt(session,codeText,manifestText){
     'Felder: expect.status = erwarteter HTTP-Status (Zahl oder Liste); bodyContains/bodyNotContains = Textstücke, die in der Antwort (nicht) vorkommen müssen; json = Objekt aus Pfad in der JSON-Antwort (z. B. result oder data.items[0].id) und erwartetem Wert. Fülle alle Werte passend zum Projekt; nichts aus diesem Muster wörtlich übernehmen.',
     'Regeln:',
     '- 3 bis 8 apiTests für die neuen und geänderten Funktionen aus den Diffs inklusive Fehlerfällen (ungültige Eingaben, fehlende Felder); nur Pfade, die im Code existieren. Erwartungen nur so streng, wie der Code es festlegt.',
-    '- Hat die Anwendung keine API, prüfe die ausgelieferten Seiten per GET. Statische Seiten startest du mit "python3 -m http.server $PORT --bind 127.0.0.1".',
+    '- Hat die Anwendung keine API, prüfe die ausgelieferten Seiten per GET. Nur wenn das Projekt keinen eigenen Server hat (reine statische Seiten), startest du es mit "python3 -m http.server $PORT --bind 127.0.0.1".',
     BROWSER_RULES,
     touchesUi(session)?'- Die Umsetzung ändert die Oberfläche: "browser" ist Pflicht und muss die umgesetzte Funktion im Browser verifizieren.':'- Ohne Oberfläche: "browser": null.',
     '- runtime: Startbefehl, der den Server auf 127.0.0.1 und dem Port aus $PORT startet; readyPath = Pfad, der nach dem Start mit HTTP 2xx/3xx antwortet.',
+    WHOLE_PROJECT_RULE,
     '- installCommand: "npm ci" nur, wenn package-lock.json im Dateibaum steht, sonst "npm install"; leer lassen, wenn es keine Abhängigkeiten gibt (z. B. package.json ohne dependencies oder reines Python ohne requirements.txt).',
     '- Übernimm einen bereits konfigurierten Start, außer er ist offensichtlich falsch.'
   ].filter(function(line){return line!=='';}).join('\n');
@@ -3052,6 +3146,33 @@ async function pollRuntime(session,until){
   }
 }
 
+// The running server may only be reused when it runs the current code with the current start configuration.
+function runtimeSignature(session,runtime){
+  var commits=session.execution&&session.execution.commits||[];
+  return JSON.stringify([runtime.installCommand||'',runtime.startCommand||'',runtime.readyPath||'/',commits.length,commits.length?commits[commits.length-1].sha:'']);
+}
+
+// Reads start-relevant files (manifests and server entry points) and the facts used to start the whole project.
+async function readProjectSetup(session){
+  var tree=session.analysis&&session.analysis.tree||[];
+  try{await loadProjectFacts(session);}
+  catch(error){if(isAbort(error))throw error;log(session,'debug','Prüfserver','Startdateien nicht ausgewertet: '+error.message);}
+  var manifests=MANIFEST_FILES.filter(function(name){return tree.indexOf(name)!==-1;}).concat(serverEntryCandidates(tree))
+    .filter(function(path,index,list){return list.indexOf(path)===index;}).slice(0,8);
+  return manifests.length?await readFilesBlock(session,manifests,10000):'';
+}
+
+async function ensureRuntime(session,manifestText){
+  var v=ensureVerification(session);
+  if(v.runtimeState&&v.runtimeState.state==='running'){
+    if(v.runtimeSignature&&v.runtimeSignature===runtimeSignature(session,sanitizeRuntime(session,v.runtime).runtime)){
+      var state=await pollRuntime(session);
+      if(state.state==='running'){log(session,'info','Prüfserver','Läuft bereits mit dem aktuellen Stand auf 127.0.0.1:'+state.port+' – wird weiterverwendet.');return state;}
+    }else log(session,'info','Prüfserver','Code oder Startkonfiguration haben sich seit dem Start geändert – der Prüfserver startet neu.');
+  }
+  return await startRuntimeWithRepair(session,manifestText);
+}
+
 async function startRuntime(session){
   var v=ensureVerification(session);
   var checked=sanitizeRuntime(session,v.runtime);
@@ -3059,22 +3180,27 @@ async function startRuntime(session){
     if(!adoptRuntime(session,checked.runtime,'Startkonfiguration geprüft'))throw new Error('Kein gültiger Startbefehl für den Prüfserver. Bitte im Bereich „Isolierter Prüfserver“ eintragen.');
   }
   if(!v.runtime.startCommand.trim())throw new Error('Kein Startbefehl für den Prüfserver angegeben.');
-  log(session,'info','Prüfserver','Starte isoliert: '+(v.runtime.installCommand?v.runtime.installCommand+' && ':'')+v.runtime.startCommand);
-  v.runtimeLogs=[];v.runtimeLogSeq=0;
+  log(session,'info','Prüfserver','Starte das gesamte Projekt isoliert: '+(v.runtime.installCommand?v.runtime.installCommand+' && ':'')+v.runtime.startCommand);
+  v.runtimeLogs=[];v.runtimeLogSeq=0;v.runtimeSignature='';
   await api('POST','/api/dev/runtime/start',{sessionId:session.id,installCommand:v.runtime.installCommand,startCommand:v.runtime.startCommand,readyPath:v.runtime.readyPath});
   var state=await pollRuntime(session,function(item){return item.state==='running'||item.state==='failed'||item.state==='stopped';});
   if(state.state!=='running'){
     var tail=(v.runtimeLogs||[]).slice(-6).map(function(entry){return entry.text;}).join(' | ');
     throw new Error((state.error||'Der Prüfserver ist nicht gestartet.')+(tail?' Letzte Ausgabe: '+clip(tail,400):'')+' Startbefehl/Installation im Bereich „Isolierter Prüfserver“ anpassen und erneut prüfen.');
   }
+  v.runtimeSignature=runtimeSignature(session,v.runtime);
   log(session,'success','Prüfserver','Läuft isoliert auf 127.0.0.1:'+state.port+'.');
   return state;
 }
 
-async function stopRuntime(session){
-  try{await api('POST','/api/dev/runtime/stop',{sessionId:session.id});}catch(_err){}
-  var v=ensureVerification(session);
-  v.runtimeState={state:'stopped'};
+// Ends the server with its whole process tree; the server reports whether the port was released.
+async function stopRuntime(session,reason){
+  var v=ensureVerification(session),result=null;
+  try{result=await api('POST','/api/dev/runtime/stop',{sessionId:session.id});}
+  catch(error){log(session,'warn','Prüfserver','Stoppen fehlgeschlagen: '+error.message);}
+  v.runtimeState={state:'stopped'};v.runtimeSignature='';
+  if(result&&result.portFree===false)log(session,'warn','Prüfserver','Gestoppt, aber Port '+result.port+' ist noch belegt – ein Prozess des Projekts hat sich nicht beenden lassen.');
+  else if(reason)log(session,'info','Prüfserver',reason);
   render();
 }
 
@@ -3185,14 +3311,13 @@ async function runVerificationRound(session){
   log(session,'info','Prüfung','Prüfrunde '+round.n+' gestartet'+(v.focus.trim()?' · Prüfauftrag: '+clip(v.focus.trim(),160):'')+'.');
   syncTask(session);
   render();
+  var runtimeReady=false;
   try{
     setVerifyPhase(session,round,'plan','active','Geänderten Code und Startdateien lesen …');
     // The diffs already carry the changes, so the full files get a smaller share: long prompts make small models loop.
     var budget=Math.floor((Number(session.settings.contextChars)||60000)*0.25);
     var codeText=await readFilesBlock(session,changedFiles(session),budget);
-    var tree=session.analysis.tree||[];
-    var manifests=MANIFEST_FILES.filter(function(name){return tree.indexOf(name)!==-1;}).slice(0,6);
-    var manifestText=await readFilesBlock(session,manifests,8000);
+    var manifestText=await readProjectSetup(session);
     var testPlan;
     try{
       var plan=await aiJson(session,'Prüfplan',buildTestPlanPrompt(session,codeText,manifestText),{maxTokens:5000,salvage:function(data){
@@ -3237,8 +3362,8 @@ async function runVerificationRound(session){
     setVerifyPhase(session,round,'plan','done',round.tests.length+' Tests'+(round.browser?' + Browser-Szenario':''));
 
     setVerifyPhase(session,round,'runtime','active',v.runtime.startCommand);
-    var runtime=v.runtimeState&&v.runtimeState.state==='running'?await pollRuntime(session):null;
-    if(!runtime||runtime.state!=='running')runtime=await startRuntimeWithRepair(session,manifestText);
+    var runtime=await ensureRuntime(session,manifestText);
+    runtimeReady=true;
     setVerifyPhase(session,round,'runtime','done','127.0.0.1:'+runtime.port);
 
     if(round.tests.length){
@@ -3294,6 +3419,10 @@ async function runVerificationRound(session){
     round.finishedAt=nowIso();
     round.phases.forEach(function(phase){if(phase.status==='active')phase.status=isAbort(error)?'skipped':'error';});
     log(session,isAbort(error)?'warn':'error','Prüfung','Prüfrunde '+round.n+(isAbort(error)?' gestoppt.':' fehlgeschlagen: '+error.message));
+    // A stopped round ends its browser run and server; a server that never became ready (still installing/starting
+    // or failed) is ended too. A ready server keeps running for the live check until the verification is finished.
+    if(isAbort(error))await api('POST','/api/dev/browser/stop',{sessionId:session.id}).catch(function(){});
+    if(isAbort(error)||!runtimeReady)await stopRuntime(session,'Gestoppt, weil die Prüfrunde '+(isAbort(error)?'gestoppt wurde':'fehlgeschlagen ist')+'.');
   }finally{
     if(session.liveBrowser)session.liveBrowser.state='done';
     endRunner(session);
@@ -4664,10 +4793,9 @@ async function openLiveVerification(session){
   ui.stageView='verify';
   startRunner(session,'verify');
   render();
+  var runtimeReady=false;
   try{
-    var tree=session.analysis.tree||[];
-    var manifests=MANIFEST_FILES.filter(function(name){return tree.indexOf(name)!==-1;}).slice(0,6);
-    var manifestText=manifests.length?await readFilesBlock(session,manifests,8000):'';
+    var manifestText=await readProjectSetup(session);
     if(!v.runtime.startCommand){
       try{
         var answer=await aiJson(session,'Prüfserver-Start',buildRuntimeRepairPrompt(session,new Error('Für diese Anwendung ist noch kein Startbefehl konfiguriert. Schlage Installation, Start und Bereit-Pfad vor.'),manifestText),{maxTokens:1500});
@@ -4683,8 +4811,8 @@ async function openLiveVerification(session){
         adoptRuntime(session,guessed,'Start aus dem Dateibaum abgeleitet');
       }
     }
-    var runtime=v.runtimeState&&v.runtimeState.state==='running'?await pollRuntime(session):null;
-    if(!runtime||runtime.state!=='running')await startRuntimeWithRepair(session,manifestText);
+    await ensureRuntime(session,manifestText);
+    runtimeReady=true;
     var controller=liveController(session);
     if(controller){
       await controller.start(v.runtime.readyPath||'/');
@@ -4692,6 +4820,7 @@ async function openLiveVerification(session){
     }
   }catch(error){
     if(!isAbort(error)){log(session,'error','Live-Browser',error.message);toast('Live-Browser: '+error.message,true);}
+    if(!runtimeReady)await stopRuntime(session,'Gestoppt, weil der Start '+(isAbort(error)?'abgebrochen wurde':'fehlgeschlagen ist')+'.');
   }finally{
     endRunner(session);updateProgress(session);syncTask(session);scheduleSave(session,true);render();
   }
@@ -5421,7 +5550,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderBrowserCard:renderBrowserCard,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderBrowserCard:renderBrowserCard,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

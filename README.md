@@ -413,8 +413,16 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    localStorage, sessionStorage und Cookies. Ausgewählte Elemente lassen sich mit einer Notiz **markieren**; auf
    Wunsch erstellt die KI daraus Korrekturvorschläge (Code zu den Markierungen wird gesucht), die wie Befunde
    freigegeben, committet und gepusht werden – danach öffnet sich der Live-Browser auf dem neu gestarteten Server.
-   Der Startbefehl wird von der KI vorgeschlagen, gegen den Dateibaum geprüft (Manifest-Dateien, `$PORT`) und sonst
-   aus dem Dateibaum abgeleitet; Startfehler werden anhand des Server-Logs korrigiert. Der Live-Browser erreicht nur
+   Der Prüfserver startet immer das **gesamte Projekt** aus dem Wurzelverzeichnis (Backend/API und Oberfläche),
+   nicht nur den geänderten Teil: Der Startbefehl wird von der KI vorgeschlagen, gegen den Dateibaum geprüft
+   (Manifest-Dateien, `$PORT`) und sonst abgeleitet (`Procfile`, `package.json`-Skripte, `manage.py` oder ein
+   Server-Einstiegspunkt wie `storage_server.py`; eigene Port-/Host-Variablen des Servers werden auf `$PORT` und
+   127.0.0.1 gesetzt). Ein Start, der nur statische Dateien ausliefert (`http.server`, `serve`) oder nur ein
+   Teilpaket startet (`cd apps/web && …`, `--workspace`), wird bei Projekten mit eigenem Server durch den Gesamtstart
+   ersetzt. Startfehler werden anhand des Server-Logs korrigiert. Eine Prüfrunde nutzt einen laufenden Server nur
+   weiter, wenn er mit dem aktuellen Commit und derselben Startkonfiguration läuft, sonst startet sie ihn neu.
+   Stoppen beendet den gesamten Prozessbaum (auch abgelöste Dienste und Prozesse, die den Port noch halten); wird eine
+   Prüfrunde gestoppt oder wird der Server nicht bereit, wird er sofort beendet. Der Live-Browser erreicht nur
    die geprüfte App und öffentliche Adressen, keine internen Dienste.
    Optional gibt es weiterhin die **automatische KI-Prüfung**: Die KI erstellt aus Auftrag und Diffs HTTP-
    Funktionstests und ein Browser-Szenario, wertet Fehler aus und schlägt Befunde mit Korrekturen vor (Schwere,

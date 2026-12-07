@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -95,6 +96,41 @@ class RuntimeTest(unittest.TestCase):
         state = wait_for(lambda: dev_runtime.status('session-0004')['state'] == 'failed' and dev_runtime.status('session-0004'))
         self.assertEqual(state['error'], 'Installation fehlgeschlagen (Exit 1).')
         self.assertTrue(os.path.isdir(os.path.join(self.tmp.name, 'node_modules', 'keep')))
+
+    def alive(self, pid):
+        return any(row[0] == pid for row in dev_runtime._process_table())
+
+    def test_stop_ends_the_whole_project_including_detached_services_and_frees_the_port(self):
+        # The app starts a service in its own session (like a daemonised backend); stop must still end it.
+        start = (sys.executable + ' -c "import os,subprocess,sys; p=subprocess.Popen([\'sleep\',\'300\'], start_new_session=True); '
+                 'open(\'backend.pid\',\'w\').write(str(p.pid)); os.execv(sys.executable,[sys.executable,\'app.py\'])"')
+        dev_runtime.start('session-0005', self.tmp.name, start)
+        state = wait_for(lambda: dev_runtime.status('session-0005')['state'] in ('running', 'failed') and dev_runtime.status('session-0005'))
+        self.assertEqual(state['state'], 'running', state.get('error'))
+        with open(os.path.join(self.tmp.name, 'backend.pid')) as handle:
+            backend = int(handle.read().strip())
+        self.assertTrue(self.alive(backend))
+        result = dev_runtime.stop('session-0005')
+        self.assertEqual((result['state'], result['portFree'], result['leftoverProcesses']), ('stopped', True, 0))
+        self.assertFalse(self.alive(backend))
+
+    @unittest.skipUnless(shutil.which('lsof'), 'lsof nicht verfügbar')
+    def test_stop_ends_a_double_forked_server_that_still_holds_the_port(self):
+        start = (sys.executable + ' -c "import subprocess,sys; subprocess.Popen([sys.executable,\'app.py\'], start_new_session=True)"; '
+                 'exec sleep 300')
+        dev_runtime.start('session-0007', self.tmp.name, start)
+        state = wait_for(lambda: dev_runtime.status('session-0007')['state'] in ('running', 'failed') and dev_runtime.status('session-0007'))
+        self.assertEqual(state['state'], 'running', state.get('error'))
+        result = dev_runtime.stop('session-0007')
+        self.assertTrue(result['portFree'])
+        self.assertFalse(dev_runtime._port_in_use(state['port']))
+
+    def test_stop_during_installation_never_starts_the_server(self):
+        dev_runtime.start('session-0006', self.tmp.name, 'touch started; exec ' + sys.executable + ' app.py', 'sleep 1')
+        wait_for(lambda: dev_runtime.status('session-0006')['state'] == 'installing')
+        self.assertEqual(dev_runtime.stop('session-0006')['state'], 'stopped')
+        time.sleep(1.5)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, 'started')))
 
     @unittest.skipUnless(dev_browser.available(), 'Playwright nicht installiert')
     def test_browser_scenario_streams_frames_and_reports_failed_expectations(self):

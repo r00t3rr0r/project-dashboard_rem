@@ -3,7 +3,8 @@
 Starts the project's app from a session working copy as its own process group on a free 127.0.0.1 port, with an
 environment stripped of dashboard settings and secrets. HTTP requests from the verification step are only sent to
 that port and never follow redirects, so tests cannot reach other hosts. Runtimes stop on request, when idle for
-IDLE_SECONDS, or when the dashboard server exits. Running project code is only allowed when the server enables it
+IDLE_SECONDS, or when the dashboard server exits; stopping ends the whole process tree of the project (also services
+that left the process group) and releases the port. Running project code is only allowed when the server enables it
 (PROJECT_DASHBOARD_DEV_CHECKS=1, checked by the caller).
 """
 
@@ -101,20 +102,119 @@ def _pump(runtime, stream, source):
     stream.close()
 
 
-def _kill(process):
-    if not process or process.poll() is not None:
-        return
+def _process_table():
     try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        return
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
+        output = subprocess.run(['ps', '-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'pgid=', '-o', 'stat='],
+                                capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit() and not parts[3].startswith('Z'):
+            rows.append((int(parts[0]), int(parts[1]), int(parts[2])))
+    return rows
+
+
+def _tree(roots, known=()):
+    """Live processes of a runtime: the process groups led by `roots` and every descendant, including processes that
+    left the group (setsid, daemonised backends) while their parent was still known."""
+    roots = set(roots)
+    rows = _process_table()
+    alive = {pid for pid, _ppid, _pgid in rows}
+    members = {pid for pid, _ppid, pgid in rows if pid in roots or pgid in roots} | (set(known) & alive)
+    children = collections.defaultdict(list)
+    for pid, ppid, _pgid in rows:
+        children[ppid].append(pid)
+    stack = list(members)
+    while stack:
+        for child in children[stack.pop()]:
+            if child not in members:
+                members.add(child)
+                stack.append(child)
+    members.difference_update({os.getpid(), os.getppid(), 0, 1})
+    return members
+
+
+def _signal(pids, sig, groups=()):
+    for pgid in groups:
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
         except (ProcessLookupError, PermissionError):
             pass
+
+
+def _terminate(roots, process=None, grace=5):
+    """SIGTERM to the process trees of `roots`, SIGKILL after `grace` seconds; returns the pids that survived."""
+    roots = {pid for pid in roots if pid and pid not in (os.getpid(), os.getpgrp())}
+    if not roots:
+        return set()
+    pids = _tree(roots)
+    _signal(pids, signal.SIGTERM, roots)
+    deadline = time.monotonic() + grace
+    while True:
+        if process:
+            process.poll()
+        pids = _tree(roots, pids)
+        if not pids or time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+    if pids:
+        _signal(pids, signal.SIGKILL, roots)
+        time.sleep(0.3)
+    if process:
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+    return _tree(roots, pids)
+
+
+def _kill(process, grace=5):
+    """Stops the whole process tree of a runtime command, also after its leader exited."""
+    return _terminate({process.pid}, process, grace) if process else set()
+
+
+def _port_in_use(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex(('127.0.0.1', port)) == 0
+
+
+def _port_owners(port):
+    try:
+        output = subprocess.run(['lsof', '-nP', '-t', '-iTCP:' + str(port), '-sTCP:LISTEN'],
+                                capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {int(line) for line in output.split() if line.isdigit()}
+
+
+def _wait_port_free(port, timeout=3):
+    deadline = time.monotonic() + timeout
+    while _port_in_use(port):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
+def _release_port(runtime):
+    """The port was assigned to this runtime only: a process still listening on it after the process tree was ended
+    escaped the tree (double fork) and is ended as well."""
+    if _wait_port_free(runtime.port, 1.5):
+        return True, set()
+    owners = _port_owners(runtime.port)
+    if owners:
+        runtime.log('Port ' + str(runtime.port) + ' ist nach dem Stoppen noch belegt (PID ' + ', '.join(map(str, sorted(owners)))
+                    + ') – der abgelöste Prozess wird beendet.', 'system')
+    survivors = _terminate(owners, grace=3)
+    return _wait_port_free(runtime.port, 2), survivors
 
 
 def _probe(port, path):
@@ -131,13 +231,25 @@ def _probe(port, path):
 _BROKEN_NODE_MODULES = re.compile(r'ENOTEMPTY|errno -39|EEXIST: file already exists|ERR_PNPM_ENOENT', re.IGNORECASE)
 
 
+def _spawn(runtime, command, env):
+    """Starts a command of the runtime unless it is being stopped; spawning and stop() share the lock, so a stop that
+    arrives between installation and start can never leave an unowned server behind."""
+    with _lock:
+        if runtime.stopping:
+            return None
+        process = subprocess.Popen(['/bin/bash', '-c', command], cwd=runtime.path, env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        runtime.process = process
+        return process
+
+
 def _run_install(runtime, env):
     runtime.log('$ ' + runtime.install_command, 'system')
     first_seq = runtime.log_seq
     try:
-        install = subprocess.Popen(['/bin/bash', '-c', runtime.install_command], cwd=runtime.path, env=env,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-        runtime.process = install
+        install = _spawn(runtime, runtime.install_command, env)
+        if not install:
+            return -1, ''
         reader = threading.Thread(target=_pump, args=(runtime, install.stdout, 'install'), daemon=True)
         reader.start()
         code = install.wait(timeout=INSTALL_TIMEOUT_SECONDS)
@@ -189,13 +301,15 @@ def _boot(runtime):
         with _lock:
             runtime.state = 'starting'
     runtime.log('$ ' + runtime.start_command + '   (PORT=' + str(runtime.port) + ')', 'system')
-    process = subprocess.Popen(['/bin/bash', '-c', runtime.start_command], cwd=runtime.path, env=env,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-    runtime.process = process
+    process = _spawn(runtime, runtime.start_command, env)
+    if not process:
+        return
     threading.Thread(target=_pump, args=(runtime, process.stdout, 'app'), daemon=True).start()
     deadline = time.monotonic() + READY_TIMEOUT_SECONDS
     while time.monotonic() < deadline and not runtime.stopping:
         if process.poll() is not None:
+            # Services the start command spawned (e.g. a backend next to the frontend) must not outlive it.
+            _kill(process, grace=2)
             with _lock:
                 runtime.state, runtime.exit_code = 'failed', process.returncode
                 runtime.error = 'Der Server hat sich beendet (Exit ' + str(process.returncode) + '), bevor er erreichbar war.'
@@ -218,12 +332,16 @@ def _boot(runtime):
 
 
 def _watch_exit(runtime):
-    code = runtime.process.wait()
+    process = runtime.process
+    code = process.wait()
     with _lock:
-        if runtime.state == 'running' and not runtime.stopping:
+        crashed = runtime.state == 'running' and not runtime.stopping
+        if crashed:
             runtime.state, runtime.exit_code = 'failed', code
             runtime.error = 'Der Server hat sich unerwartet beendet (Exit ' + str(code) + ').'
     runtime.log('Prozess beendet (Exit ' + str(code) + ').', 'system')
+    if crashed:
+        _kill(process, grace=2)
 
 
 def start(session_id, path, start_command, install_command='', ready_path='/'):
@@ -248,14 +366,20 @@ def start(session_id, path, start_command, install_command='', ready_path='/'):
 
 
 def stop(session_id):
+    """Stops the runtime with its whole process tree and reports whether its port was released."""
     with _lock:
         runtime = _runtimes.pop(session_id, None)
-    if not runtime:
-        return {'ok': True, 'state': 'stopped'}
-    runtime.stopping = True
-    _kill(runtime.process)
-    runtime.state = 'stopped'
-    return {'ok': True, 'state': 'stopped'}
+        if not runtime:
+            return {'ok': True, 'state': 'stopped'}
+        runtime.stopping = True
+        process = runtime.process
+    survivors = _kill(process)
+    port_free, escaped = _release_port(runtime)
+    survivors |= escaped
+    with _lock:
+        runtime.state = 'stopped'
+    runtime.log('Gestoppt' + ('' if port_free else ' – Port ' + str(runtime.port) + ' ist weiterhin belegt') + '.', 'system')
+    return {'ok': True, 'state': 'stopped', 'port': runtime.port, 'portFree': port_free, 'leftoverProcesses': len(survivors)}
 
 
 def status(session_id, since=0):

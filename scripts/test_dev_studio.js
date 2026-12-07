@@ -449,7 +449,8 @@ test('after the implementation the server for the live check starts by itself; t
     JSON.stringify({installCommand:'npm ci',startCommand:'npm start',readyPath:'/'}),
     JSON.stringify({installCommand:'',startCommand:'python3 -m http.server $PORT --bind 127.0.0.1 --directory public',readyPath:'/'}),
     JSON.stringify({runtime:{startCommand:''},apiTests:[],browser:null}),
-    JSON.stringify({name:'Dunkelmodus',steps:[{action:'goto',path:'/'},{action:'click',selector:'#dark'},{action:'expectVisible',selector:'body.dark'}]})
+    JSON.stringify({name:'Dunkelmodus',steps:[{action:'goto',path:'/'},{action:'click',selector:'#dark'},{action:'expectVisible',selector:'body.dark'}]}),
+    JSON.stringify({runtime:{startCommand:''},apiTests:[],browser:{name:'Dunkelmodus',steps:[{action:'goto',path:'/'},{action:'click',selector:'#dark'}]}})
   ];
   const {api}=load({fetch,LocalOllama:{generate:async(_path,payload)=>{prompts.push(payload.devPrompt||payload.prompt);return {text:answers[prompts.length-1],model:'m'};}}});
   const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
@@ -477,6 +478,34 @@ test('after the implementation the server for the live check starts by itself; t
   assert.equal(round.browser.name,'Dunkelmodus');
   assert.equal(calls.find(call=>call.url==='/api/dev/browser/run').body.steps.length,3);
   assert.equal(starts,2,'the running server is reused');
+
+  session.execution.commits.push({sha:'c'.repeat(40),title:'fix'});
+  await api.runVerificationRound(session);
+  assert.equal(session.verification.rounds[1].status,'done',session.verification.rounds[1].error);
+  assert.equal(starts,3,'a server started before the latest commit is restarted');
+});
+
+test('a round whose server never becomes ready stops it instead of leaving it behind',async()=>{
+  const calls=[];
+  const fetch=async(url,init)=>{
+    calls.push(url);
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true,browserAvailable:false});
+    if(url==='/api/dev/files')return reply({files:[]});
+    if(url.startsWith('/api/dev/runtime?'))return reply({state:'failed',error:'Der Server hat sich beendet (Exit 1)',logs:[]});
+    if(url==='/api/dev/runtime/stop')return reply({ok:true,state:'stopped',port:4321,portFree:true});
+    return reply({ok:true});
+  };
+  const {api}=load({fetch,LocalOllama:{generate:async()=>{throw new Error('KI aus');}}});
+  const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'X',title:'X',status:'verifying',execution:{commits:[]},analysis:{tree:['app.py']}});
+  session.plan=api.normalizePlan({steps:[{title:'a',files:['app.py']}]});
+  session.plan.steps[0].status='done';
+  await api.runVerificationRound(session);
+  assert.equal(session.verification.rounds[0].status,'failed');
+  assert.ok(calls.includes('/api/dev/runtime/stop'));
+  assert.equal(session.verification.runtimeState.state,'stopped');
 });
 
 test('marked elements become AI correction proposals that reopen the live check after applying',async()=>{
@@ -566,21 +595,38 @@ test('a looping test plan keeps its complete part and a failed plan falls back t
   assert.ok(second.session.log.some(entry=>/Basis-Prüfplan/.test(entry.msg)));
 });
 
-test('proposed server starts are checked against the repository and use $PORT',()=>{
-  const {api}=load();
+test('proposed server starts are checked against the repository, use $PORT and start the whole project',async()=>{
+  const {api}=load({fetch:async(url,init)=>{
+    const body=JSON.parse(init.body);
+    const contents={'storage_server.py':"HOST = os.environ.get('PROJECT_DASHBOARD_STORAGE_HOST', '0.0.0.0')\nPORT = int(os.environ.get('PROJECT_DASHBOARD_STORAGE_PORT', '8766'))\nOLLAMA_PORT = os.environ.get('OLLAMA_PORT')\nhttpd.serve_forever()",
+      'hosting_server.py':'print(1)','package.json':'{"scripts":{"dev":"vite"}}'};
+    return {ok:true,status:200,json:async()=>({files:body.paths.map(path=>({path,exists:path in contents,content:contents[path]}))})};
+  }});
   const session=api.createSession({id:'p1',title:'Dashboard',github:{owner:'acme',repo:'dash'}});
   session.analysis={tree:['app.html','storage_server.py','modules/app.js']};
   const broken=api.sanitizeRuntime(session,{installCommand:'npm ci',startCommand:'python3 -m http.server 8766',readyPath:'/app.html'});
   assert.equal(broken.runtime.installCommand,'');
-  assert.equal(broken.runtime.startCommand,'python3 -m http.server $PORT --bind 127.0.0.1');
+  assert.equal(broken.runtime.startCommand,'python3 storage_server.py','a static server would test the UI without its backend');
   assert.equal(broken.runtime.readyPath,'/app.html');
-  assert.equal(api.sanitizeRuntime(session,{startCommand:'python3 -m http.server $PORT --bind 127.0.0.1'}).notes.length,0);
+  assert.ok(broken.notes.some(note=>/nur statische Dateien/.test(note)));
+  await api.loadProjectFacts(session);
+  const full='PROJECT_DASHBOARD_STORAGE_PORT=$PORT PROJECT_DASHBOARD_STORAGE_HOST=127.0.0.1 python3 storage_server.py';
+  assert.equal(api.guessRuntime(session).startCommand,full);
+  assert.equal(api.sanitizeRuntime(session,{startCommand:'python3 -m http.server $PORT --bind 127.0.0.1'}).runtime.startCommand,full);
+  assert.equal(api.sanitizeRuntime(session,{startCommand:full}).notes.length,0);
   assert.equal(api.sanitizeRuntime(session,{startCommand:'python3 manage.py runserver 0.0.0.0:8000'}).runtime.startCommand,'');
   assert.equal(api.sanitizeRuntime(session,{startCommand:'uvicorn app:api --port 8000'}).runtime.startCommand,'uvicorn app:api --port $PORT');
-  session.analysis.tree.push('package.json');
-  assert.equal(api.sanitizeRuntime(session,{installCommand:'npm ci',startCommand:'npm start'}).runtime.installCommand,'npm install');
+  session.analysis.tree=['package.json','apps/web/package.json','apps/api/server.js','hosting_server.py'];
+  await api.loadProjectFacts(session);
+  assert.equal(session.verification.projectFacts.entries.length,0,'files without server code are no entry points');
+  const sub=api.sanitizeRuntime(session,{installCommand:'npm ci',startCommand:'cd apps/web && npm start'});
+  assert.equal(sub.runtime.startCommand,'npm run dev');
+  assert.equal(sub.runtime.installCommand,'npm install');
+  assert.ok(sub.notes.some(note=>/startet nur „apps\/web“/.test(note)));
   session.analysis.tree=['app.html'];
+  session.verification.projectFacts=null;
   assert.deepEqual(JSON.parse(JSON.stringify(api.guessRuntime(session))),{installCommand:'',startCommand:'python3 -m http.server $PORT --bind 127.0.0.1',readyPath:'/app.html'});
+  assert.equal(api.sanitizeRuntime(session,{startCommand:'python3 -m http.server $PORT --bind 127.0.0.1'}).notes.length,0,'static projects keep the static server');
 });
 
 test('a tab opened before a server update does not start runs with outdated code',async()=>{
