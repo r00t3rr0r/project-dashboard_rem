@@ -3351,6 +3351,12 @@ async function validateTestEnv(session,proposal){
   return proposal;
 }
 
+function fullDatabaseNote(session){
+  var data=ui.testdata[session.id]&&ui.testdata[session.id].data;
+  var full=data&&(data.datasets||[]).some(function(item){return (item.kind==='sqlite'||item.kind==='sql')&&item.mode==='replace';});
+  return full?'- Es wird eine vollständige Testdatenbank importiert ('+data.config.target+'): setupCommand entfällt dann. Lege Test-Logins im setupScript an, indem du vorhandene Benutzer-Datensätze um Anmeldedaten ergänzt oder neue hinzufügst – alle übrigen Daten bleiben unverändert.':'';
+}
+
 function scriptFilesHint(session){
   var tree=session.analysis&&session.analysis.tree||[];
   var scripts=tree.filter(function(path){return /\.(?:py|js|mjs|cjs|ts|sh)$/.test(path)&&/(?:^|\/)(?:scripts?|bin|tools|seeds?|db|database|migrations?)\//i.test(path);}).slice(0,60);
@@ -3377,6 +3383,8 @@ function buildTestEnvPrompt(session,filesText,snippetsText){
     '- setupCommand: Shell-Befehl, der VOR dem Start Schema/Migrationen und Testdaten mit den Mitteln des Projekts anlegt (z. B. "npm run migrate && npm run seed", "python3 manage.py migrate --noinput && python3 manage.py loaddata demo"). Leer, wenn nichts nötig ist.',
     '- env: Testwerte für Umgebungsvariablen, die die Anwendung zum Laufen braucht (Objekt KEY → Wert), z. B. eine lokale SQLite-Datenbank im Projektordner, Test-Admin-Daten für Seeds, deaktivierter Mailversand. Keine echten Secrets, keine externen Dienste; PORT/HOST nicht setzen.',
     '- setupScript: nur wenn das Projekt keinen eigenen Seed-Mechanismus hat: {"language":"python|node|bash","content":"…"} – ein Skript, das im Projektwurzelverzeichnis läuft und Test-Logins und Testdaten genau so anlegt, wie die Anwendung sie speichert (gleiches Format, gleiches Passwort-Hashing wie im gezeigten Code). Es muss wiederholbar sein (vorhandene Einträge aktualisieren statt doppelt anlegen) und darf nur Dateien/Datenbanken im Projektordner ändern, die nicht versioniert sind.',
+    '- Trenne: setupCommand legt Schema und Beispieldaten an (Seeds); setupScript ergänzt nur Test-Logins und fehlende Daten – es ruft keine Seeds auf und löscht oder überschreibt keine vorhandenen Datensätze (außer den Login-Feldern der Testzugänge).',
+    fullDatabaseNote(session),
     '- Gibt es ein Seed-Skript des Projekts, das Daten ohne Anmeldedaten anlegt, rufe es auf und ergänze die Logins danach im selben Speicher (Datensätze anhand ihrer IDs aktualisieren). Prüfe im Skript, ob erwartete Strukturen vorhanden sind, und brich sonst mit einer verständlichen Meldung ab; gib am Ende aus, welche Zugänge angelegt wurden (ohne Passwörter).',
     '- accounts: alle Test-Logins, die danach existieren (je Rolle, z. B. Admin und normaler Nutzer), mit Benutzername/E-Mail, Passwort und Login-Pfad. Verwende sprechende Testwerte (z. B. admin@pruef.local / Pruef-Admin-2026!). Gibt die Anwendung feste Standard-Zugänge vor, nenne diese.',
     '- loginCheck: die HTTP-Anfrage, mit der sich ein Nutzer anmeldet (Login-Endpunkt aus dem Code), mit den Platzhaltern {{username}} und {{password}} im Body, z. B. {"method":"POST","path":"/api/login","body":{"email":"{{username}}","password":"{{password}}"}}; optional "successStatus":[200]. Damit prüft das Dashboard nach dem Start jeden Zugang. null, wenn es keine Anmeldung gibt.',
@@ -3572,7 +3580,7 @@ async function uploadTestData(session,file){
     var data={};try{data=await response.json();}catch(_err){}
     if(!response.ok)throw new Error(data.error||'HTTP '+response.status);
     var item=data.dataset;
-    log(session,'success','Testdatenbank',item.name+' hochgeladen ('+TESTDATA_KINDS[item.kind][1]+(item.kind==='sqlite'?', '+(item.mode==='replace'?'ersetzt die Datenbank':'wird zusammengeführt'):'')+', '+formatBytes(item.size)+').');
+    log(session,'success','Testdatenbank',item.name+' hochgeladen ('+TESTDATA_KINDS[item.kind][1]+(item.kind==='sqlite'||item.kind==='sql'?', '+(item.mode==='replace'?'vollständige Datenbank – wird komplett übernommen':'wird zusammengeführt'):'')+', '+formatBytes(item.size)+').');
     await loadTestData(session);
     await importTestDataSoon(session);
   }catch(error){log(session,'error','Testdatenbank','Upload von '+file.name+' fehlgeschlagen: '+error.message);toast('Upload: '+error.message,true);}
@@ -3691,6 +3699,20 @@ async function viewTestData(session,id){
   render();
 }
 
+function completenessHtml(result){
+  var complete=result&&result.complete;
+  if(!complete)return '';
+  var lost=complete.missing.length+complete.fewer.length;
+  return '<p class="'+(lost?'ds-error':'ds-testdata')+'">'+icon(lost?'error':'verified')+'<span>'
+    +(lost?'Vollständige Datenbank nicht erhalten: '+esc(complete.missing.map(function(name){return name+' fehlt';}).concat(complete.fewer.map(function(name){return name+' hat weniger Zeilen';})).join(', '))+' – das Testdaten-Skript unter „Testzugänge & Testdaten“ sollte nur ergänzen.'
+      :'Vollständige Datenbank übernommen: '+complete.tables+' Tabellen, '+Number(complete.rows).toLocaleString('de-DE')+' Zeilen'
+        +(complete.changed.length?' · ergänzt/geändert: '+esc(complete.changed.map(function(name){
+          var count=complete.changedRows&&complete.changedRows[name];
+          return name+(count!==undefined?' ('+count+' '+(count===1?'Zeile':'Zeilen')+')':'');
+        }).join(', ')):' · unverändert'))
+    +'</span></p>';
+}
+
 function renderTestDataCard(session,caps){
   if(caps.runtimeEnabled===false)return '';
   var state=testdataState(session);
@@ -3706,9 +3728,10 @@ function renderTestDataCard(session,caps){
     +'<span class="ds-card-actions"><button type="button" class="btn btn-secondary" data-ds-action="testdata-refresh"'+(state.loading?' disabled':'')+'>'+icon('refresh')+'Aktualisieren</button>'
     +(schema.exists?'<a class="btn btn-secondary" href="/api/dev/testdata/export?sessionId='+encodeURIComponent(session.id)+'" download>'+icon('download')+'Exportieren</a>':'')
     +'<button type="button" class="btn btn-primary" data-ds-action="testdata-import"'+(locked||!data.datasets.length?' disabled':'')+' title="Testdaten jetzt in die Prüfinstanz einspielen (startet den Prüfserver neu)">'+icon('upload')+'Jetzt einspielen</button></span></h4>'
-    +'<p class="ds-hint">Testdaten für die mit dem Prüfserver verbundene Datenbank – hochladen oder von der KI erzeugen lassen. Sie werden bei der Vorbereitung eingespielt: SQLite-Dateien zum Ersetzen als Basis, danach Vorbereitung/Seeds, danach alle übrigen Datensätze. Die Testdatenbank wird nie committet.</p>'
+    +'<p class="ds-hint">Testdaten für die mit dem Prüfserver verbundene Datenbank – hochladen oder von der KI erzeugen lassen. Eine vollständige Datenbank wird komplett übernommen (Seeds der Vorbereitung entfallen), danach werden Test-Logins und alle übrigen Datensätze ergänzt. Die Testdatenbank wird nie committet.</p>'
     +(state.error?'<p class="ds-error">'+icon('error')+esc(state.error)+'</p>':'')
     +(state.busy?'<p class="ds-kp-state">'+icon('progress_activity','ds-spin')+esc(state.busy)+'</p>':'')
+    +completenessHtml(rt.testdata)
     +(rt.testdata&&rt.testdata.counts&&Object.keys(rt.testdata.counts).length?'<p class="ds-testdata">'+icon('task_alt')+'<span>Zuletzt eingespielt: '+esc(Object.keys(rt.testdata.counts).map(function(name){return name+' ('+rt.testdata.counts[name]+')';}).join(', '))+'</span></p>':'')
     +'<div class="ds-field-row ds-testdb-target"><label class="ds-field"><span>Datenbank</span><select data-ds-field="testdata-engine"'+locked+'>'
     +'<option value="sqlite"'+(config.engine!=='command'?' selected':'')+'>SQLite-Datei im Projekt</option><option value="command"'+(config.engine==='command'?' selected':'')+'>Andere Datenbank (Import-Befehl)</option></select></label>'
@@ -3721,7 +3744,8 @@ function renderTestDataCard(session,caps){
     +'<div class="ds-dropzone" data-ds-drop="testdata"><span class="ds-dropzone-head">'+icon('upload_file')+'<strong>Datei hochladen</strong></span>'
     +'<small>SQLite (.sqlite/.db), SQL-Dump, JSON {"tabelle":[…]} oder CSV – hierher ziehen oder auswählen (max. 50 MB)</small>'
     +'<span class="ds-dropzone-row"><label class="btn btn-secondary ds-file-btn">'+icon('folder_open')+'Datei wählen<input type="file" data-ds-file="testdata" accept=".sqlite,.sqlite3,.db,.db3,.sql,.json,.csv" hidden'+locked+'></label>'
-    +'<select data-ds-field="testdata-mode" title="Nur für SQLite-Dateien"'+locked+'><option value="replace"'+(state.mode==='replace'?' selected':'')+'>SQLite: Datenbank ersetzen</option><option value="merge"'+(state.mode==='merge'?' selected':'')+'>SQLite: zusammenführen</option></select></span></div>'
+    +'<select data-ds-field="testdata-mode" title="Für SQLite-Dateien und SQL-Dumps"'+locked+'><option value="replace"'+(state.mode==='replace'?' selected':'')+'>Vollständige Datenbank übernehmen</option><option value="merge"'+(state.mode==='merge'?' selected':'')+'>Nur ergänzen (zusammenführen)</option></select></span>'
+    +'<small>'+(state.mode==='replace'?'Die komplette Datenbank (alle Tabellen, Daten, Indizes) wird übernommen; Seeds der Vorbereitung entfallen, nur Test-Logins werden ergänzt.':'Tabellen und Zeilen werden in die bestehende Testdatenbank eingefügt bzw. ersetzt.')+'</small></div>'
     +'<div class="ds-testdb-ai"><span class="ds-dropzone-head">'+icon('auto_awesome')+'<strong>Mit KI erzeugen</strong></span>'
     +'<textarea rows="3" data-ds-field="testdata-prompt" placeholder="z. B. 30 Projekte in allen Status mit je 10–40 Aufgaben, 8 Mitarbeiter mit Auslastung, Sprints der letzten 3 Monate"'+locked+'>'+esc(state.prompt)+'</textarea>'
     +'<span class="ds-dropzone-row"><select data-ds-field="testdata-size" title="'+esc(TESTDATA_SIZES[state.size][1])+'"'+locked+'>'+Object.keys(TESTDATA_SIZES).map(function(key){return '<option value="'+key+'" title="'+esc(TESTDATA_SIZES[key][1])+'"'+(state.size===key?' selected':'')+'>Umfang: '+TESTDATA_SIZES[key][0]+'</option>';}).join('')+'</select>'
@@ -3730,9 +3754,9 @@ function renderTestDataCard(session,caps){
     +'</div>'
     +(data.datasets.length?'<ol class="ds-testdb-list">'+data.datasets.map(function(item,index){
       var meta=TESTDATA_KINDS[item.kind]||['description',item.kind];
-      var order=item.kind==='sqlite'&&item.mode==='replace'?'Basis':'Schritt '+(index+1);
+      var order=(item.kind==='sqlite'||item.kind==='sql')&&item.mode==='replace'?'Basis – Seeds entfallen':'Schritt '+(index+1);
       return '<li><span class="ds-testdb-kind">'+icon(meta[0])+'</span><span class="ds-testdb-main"><strong>'+esc(item.name)+'</strong>'
-        +'<small>'+esc(meta[1])+(item.kind==='sqlite'?' · '+(item.mode==='replace'?'ersetzt die Datenbank':'wird zusammengeführt'):'')+(item.table?' → Tabelle '+esc(item.table):'')+' · '+formatBytes(item.size)+' · '+esc(order)+'</small>'
+        +'<small>'+esc(meta[1])+(item.kind==='sqlite'||item.kind==='sql'?' · '+(item.mode==='replace'?'vollständige Datenbank':'wird zusammengeführt'):'')+(item.table?' → Tabelle '+esc(item.table):'')+' · '+formatBytes(item.size)+' · '+esc(order)+'</small>'
         +(item.description?'<small>'+esc(item.description)+'</small>':'')
         +(state.view[item.id]!==undefined?'<pre class="ds-raw ds-testdb-view">'+esc(clip(state.view[item.id],40000))+'</pre>':'')+'</span>'
         +'<span class="ds-testdb-actions">'+(item.kind!=='sqlite'?'<button type="button" class="ds-icon-btn" data-ds-action="testdata-view" data-id="'+esc(item.id)+'" title="Inhalt anzeigen" aria-label="Inhalt anzeigen">'+icon(state.view[item.id]!==undefined?'visibility_off':'visibility')+'</button>':'')

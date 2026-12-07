@@ -227,7 +227,10 @@ def add_upload(root_dir, session_id, name, content, mode='', table=''):
         table = table or re.sub(r'\W+', '_', os.path.splitext(name)[0]).strip('_')
         if not _IDENT.match(table):
             raise TestDataError('Ungültiger Tabellenname für die CSV-Datei.')
-    entry = {'name': name, 'kind': kind, 'mode': mode if kind == 'sqlite' and mode in MODES else ('replace' if kind == 'sqlite' else 'merge')}
+    # SQLite files and SQL dumps can bring the complete database ("replace") or be merged into it; a dump without
+    # CREATE TABLE only holds rows and can never be the complete database.
+    complete_possible = kind == 'sqlite' or (kind == 'sql' and re.search(rb'create\s+table', content, re.IGNORECASE))
+    entry = {'name': name, 'kind': kind, 'mode': (mode if mode in MODES else 'replace') if complete_possible else 'merge'}
     if kind == 'csv':
         entry['table'] = table
     return _add(root_dir, session_id, entry, content)
@@ -286,6 +289,14 @@ def for_runtime(root_dir, session_id):
     folder = _session_dir(root_dir, session_id)
     return {'config': dict(data['config']),
             'datasets': [dict(item, path=os.path.join(folder, item['file'])) for item in data['datasets']]}
+
+
+def is_full(item):
+    return item['kind'] in ('sqlite', 'sql') and item.get('mode') == 'replace'
+
+
+def has_full_database(testdata):
+    return bool(testdata) and any(is_full(item) for item in testdata['datasets'])
 
 
 def fingerprint(testdata):
@@ -424,10 +435,82 @@ def _merge_sqlite(connection, source):
             quoted = '"' + name.replace('"', '""') + '"'
             connection.execute('INSERT OR REPLACE INTO main.' + quoted + ' (' + usable + ') SELECT ' + usable + ' FROM incoming.' + quoted)
             counts[name] = connection.execute('SELECT COUNT(*) FROM incoming.' + quoted).fetchone()[0]
+        for (kind, name, sql) in connection.execute("SELECT type, name, sql FROM incoming.sqlite_master WHERE type IN ('index', 'view', 'trigger') "
+                                                    "AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%'").fetchall():
+            if not connection.execute('SELECT 1 FROM main.sqlite_master WHERE type=? AND name=?', (kind, name)).fetchone():
+                try:
+                    connection.execute(sql)
+                except sqlite3.Error:
+                    pass
         connection.commit()
     finally:
         connection.execute('DETACH DATABASE incoming')
     return counts
+
+
+def table_counts(path):
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        connection = sqlite3.connect('file:' + path + '?mode=ro', uri=True, timeout=10)
+    except sqlite3.Error:
+        return {}
+    try:
+        return {name: connection.execute('SELECT COUNT(*) FROM "' + name.replace('"', '""') + '"').fetchone()[0]
+                for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()}
+    except sqlite3.Error:
+        return {}
+    finally:
+        connection.close()
+
+
+ROW_DIGEST_LIMIT = 50000
+
+
+def table_digests(path):
+    """Content hashes per table (per row for tables up to ROW_DIGEST_LIMIT rows), to notice which imported data later
+    preparation steps changed."""
+    result = {}
+    if not path or not os.path.isfile(path):
+        return result
+    try:
+        connection = sqlite3.connect('file:' + path + '?mode=ro', uri=True, timeout=10)
+    except sqlite3.Error:
+        return result
+    try:
+        for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall():
+            quoted = '"' + name.replace('"', '""') + '"'
+            count = connection.execute('SELECT COUNT(*) FROM ' + quoted).fetchone()[0]
+            if count <= ROW_DIGEST_LIMIT:
+                keys = [row[1] for row in connection.execute('PRAGMA table_info(' + quoted + ')') if row[5]]
+                select = ', '.join('"' + key.replace('"', '""') + '"' for key in keys) if keys else 'rowid'
+                rows = {}
+                for row in connection.execute('SELECT ' + select + ', * FROM ' + quoted):
+                    width = len(keys) or 1
+                    rows[repr(row[:width])] = hashlib.sha1(repr(row[width:]).encode('utf-8', 'replace')).hexdigest()
+                result[name] = rows
+            else:
+                digest = hashlib.sha256()
+                for row in connection.execute('SELECT * FROM ' + quoted):
+                    digest.update(repr(row).encode('utf-8', 'replace'))
+                result[name] = digest.hexdigest()
+    except sqlite3.Error:
+        pass
+    finally:
+        connection.close()
+    return result
+
+
+def changed_rows(before, after):
+    """Number of imported rows that were changed or removed (None when only a table digest exists)."""
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return None
+    return sum(1 for key, value in before.items() if after.get(key) != value)
+
+
+def target_path(workspace, testdata):
+    target = _validate_target((testdata or {}).get('config', {}).get('target'))
+    return os.path.join(workspace, target) if target and (testdata or {}).get('config', {}).get('engine', 'sqlite') == 'sqlite' else ''
 
 
 def protect_target(workspace, target, exclude):
@@ -448,8 +531,10 @@ def apply(workspace, testdata, phase, env, log, run_command, exclude):
     config = testdata['config']
     engine = config.get('engine') or 'sqlite'
     target = _validate_target(config.get('target'))
-    items = [item for item in testdata['datasets']
-             if (item['kind'] == 'sqlite' and item.get('mode') == 'replace') == (phase == 'base')]
+    items = [item for item in testdata['datasets'] if is_full(item) == (phase == 'base')]
+    # Only the last complete database counts; earlier ones would be replaced anyway.
+    if phase == 'base' and len(items) > 1:
+        items = items[-1:]
     if not items:
         return None
     if engine == 'command':
@@ -474,12 +559,25 @@ def apply(workspace, testdata, phase, env, log, run_command, exclude):
     counts = {}
     for item in items:
         started = time.monotonic()
-        if item['kind'] == 'sqlite' and item.get('mode') == 'replace':
-            for suffix in ('-wal', '-shm', '-journal'):
+        if is_full(item):
+            for suffix in ('', '-wal', '-shm', '-journal'):
                 if os.path.exists(path + suffix):
                     os.unlink(path + suffix)
-            shutil.copyfile(item['path'], path)
-            log('Testdatenbank ' + target + ' durch ' + item['name'] + ' ersetzt.')
+            if item['kind'] == 'sqlite':
+                shutil.copyfile(item['path'], path)
+            else:
+                connection = sqlite3.connect(path, timeout=30)
+                try:
+                    with open(item['path'], encoding='utf-8-sig') as handle:
+                        connection.executescript(handle.read())
+                    connection.commit()
+                except sqlite3.Error as exc:
+                    raise TestDataError('SQL-Dump ' + item['name'] + ' konnte nicht eingespielt werden: ' + str(exc)[:400])
+                finally:
+                    connection.close()
+            summary = table_counts(path)
+            log('Vollständige Datenbank ' + item['name'] + ' übernommen: ' + str(len(summary)) + ' Tabellen, '
+                + str(sum(summary.values())) + ' Zeilen.')
             continue
         if item['kind'] == 'script':
             _prepare_script_file(item, log)

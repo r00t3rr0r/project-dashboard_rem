@@ -86,20 +86,22 @@ class TestDataTest(unittest.TestCase):
             'c = sqlite3.connect(os.environ["TESTDB_PATH"])\n'
             'c.executemany("INSERT INTO projects (owner, title) VALUES (?, ?)", [(1, "P%d" % i) for i in range(500)])\n'
             'c.commit()\n'))
-        # The setup command runs between the base database and the merged data.
+        # A complete database is authoritative: the seed command would overwrite it and is skipped.
         seed = (sys.executable + ' -c "import sqlite3; c=sqlite3.connect(\'data/app.sqlite\'); '
-                'c.execute(\'INSERT OR REPLACE INTO users VALUES (9, \\"seed@test\\", \\"admin\\")\'); c.commit()"')
+                'c.execute(\'DELETE FROM users\'); c.execute(\'INSERT INTO users VALUES (9, \\"seed@test\\", \\"admin\\")\'); c.commit()"')
         state = self.boot(setup_command=seed)
         self.assertEqual((state['state'], state['setupState']), ('running', 'done'), state.get('error'))
         self.assertEqual([row[0] for row in self.rows('SELECT email FROM users ORDER BY id')],
-                         ['alt@test', 'sql@test', 'csv@test', 'merge@test', 'seed@test'])
+                         ['alt@test', 'sql@test', 'csv@test', 'merge@test'])
+        self.assertTrue(any('Vorbereitungsbefehl übersprungen' in entry['text'] for entry in state['logs']))
+        self.assertEqual(state['testdata']['complete']['missing'], [])
         self.assertEqual(self.rows('SELECT COUNT(*) FROM projects')[0][0], 501)
         self.assertEqual(self.rows('SELECT meta FROM tags')[0][0], '{"a": 1}')
         self.assertEqual(state['testdataSets'], 6)
         status = subprocess.run(['git', 'status', '--porcelain', '--untracked-files=all'], cwd=self.work, capture_output=True, text=True).stdout
         self.assertNotIn('app.sqlite', status)
         schema = dev_testdata.inspect(self.work, 'data/app.sqlite')
-        self.assertEqual({table['name']: table['rows'] for table in schema['tables']}, {'projects': 501, 'tags': 1, 'users': 5})
+        self.assertEqual({table['name']: table['rows'] for table in schema['tables']}, {'projects': 501, 'tags': 1, 'users': 4})
         self.assertEqual(next(t for t in schema['tables'] if t['name'] == 'projects')['foreignKeys'][0]['table'], 'users')
         content, name = dev_testdata.export(self.work, 'data/app.sqlite')
         self.assertTrue(content.startswith(b'SQLite format 3\x00'))
@@ -176,6 +178,39 @@ class TestDataTest(unittest.TestCase):
                 return state
             time.sleep(0.2)
         raise AssertionError('Zeitüberschreitung')
+
+
+    def test_a_complete_database_is_kept_with_indexes_and_the_login_script_only_adds(self):
+        store, sid = self.store, 'session-td01'
+        dev_testdata.configure(store, sid, target='data/app.sqlite')
+        dev_testdata.add_upload(store, sid, 'voll.sql', (
+            'CREATE TABLE kv_store (key TEXT PRIMARY KEY, value TEXT); CREATE INDEX idx_value ON kv_store(value);'
+            'CREATE TABLE audit (id INTEGER PRIMARY KEY, msg TEXT);'
+            "INSERT INTO kv_store VALUES ('pd_projects', '[1,2,3]'), ('pd_employees', '[{\"id\": \"emp-1\"}]');"
+            "INSERT INTO audit (msg) VALUES ('a'), ('b');").encode())
+        self.assertEqual(dev_testdata.load(store, sid)['datasets'][0]['mode'], 'replace')
+        logins = {'language': 'python', 'content': (
+            'c = sqlite3.connect("data/app.sqlite")\n'
+            'emps = json.loads(c.execute("SELECT value FROM kv_store WHERE key=\'pd_employees\'").fetchone()[0])\n'
+            'emps[0]["auth"] = {"login": {"username": "pruef.admin"}}\n'
+            'c.execute("UPDATE kv_store SET value=? WHERE key=\'pd_employees\'", (json.dumps(emps),))\nc.commit()\n')}
+        dev_runtime.start('session-td01', self.work, sys.executable + ' app.py', setup_command='python3 -c "raise SystemExit(5)"',
+                          setup_script=logins, testdata=dev_testdata.for_runtime(store, sid))
+        state = self.wait_for_state('session-td01')
+        self.assertEqual(state['state'], 'running', state.get('error'))
+        self.assertEqual(self.rows("SELECT value FROM kv_store WHERE key='pd_projects'"), [('[1,2,3]',)])
+        self.assertIn('pruef.admin', self.rows("SELECT value FROM kv_store WHERE key='pd_employees'")[0][0])
+        self.assertEqual(self.rows('SELECT COUNT(*) FROM audit'), [(2,)])
+        self.assertEqual(self.rows("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_value'"), [('idx_value',)])
+        complete = state['testdata']['complete']
+        self.assertEqual((complete['tables'], complete['rows'], complete['missing'], complete['fewer'], complete['changed']), (2, 4, [], [], ['kv_store']))
+        self.assertEqual(complete['changedRows'], {'kv_store': 1})
+        dev_runtime.stop('session-td01')
+        wipe = {'language': 'python', 'content': 'c = sqlite3.connect("data/app.sqlite")\nc.execute("DELETE FROM audit")\nc.commit()\n'}
+        dev_runtime.start('session-td01', self.work, sys.executable + ' app.py', setup_script=wipe, testdata=dev_testdata.for_runtime(store, sid))
+        state = self.wait_for_state('session-td01')
+        self.assertEqual(state['testdata']['complete']['fewer'], ['audit'])
+        self.assertTrue(any('hat Daten der importierten Datenbank entfernt' in entry['text'] for entry in state['logs']))
 
 
 if __name__ == '__main__':

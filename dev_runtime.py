@@ -492,12 +492,16 @@ def _import_testdata(runtime, env, phase):
 
 def _prepare(runtime, env, baseline):
     """Imports the test database and runs setup command and seed script once per configuration. Returns False when
-    the start must not continue."""
+    the start must not continue. A complete imported database is authoritative: the setup command (schema/seeds)
+    is skipped, only the seed script (test logins, additions) and further datasets are applied on top of it."""
     try:
-        commands = _setup_commands(runtime) if runtime.setup_command or runtime.setup_script else []
+        script_commands = _setup_commands(runtime) if runtime.setup_script else []
     except dev_testdata.TestDataError as exc:
         return _fail_preparation(runtime, time.monotonic(), baseline, -1, 'Vorbereitung (Testdaten/Zugänge) fehlgeschlagen: Testdaten-Skript – ' + str(exc))
-    if not commands and not runtime.testdata:
+    script_commands = [command for command in script_commands if command != runtime.setup_command]
+    full = dev_testdata.has_full_database(runtime.testdata)
+    commands = ([runtime.setup_command] if runtime.setup_command and not full else []) + script_commands
+    if not commands and not runtime.testdata and not runtime.setup_command:
         return True
     if not runtime.reset_setup and _setup_done(runtime):
         with _lock:
@@ -512,6 +516,12 @@ def _prepare(runtime, env, baseline):
         _import_testdata(runtime, env, 'base')
     except (dev_testdata.TestDataError, OSError, subprocess.SubprocessError) as exc:
         return _fail_preparation(runtime, started, baseline, -1, 'Testdatenbank konnte nicht eingespielt werden: ' + str(exc)[:500])
+    database = dev_testdata.target_path(runtime.path, runtime.testdata) if full else ''
+    imported = dev_testdata.table_digests(database) if database else {}
+    imported_counts = dev_testdata.table_counts(database) if database else {}
+    if full and runtime.setup_command:
+        runtime.log('Vorbereitungsbefehl übersprungen („' + runtime.setup_command[:120] + '“) – die vollständige Testdatenbank '
+                    'wird unverändert übernommen; nur Test-Logins und Ergänzungen werden angewendet.', 'system')
     for command in commands:
         code, output = _run_step(runtime, command, env, 'setup', 'Vorbereitung')
         if runtime.stopping:
@@ -521,6 +531,8 @@ def _prepare(runtime, env, baseline):
             return _fail_preparation(runtime, started, baseline, code,
                                      'Vorbereitung (Testdaten/Zugänge) fehlgeschlagen (Exit ' + str(code) + '): ' + command[:200]
                                      + (' – ' + last[:300] if last else ''))
+    if imported:
+        _report_completeness(runtime, database, imported, imported_counts)
     try:
         _import_testdata(runtime, env, 'merge')
     except (dev_testdata.TestDataError, OSError, subprocess.SubprocessError) as exc:
@@ -543,6 +555,31 @@ def _prepare(runtime, env, baseline):
                     + ') – diese Änderungen würden mitcommittet. Testdaten besser in nicht versionierte Dateien schreiben.', 'system')
     runtime.log('Vorbereitung abgeschlossen nach ' + '{:.1f}'.format(runtime.setup_ms / 1000.0) + ' s.', 'system')
     return True
+
+
+def _report_completeness(runtime, database, imported, imported_counts):
+    """Tells whether the complete database survived the seed script unchanged (tables, rows, contents)."""
+    after = dev_testdata.table_digests(database)
+    counts = dev_testdata.table_counts(database)
+    missing = sorted(name for name in imported if name not in after)
+    fewer = sorted(name for name in imported if name in counts and counts[name] < imported_counts.get(name, 0))
+    changed = sorted(name for name in imported if name in after and after[name] != imported[name] and name not in fewer)
+    rows = {name: dev_testdata.changed_rows(imported[name], after[name]) for name in changed}
+    with _lock:
+        runtime.testdata_result = dict(runtime.testdata_result or {}, complete={
+            'tables': len(imported), 'rows': sum(imported_counts.values()), 'missing': missing, 'fewer': fewer, 'changed': changed,
+            'changedRows': {name: count for name, count in rows.items() if count is not None}})
+    if missing or fewer:
+        runtime.log('Achtung: Die Vorbereitung hat Daten der importierten Datenbank entfernt – '
+                    + ', '.join(['Tabelle ' + name + ' fehlt' for name in missing]
+                                + [name + ' (' + str(imported_counts[name]) + ' → ' + str(counts.get(name, 0)) + ' Zeilen)' for name in fewer])
+                    + '. Das Testdaten-Skript sollte nur ergänzen.', 'system')
+    else:
+        runtime.log('Vollständige Testdatenbank erhalten: alle ' + str(len(imported)) + ' Tabellen mit '
+                    + str(sum(imported_counts.values())) + ' Zeilen'
+                    + (' (ergänzt/geändert: ' + ', '.join(name + (' – ' + str(rows[name]) + ' von ' + str(imported_counts.get(name, 0)) + ' Zeilen geändert'
+                                                                    if rows.get(name) is not None else '') for name in changed) + ')' if changed else ', unverändert') + '.',
+                    'system')
 
 
 def _protect_generated(runtime, baseline):

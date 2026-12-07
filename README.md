@@ -447,7 +447,9 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    Copilot übergeben und im Protokoll maskiert; alles ist unter „Bearbeiten“ anpassbar.
    **Testdatenbank:** Für komplexe Testdaten lässt sich eine Datei hochladen (SQLite zum Ersetzen oder Zusammenführen,
    SQL-Dump, JSON `{"tabelle": [zeilen]}`, CSV) oder von der KI ein Generator erstellen, der Schema, Beispielzeilen und
-   Datenmodell-Code kennt und vor dem Speichern auf einer Kopie erprobt wird. Die Daten werden bei der Vorbereitung in
+   Datenmodell-Code kennt und vor dem Speichern auf einer Kopie erprobt wird. Eine vollständige Datenbank wird komplett
+   übernommen (Seeds der Vorbereitung entfallen, nur Test-Logins werden ergänzt, eine Vollständigkeitskontrolle meldet
+   veränderte oder fehlende Daten). Die Daten werden bei der Vorbereitung in
    die Testdatenbank der Prüfinstanz eingespielt (Pfad der SQLite-Datei bzw. Import-Befehl für andere Datenbanken),
    die Karte zeigt Tabellen und Zeilen und exportiert die Testdatenbank; sie wird nie committet.
    Optional gibt es weiterhin die **automatische KI-Prüfung**: Die KI erstellt aus Auftrag und Diffs HTTP-
