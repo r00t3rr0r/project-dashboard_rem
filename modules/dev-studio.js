@@ -3044,6 +3044,13 @@ var SERVER_ENTRY_RE=/^(?![\w.-]*test)[\w.-]*(?:server|app|main|serve|wsgi|asgi)\
 var SERVER_CODE_RE=/serve_forever|HTTPServer|uvicorn|gunicorn|waitress|Flask\(|FastAPI\(|aiohttp|\.run\(|createServer|\.listen\(|express\(|runserver/;
 var STATIC_SERVER_RE=/\bhttp\.server\b|(?:^|[\s;&|])(?:npx\s+(?:-y\s+)?)?(?:serve|http-server|live-server|lite-server)(?=\s|$)/;
 var PARTIAL_DIR_RE=/^\s*cd\s+(?!\.\/?(?:\s|&|;))([^\s;&]+)\s*(?:&&|;)|\s(?:--prefix|--workspace|--filter|--cwd|-w|-C)[=\s]+([^\s;&]+)/;
+var BROWSER_CODE_RE=/\b(?:document|window|navigator|localStorage|sessionStorage)\s*\.|DOMContentLoaded/;
+var NODE_CODE_RE=/\brequire\s*\(|\bprocess\.|from\s+['"]node:|\bmodule\.exports\b/;
+
+// Front-end scripts (app.js loaded by a page) crash under node with "document is not defined".
+function isBrowserScript(path,content){
+  return /\.(?:js|mjs|cjs)$/i.test(path)&&BROWSER_CODE_RE.test(content)&&!NODE_CODE_RE.test(content);
+}
 
 function serverEntryCandidates(tree){
   var root=tree.filter(function(path){return path.indexOf('/')===-1;});
@@ -3064,7 +3071,7 @@ function entryEnvPrefix(content){
 async function loadProjectFacts(session){
   var v=ensureVerification(session),tree=session.analysis&&session.analysis.tree||[];
   var paths=['package.json','Procfile'].filter(function(name){return tree.indexOf(name)!==-1;}).concat(serverEntryCandidates(tree));
-  var facts={scripts:null,procfileWeb:'',entries:[]};
+  var facts={scripts:null,procfileWeb:'',entries:[],browserScripts:[]};
   if(paths.length){
     var files=(await api('POST','/api/dev/files',{sessionId:session.id,paths:paths,maxChars:60000})).files||[];
     files.filter(function(file){return file.exists;}).forEach(function(file){
@@ -3072,6 +3079,8 @@ async function loadProjectFacts(session){
         try{var pkg=JSON.parse(file.content);facts.scripts=Object.keys(pkg&&pkg.scripts||{});}catch(_err){}
       }else if(file.path==='Procfile'){
         facts.procfileWeb=((String(file.content).match(/^web:\s*(.+)$/m)||[])[1]||'').trim();
+      }else if(isBrowserScript(file.path,file.content)){
+        facts.browserScripts.push(file.path);
       }else if(STANDARD_ENTRIES.indexOf(file.path)!==-1||SERVER_CODE_RE.test(file.content)){
         facts.entries.push({path:file.path,env:entryEnvPrefix(file.content)});
       }
@@ -3138,10 +3147,14 @@ function sanitizeRuntime(session,runtime){
   }).filter(Boolean);
   result.installCommand=installs.join(' && ');
   var start=String(result.startCommand||'').trim();
-  var script=start.match(/^python3?\s+(?!-)(\S+\.py)\b/);
-  if(/^(?:npm|yarn|pnpm)\b/.test(start)&&!has('package.json')||script&&!has(script[1])){notes.push('Startbefehl „'+start+'“ verworfen (Datei fehlt)');start='';}
+  var command=start.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/,'');
+  var script=command.match(/^(?:python3?|node)\s+(?!-)(\S+\.(?:py|js|mjs|cjs))(?=\s|$)/);
+  var browserScripts=session.verification&&session.verification.projectFacts&&session.verification.projectFacts.browserScripts||[];
+  if(/^(?:npm|yarn|pnpm)\b/.test(command)&&!has('package.json')||script&&!has(script[1].replace(/^\.\//,''))){notes.push('Startbefehl „'+start+'“ verworfen (Datei fehlt)');start='';}
+  else if(script&&browserScripts.indexOf(script[1].replace(/^\.\//,''))!==-1){notes.push('Startbefehl „'+start+'“ verworfen ('+script[1]+' ist ein Browser-Skript, kein Server)');start='';}
   if(start&&!/\$\{?PORT\b/.test(start)){
     var fixed=start
+      .replace(/(^|\s)([A-Za-z_][A-Za-z0-9_]*PORT=)\d{2,5}(?=\s)/g,'$1$2$PORT')
       .replace(/(http\.server)(?:\s+\d{2,5})?(?=\s|$)/,'$1 $PORT')
       .replace(/(--port(?:=|\s+))\d{2,5}\b/g,'$1$PORT')
       .replace(/(\s-p\s+)\d{2,5}\b/g,'$1$PORT')

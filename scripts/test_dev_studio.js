@@ -361,7 +361,7 @@ test('a verification round runs AI tests on the isolated server and approved fix
   api.sessions[session.id]=session;
   Object.assign(session,{request:'Division',title:'Division',status:'verifying'});
   Object.assign(session.settings,{workBranch:'ki/x',autoPush:false});
-  session.analysis={tree:['src/calc.js','package.json']};
+  session.analysis={tree:['src/calc.js','package.json','server.js']};
   session.plan=api.normalizePlan({steps:[{title:'divide',files:['src/calc.js']}]});
   session.plan.steps[0].status='done';
   session.execution={commits:[]};
@@ -682,6 +682,27 @@ test('proposed server starts are checked against the repository, use $PORT and s
   session.verification.projectFacts=null;
   assert.deepEqual(JSON.parse(JSON.stringify(api.guessRuntime(session))),{installCommand:'',startCommand:'python3 -m http.server $PORT --bind 127.0.0.1',readyPath:'/app.html'});
   assert.equal(api.sanitizeRuntime(session,{startCommand:'python3 -m http.server $PORT --bind 127.0.0.1'}).notes.length,0,'static projects keep the static server');
+});
+
+test('front-end scripts are no server entry points and fixed *_PORT values become $PORT',async()=>{
+  const {api}=load({fetch:async(url,init)=>{
+    const body=JSON.parse(init.body);
+    const contents={'app.js':"window.App={};\nif (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', init); }",
+      'server.js':"const http=require('http');http.createServer(handler).listen(process.env.APP_PORT||3000);"};
+    return {ok:true,status:200,json:async()=>({files:body.paths.map(path=>({path,exists:path in contents,content:contents[path]}))})};
+  }});
+  const session=api.createSession({id:'p2',title:'Web',github:{owner:'acme',repo:'web'}});
+  session.analysis={tree:['index.html','app.js']};
+  await api.loadProjectFacts(session);
+  assert.equal(session.verification.projectFacts.entries.length,0);
+  const browser=api.sanitizeRuntime(session,{startCommand:'APP_PORT=39001 APP_HOST=127.0.0.1 node app.js'});
+  assert.equal(browser.runtime.startCommand,'');
+  assert.ok(browser.notes.some(note=>/Browser-Skript/.test(note)));
+  assert.equal(api.guessRuntime(session).startCommand,'python3 -m http.server $PORT --bind 127.0.0.1');
+  session.analysis.tree=['index.html','app.js','server.js'];
+  await api.loadProjectFacts(session);
+  assert.equal(api.guessRuntime(session).startCommand,'APP_PORT=$PORT node server.js');
+  assert.equal(api.sanitizeRuntime(session,{startCommand:'APP_PORT=39001 APP_HOST=127.0.0.1 node server.js'}).runtime.startCommand,'APP_PORT=$PORT APP_HOST=127.0.0.1 node server.js');
 });
 
 test('a tab opened before a server update does not start runs with outdated code',async()=>{
