@@ -22,7 +22,10 @@ import threading
 import time
 from urllib.parse import urlparse
 
+import dev_browser
+
 MAX_SESSIONS = 2
+MAX_FAIL_SHOTS = 6
 IDLE_SECONDS = 10 * 60
 COMMAND_TIMEOUT = 15
 # Pages of the isolated app may answer slowly (dev servers compile on the first request).
@@ -296,6 +299,8 @@ class _Live(object):
         self.stop_requested = False
         self.pending_ack = None
         self.popups = []
+        # KI browser scenario running in this page, so the user watches it in the live view.
+        self.scenario = None
         self.started_at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
     # ----- event collection (called on the worker thread) -----
@@ -392,6 +397,31 @@ class _Live(object):
                                 for item in self.network if item['seq'] > since_network][-200:]}
             if self.frame and self.frame_seq != since_frame:
                 data['frame'] = self.frame
+            run = self.scenario
+            if run:
+                done = sum(1 for item in run['results'] if item['status'] in ('passed', 'failed', 'skipped'))
+                current = next((item for item in run['results'] if item['status'] == 'running'), None)
+                data['scenario'] = {'state': run['state'], 'name': run['name'], 'done': done, 'total': len(run['results']),
+                                    'failed': sum(1 for item in run['results'] if item['status'] == 'failed'),
+                                    'current': (current.get('description') or (current['action'] + ' ' + current.get('target', '')).strip()) if current else ''}
+        return data
+
+    def scenario_snapshot(self, include_frame):
+        with _lock:
+            run = self.scenario
+            if not run:
+                return {'ok': True, 'state': 'idle', 'steps': []}
+            console = [item for item in self.console if item['seq'] > run['console_from']]
+            data = {'ok': True, 'state': run['state'], 'error': run['error'], 'name': run['name'], 'startedAt': run['started_at'],
+                    'finishedAt': run['finished_at'], 'url': self.url, 'frameSeq': self.frame_seq,
+                    'steps': [{key: value for key, value in item.items() if include_frame or key != 'frame'} for item in run['results']],
+                    'console': [{'type': item['type'], 'text': item['text'][:500]} for item in console if item['type'] in ('error', 'warning')][:100],
+                    'pageErrors': [item['text'][:800] for item in console if item['type'] == 'exception'][:50],
+                    'network': [{'status': item['status'] or 0, 'url': item['url'][:300], 'method': item['method'],
+                                 **({'error': item['error'][:200]} if item['error'] else {})}
+                                for item in self.network if item['id'] > run['network_from'] and (item['error'] or (item['status'] or 0) >= 400)][:100]}
+            if include_frame and self.frame:
+                data['frame'] = self.frame
         return data
 
 
@@ -412,6 +442,10 @@ def _worker(live):
         live.state = 'failed'
         live.error = 'Live-Browser konnte nicht ausgeführt werden: ' + str(exc).split('\nCall log:')[0][:500]
     finally:
+        with _lock:
+            if live.scenario and live.scenario['state'] == 'running':
+                live.scenario['state'] = 'failed'
+                live.scenario['error'] = live.error or 'Der Live-Browser wurde während des Szenarios beendet.'
         while True:
             try:
                 command = live.commands.get_nowait()
@@ -477,6 +511,8 @@ def _session_loop(live, browser):
                 command.error = str(exc).split('\nCall log:')[0][:600]
             if command.event:
                 command.event.set()
+        if live.scenario and live.scenario['state'] == 'running' and time.monotonic() >= live.scenario['next_at']:
+            _scenario_step(live, page)
         if time.monotonic() - last_meta > 0.5:
             last_meta = time.monotonic()
             live.url = page.url
@@ -488,6 +524,50 @@ def _session_loop(live, browser):
             live.add_console('info', 'Live-Browser wegen Inaktivität beendet.')
             break
         page.wait_for_timeout(15 if handled else 30)
+
+
+def _scenario_step(live, page):
+    """Runs one step per loop pass, so screencast frames, polls and user commands keep flowing in between."""
+    run = live.scenario
+    if not run['opened']:
+        run['opened'] = True
+        if run['steps'][0]['action'] != 'goto':
+            _navigate(live, lambda: page.goto(resolve_url(live.base_url, '/'), wait_until='domcontentloaded', timeout=NAV_TIMEOUT * 1000))
+        run['next_at'] = time.monotonic() + run['slow_mo'] / 1000.0
+        return
+    index = run['index']
+    if run['stop'] or index >= len(run['steps']):
+        with _lock:
+            for item in run['results'][index:]:
+                item['status'] = 'skipped'
+            run['state'] = 'stopped' if run['stop'] else 'done'
+            run['finished_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        return
+    result = run['results'][index]
+    with _lock:
+        result['status'] = 'running'
+    started = time.monotonic()
+    page.set_default_timeout(dev_browser.STEP_TIMEOUT_MS)
+    try:
+        dev_browser.execute_step(page, run['steps'][index], live.base_url)
+        status, error = 'passed', ''
+    except Exception as exc:
+        status, error = 'failed', str(exc).split('\nCall log:')[0][:600]
+    finally:
+        page.set_default_timeout(COMMAND_TIMEOUT * 1000)
+    with _lock:
+        result['status'] = status
+        if error:
+            result['error'] = error
+        result['durationMs'] = int((time.monotonic() - started) * 1000)
+        result['url'] = page.url
+    if status == 'failed' and sum(1 for item in run['results'] if item.get('frame')) < MAX_FAIL_SHOTS:
+        try:
+            result['frame'] = base64.b64encode(page.screenshot(type='jpeg', quality=55)).decode('ascii')
+        except Exception:
+            pass
+    run['index'] = index + 1
+    run['next_at'] = time.monotonic() + run['slow_mo'] / 1000.0
 
 
 def _is_main_navigation(page, request):
@@ -699,6 +779,47 @@ def start(session_id, base_url, path='/', viewport='desktop'):
         _sessions[session_id] = live
     threading.Thread(target=_worker, args=(live,), daemon=True).start()
     return live.snapshot(-1, 0, 0)
+
+
+def run_scenario(session_id, base_url, steps, slow_mo=350, name=''):
+    """Runs a KI browser scenario in the session's live browser (started if needed) so it is visible live."""
+    try:
+        steps = dev_browser.normalize_steps(steps)
+    except dev_browser.BrowserError as exc:
+        raise LiveError(str(exc))
+    with _lock:
+        live = _sessions.get(session_id)
+        running = live and live.state in ('starting', 'running')
+    if not running:
+        start(session_id, base_url, '/')
+        with _lock:
+            live = _sessions[session_id]
+    with _lock:
+        if live.scenario and live.scenario['state'] == 'running':
+            raise LiveError('Im Live-Browser läuft bereits ein Prüfszenario.', status=409)
+        live.scenario = {'name': str(name or '')[:200], 'steps': steps, 'results': [dev_browser.result_entry(index, step) for index, step in enumerate(steps)],
+                         'state': 'running', 'error': '', 'index': 0, 'opened': False, 'stop': False,
+                         'slow_mo': max(0, min(1500, int(slow_mo or 0))), 'next_at': 0,
+                         'console_from': live.console_seq, 'network_from': live.network_seq,
+                         'started_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'finished_at': ''}
+    return live.scenario_snapshot(False)
+
+
+def scenario_snapshot(session_id, include_frame=False):
+    with _lock:
+        live = _sessions.get(session_id)
+    if not live:
+        return {'ok': True, 'state': 'idle', 'steps': []}
+    live.last_poll = time.monotonic()
+    return live.scenario_snapshot(include_frame)
+
+
+def stop_scenario(session_id):
+    with _lock:
+        live = _sessions.get(session_id)
+        if live and live.scenario and live.scenario['state'] == 'running':
+            live.scenario['stop'] = True
+    return {'ok': True}
 
 
 def stop(session_id):

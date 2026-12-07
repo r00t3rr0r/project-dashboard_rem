@@ -212,6 +212,7 @@ function create(options){
     state.loadMs=data.loadMs===undefined?null:data.loadMs;
     if(data.navTimeout)state.navTimeout=data.navTimeout;
     if(data.runtime)state.runtime=data.runtime;
+    state.scenario=data.scenario||null;
     if(data.frame){frame.src='data:image/jpeg;base64,'+data.frame;frame.hidden=false;state.framesSeen=true;}
     if(data.frameSeq!==undefined)state.frameSeq=data.frameSeq;
     var fresh=(data.console||[]).filter(function(item){return item.seq>state.consoleSeq;});
@@ -501,6 +502,11 @@ function create(options){
     if(runtime&&runtime.state!=='running'&&runtime.state!=='starting'&&runtime.state!=='installing'){
       return {kind:'error',icon:'dns',text:runtime.state==='failed'?'Der Prüfserver ist ausgefallen'+(runtime.error?': '+runtime.error:'.')+' Die Ansicht zeigt den letzten Stand.'
         :'Der Prüfserver ist gestoppt – die Anwendung antwortet nicht mehr.',action:opts.onStartRequest?['start','restart_alt','Neu starten']:null};
+    }
+    var run=state.scenario;
+    if(run&&run.state==='running'){
+      return {kind:'scenario',icon:'smart_toy',text:'KI-Prüfszenario'+(run.name?' „'+run.name+'“':'')+' läuft – Schritt '+Math.min(run.total,run.done+1)+'/'+run.total
+        +(run.current?': '+run.current:'')+(run.failed?' · '+run.failed+' fehlgeschlagen':'')+'. Bitte nicht eingreifen.'};
     }
     if(state.phase==='loading'&&state.loadMs>=SLOW_LOAD_MS){
       return {kind:'info',icon:'hourglass_top',text:'Warte auf die Antwort des Prüfservers – erste Aufrufe können dauern (max. '+state.navTimeout+' s).',seconds:true};

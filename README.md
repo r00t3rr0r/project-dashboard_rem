@@ -434,7 +434,9 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    lassen sich ziehen (Pfeiltasten, Doppelklick setzt zurück); die Größen bleiben gespeichert.
    Optional gibt es weiterhin die **automatische KI-Prüfung**: Die KI erstellt aus Auftrag und Diffs HTTP-
    Funktionstests und ein Browser-Szenario, wertet Fehler aus und schlägt Befunde mit Korrekturen vor (Schwere,
-   Beleg, bearbeitbarer Code); nach freigegebenen Korrekturen prüft eine neue Runde erneut. Eine Anfrage-Konsole
+   Beleg, bearbeitbarer Code); nach freigegebenen Korrekturen prüft eine neue Runde erneut. Das Browser-Szenario läuft
+   sichtbar im Live-Browser (Hinweis mit aktuellem Schritt); Prüfrunde, Szenario-Schritte und Funktionstests stehen
+   rechts über KI-Live-Ausgabe und Protokoll. Eine Anfrage-Konsole
    erlaubt eigene HTTP-Requests. „Prüfung abschließen“ führt zum Abschluss. Die Prüfung bleibt nach der Umsetzung
    jederzeit über den Stepper erreichbar, auch nach dem Abschluss („Erneut prüfen“). Erfordert `PROJECT_DASHBOARD_DEV_CHECKS=1`;
    der Live-Browser zusätzlich das Python-Paket: `pip install playwright` und

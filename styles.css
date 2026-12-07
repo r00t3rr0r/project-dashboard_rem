@@ -8140,7 +8140,7 @@ button.calendar-gitgraph-row:hover .calendar-gitgraph-body { transform: translat
 .ds-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 7px clamp(260px, var(--ds-side-w, clamp(300px, 32%, 400px)), max(260px, calc(100% - 480px))); }
 .ds-body-single { grid-template-columns: 1fr; }
 .ds-main { overflow-y: auto; padding: 16px 20px 24px; min-width: 0; }
-.ds-side { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--bg-primary); }
+.ds-side { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow-y: auto; background: var(--bg-primary); }
 .ds-stage-intro { display: flex; gap: 12px; align-items: flex-start; margin-bottom: 14px; }
 .ds-stage-intro > .material-symbols-rounded { font-size: 26px; color: var(--accent-blue); }
 .ds-stage-intro.is-success > .material-symbols-rounded { color: var(--accent-green); }
@@ -8834,4 +8834,31 @@ body.dl-resizing .dl-screen, body.dl-resizing .ds-main, body.dl-resizing .ds-sid
 .dl-banner.is-warn > .material-symbols-rounded { color: var(--accent-yellow); }
 .dl-banner.is-error { border-color: color-mix(in srgb, var(--accent-red) 45%, transparent); background: color-mix(in srgb, var(--accent-red) 10%, transparent); }
 .dl-banner.is-error > .material-symbols-rounded { color: var(--accent-red); }
+.dl-banner.is-scenario { border-color: color-mix(in srgb, var(--accent-purple) 50%, transparent); background: color-mix(in srgb, var(--accent-purple) 12%, transparent); }
+.dl-banner.is-scenario > .material-symbols-rounded { color: var(--accent-purple); animation: ds-pulse-dot 1.4s ease-in-out infinite; }
+
+/* KI-Entwicklung › Prüfung: Prüfrunde, Browser-Szenario und Funktionstests in der Seitenleiste */
+.ds-round { flex-shrink: 0; display: flex; flex-direction: column; min-height: 0; }
+.ds-round > summary { display: flex; align-items: center; gap: 6px; padding: 10px 12px; cursor: pointer; font-weight: 600; list-style: none; }
+.ds-round > summary::-webkit-details-marker { display: none; }
+.ds-round:not([open]) + .ds-split { display: none; }
+.ds-round-state { margin-left: auto; padding: 1px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; background: var(--progress-bg); color: var(--text-secondary); }
+.ds-round-state.is-active { background: color-mix(in srgb, var(--accent-blue) 20%, transparent); color: var(--accent-blue); }
+.ds-round-state.is-ok { background: color-mix(in srgb, var(--accent-green) 20%, transparent); color: var(--accent-green); }
+.ds-round-state.is-warn { background: color-mix(in srgb, var(--accent-yellow) 20%, transparent); color: var(--accent-yellow); }
+.ds-round-state.is-error { background: color-mix(in srgb, var(--accent-red) 20%, transparent); color: var(--accent-red); }
+.ds-round-body { height: var(--ds-round-h, clamp(140px, 34vh, 380px)); min-height: 120px; overflow: auto; padding: 0 12px 10px; display: flex; flex-direction: column; gap: 10px; font-size: 12.5px; }
+.ds-round-body .ds-phases { margin: 0; }
+.ds-side-sec { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border-color); }
+.ds-side-sec h5 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12.5px; }
+.ds-side-sec h5 .ds-live-badge, .ds-side-sec h5 .ds-count { margin-left: auto; }
+.ds-side-sub { margin: 0; color: var(--text-secondary); font-size: 12px; }
+.ds-side-sec .ds-browser-steps { max-height: none; }
+.ds-round ~ .ds-live .ds-live-text { height: var(--ds-live-h, clamp(90px, 18vh, 300px)); }
+.ds-round ~ .ds-log-list, .ds-side .ds-log-list { min-height: 90px; }
+.ds-side-sec .ds-browser-shots { grid-template-columns: 1fr; }
+.ds-side-sec .ds-tests summary { align-items: flex-start; flex-wrap: wrap; gap: 4px 8px; }
+.ds-test-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.ds-test-main code { overflow: hidden; text-overflow: ellipsis; }
+.ds-side-sec .ds-test-detail { grid-template-columns: 1fr; padding-left: 8px; }
 @media (prefers-reduced-motion: reduce) { .dl-loadbar, .dl-state .material-symbols-rounded, .dl-spin { animation: none; } }

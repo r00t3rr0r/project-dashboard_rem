@@ -3152,7 +3152,7 @@ class StorageHandler(BaseHTTPRequestHandler):
             elif parsed.path == '/api/dev/browser':
                 session_id = dev_workspace.validate_session_id(param('sessionId'))
                 dev_runtime.touch(session_id)
-                result = dev_browser.snapshot(session_id, int(param('sinceFrame') or -1))
+                result = dev_live.scenario_snapshot(session_id, param('frame') != '0')
             elif parsed.path == '/api/dev/live':
                 session_id = dev_workspace.validate_session_id(param('sessionId'))
                 dev_runtime.touch(session_id)
@@ -3297,7 +3297,7 @@ class StorageHandler(BaseHTTPRequestHandler):
             if path.startswith('/api/dev/runtime/'):
                 dev_live.stop(session_id)
                 return dev_runtime.stop(session_id)
-            return dev_browser.stop(session_id)
+            return dev_live.stop_scenario(session_id)
         if not DEV_CHECKS_ENABLED:
             self._send_json({'error': 'Das Ausfuehren von Projektcode ist deaktiviert. Setze PROJECT_DASHBOARD_DEV_CHECKS=1 nach eigener Pruefung.'}, status=403)
             return None
@@ -3309,7 +3309,8 @@ class StorageHandler(BaseHTTPRequestHandler):
             return dev_runtime.request(session_id, payload.get('method'), payload.get('path'), payload.get('headers'),
                                        payload.get('body'), payload.get('timeout') or 45)
         if path == '/api/dev/browser/run':
-            return dev_browser.start(session_id, dev_runtime.base_url(session_id), payload.get('steps'), payload.get('slowMo', 350))
+            return dev_live.run_scenario(session_id, dev_runtime.base_url(session_id), payload.get('steps'), payload.get('slowMo', 350),
+                                         payload.get('name') or '')
         if path == '/api/dev/live/start':
             return dev_live.start(session_id, dev_runtime.base_url(session_id), payload.get('path') or '/', payload.get('viewport') or 'desktop')
         if path == '/api/dev/live/input':

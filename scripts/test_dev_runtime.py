@@ -8,7 +8,7 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-import dev_browser  # noqa: E402
+import dev_live  # noqa: E402
 import dev_runtime  # noqa: E402
 
 APP = '''
@@ -152,24 +152,30 @@ class RuntimeTest(unittest.TestCase):
         time.sleep(1.5)
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, 'started')))
 
-    @unittest.skipUnless(dev_browser.available(), 'Playwright nicht installiert')
-    def test_browser_scenario_streams_frames_and_reports_failed_expectations(self):
+    @unittest.skipUnless(dev_live.available(), 'Playwright nicht installiert')
+    def test_browser_scenario_runs_visibly_in_the_live_browser_and_reports_failed_expectations(self):
         self.assertEqual(self.start()['state'], 'running')
-        dev_browser.start('session-0001', dev_runtime.base_url('session-0001'), [
+        self.addCleanup(dev_live.stop, 'session-0001')
+        dev_live.run_scenario('session-0001', dev_runtime.base_url('session-0001'), [
             {'action': 'goto', 'path': '/'},
             {'action': 'click', 'selector': '#go'},
             {'action': 'expectText', 'text': 'Ergebnis 6'},
             {'action': 'expectText', 'text': 'Ergebnis 7'},
             {'action': 'goto', 'path': 'http://example.com/'},
-        ], slow_mo=0)
-        result = wait_for(lambda: dev_browser.snapshot('session-0001')['state'] != 'running' and dev_browser.snapshot('session-0001'), 60)
+        ], slow_mo=0, name='Rechner')
+        live = wait_for(lambda: (dev_live.snapshot('session-0001').get('scenario') or {}).get('state') == 'running'
+                        and dev_live.snapshot('session-0001'), 60)
+        self.assertEqual((live['scenario']['name'], live['scenario']['total']), ('Rechner', 4))
+        result = wait_for(lambda: dev_live.scenario_snapshot('session-0001', True)['state'] != 'running'
+                          and dev_live.scenario_snapshot('session-0001', True), 60)
         self.assertEqual(result['state'], 'done', result.get('error'))
         self.assertEqual([step['status'] for step in result['steps']], ['passed', 'passed', 'passed', 'failed'])
         self.assertIn('Ergebnis 7', result['steps'][3]['error'])
         self.assertEqual((result['steps'][2]['expected'], result['steps'][1]['target']), ('Ergebnis 6', '#go'))
         self.assertTrue(result['steps'][3]['frame'])
         self.assertTrue(result['frame'])
-        self.assertNotIn('frame', dev_browser.snapshot('session-0001', result['frameSeq']))
+        self.assertNotIn('frame', dev_live.scenario_snapshot('session-0001', False)['steps'][3])
+        self.assertEqual(dev_live.snapshot('session-0001')['state'], 'running')
 
 
 if __name__ == '__main__':

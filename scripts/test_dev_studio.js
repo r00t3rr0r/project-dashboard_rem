@@ -1139,7 +1139,7 @@ test('browser scenarios map common action and field names, get readable steps an
   assert.match(html,/ds-bstep-num">4</);
 });
 
-test('a lost browser run fails the round and the card shows the planned steps instead of an endless spinner',async()=>{
+test('a lost browser run fails the round and the side panel shows the planned steps instead of an endless spinner',async()=>{
   const fetch=async(url)=>{
     const reply=data=>({ok:true,status:200,json:async()=>data});
     if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true,browserAvailable:true});
@@ -1163,11 +1163,11 @@ test('a lost browser run fails the round and the card shows the planned steps in
   assert.equal(round.browser.name,'Prüfung: Dunkelmodus');
   assert.equal(round.status,'failed');
   assert.match(round.error,/nicht mehr vorhanden/);
-  const card=api.renderBrowserCard(session,round);
-  assert.doesNotMatch(card,/Browser startet/);
+  const card=api.renderRoundPanel(session);
+  assert.match(card,/Prüfrunde 1[\s\S]*fehlgeschlagen/);
   assert.match(card,/nicht mehr vorhanden/);
   delete round.browser.result;
-  const unrun=api.renderBrowserCard(session,round);
+  const unrun=api.renderRoundPanel(session);
   assert.match(unrun,/Szenario wurde nicht ausgeführt/);
   assert.match(unrun,/Klicken[\s\S]*#dark[\s\S]*Dunkelmodus einschalten/);
 });
