@@ -820,7 +820,7 @@ test('a step iterates like an agent: requested files, partial apply, targeted fi
   await api.runExecution(session);
   const step=session.plan.steps[0];
   assert.equal(step.status,'done',step.lastError);
-  assert.equal(prompts.filter(prompt=>/setzt genau EINEN Schritt/.test(prompt)).length,4);
+  assert.equal(prompts.filter(prompt=>/setzt den folgenden Auftrag/.test(prompt)).length,4);
   assert.match(prompts[1],/=== Datei: lib\/helper\.js/);
   const applies=calls.filter(call=>call.url==='/api/dev/apply');
   assert.deepEqual(applies[1].body.edits.map(edit=>edit.path),['a.js']);
@@ -867,7 +867,7 @@ test('with GitHub Copilot as engine a step is implemented by the agent, validate
   assert.equal(runs.length,2);
   assert.equal(runs[0].body.model,'claude-sonnet-5');
   assert.equal(runs[0].body.followUp,false);
-  assert.match(runs[0].body.prompt,/## Aktueller Schritt 1\/1: divide\(\) ergänzen[\s\S]*## Projektwissen zu diesem Schritt\n### Rechenfunktionen[\s\S]*Keine Git-Befehle/);
+  assert.match(runs[0].body.prompt,/## Umsetzung: divide\(\) ergänzen[\s\S]*## Projektwissen zu diesem Schritt\n### Rechenfunktionen[\s\S]*Keine Git-Befehle/);
   assert.equal(runs[1].body.followUp,true);
   assert.match(runs[1].body.prompt,/^Nach deinen Änderungen enthält der Code Syntaxfehler:\n- calc\.py Zeile 4: invalid syntax/);
   assert.equal(step.summary,'divide() ergänzt');
@@ -876,4 +876,81 @@ test('with GitHub Copilot as engine a step is implemented by the agent, validate
   assert.ok(!calls.some(call=>call.url==='/api/dev/apply'));
   assert.ok(session.log.some(entry=>entry.phase==='Schritt 1/1 · Copilot'&&entry.level==='warn'&&/Geheimnis/.test(entry.msg)));
   assert.match(api.buildReport(session),/- Umsetzung: GitHub Copilot \(Agent\) · Modell claude-sonnet-5/);
+});
+
+function planningFetch(calls){
+  return async(url,init)=>{
+    const body=init&&init.body?JSON.parse(init.body):{};
+    calls.push({url,body});
+    const reply=(data,status=200)=>({ok:status<300,status,json:async()=>data,text:async()=>''});
+    if(url==='/api/dev/capabilities')return reply({checksEnabled:false});
+    if(url.startsWith('/api/ai/project-knowledge'))return reply({},404);
+    if(url==='/api/dev/workspace')return reply({action:'cloned',baseBranch:'main',currentBranch:'main',head:'a'.repeat(40),files:[{path:'src/app.js'}],totalFiles:1,dirty:false});
+    if(url==='/api/dev/branch')return reply({ok:true,created:true,head:'a'.repeat(40)});
+    if(url==='/api/dev/files')return reply({files:[{path:'src/app.js',exists:true,lines:2,chars:20,content:'const a = 1;\nexport default a;'}]});
+    if(url==='/api/dev/search')return reply({snippets:[]});
+    if(url==='/api/dev/apply')return reply({ok:true,files:[{path:'src/app.js',added:1,removed:1}],added:1,removed:1,patch:'+x'});
+    if(url==='/api/dev/commit')return reply({ok:true,sha:'b'.repeat(40),branch:'ki/x',files:['src/app.js']});
+    return reply({ok:true});
+  };
+}
+
+test('a direct change skips the feature plan and is implemented right away as one step',async()=>{
+  const calls=[],prompts=[];
+  const answers=[
+    JSON.stringify({kind:'change',understanding:'Wert anheben',relevantFiles:['src/app.js'],searchTerms:[],step:{title:'Wert anheben',type:'fix',description:'In src/app.js a auf 2 setzen',commitMessage:'fix: raise value'}}),
+    'ZUSAMMENFASSUNG: Wert erhöht\nDATEI: src/app.js\n<<<<<<< SEARCH\nconst a = 1;\n=======\nconst a = 2;\n>>>>>>> REPLACE'
+  ];
+  const {api}=load({fetch:planningFetch(calls),LocalOllama:{generate:async(_path,payload)=>{
+    prompts.push(payload.devPrompt);
+    return {text:answers[prompts.length-1],model:'m'};
+  }}});
+  const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  api.sessions[session.id]=session;
+  session.request='Setze a auf 2';
+  Object.assign(session.settings,{baseBranch:'main',docsCommit:false,createPullRequest:false,autoPush:false,verify:false});
+  await api.runPlanning(session);
+  const work=prompts.filter(prompt=>!/Projektwissen eines Software-Projekts/.test(prompt));
+  assert.equal(work.length,2,'analysis and implementation only – no planning call');
+  assert.match(prompts[0],/"kind":"change\|feature\|review"/);
+  assert.equal(session.plan.kind,'change');
+  assert.deepEqual(Array.from(session.phases,phase=>phase.id),['project','knowledge','workspace','analysis','direct']);
+  assert.deepEqual(Array.from(session.plan.steps[0].files),['src/app.js']);
+  assert.equal(session.plan.steps[0].commitMessage,'fix: raise value');
+  assert.match(prompts[1],/setzt den folgenden Auftrag .* direkt und vollständig um/);
+  assert.doesNotMatch(prompts[1],/## Plan:/);
+  assert.equal(session.plan.steps[0].status,'done');
+  assert.equal(session.status,'completed');
+  assert.ok(calls.some(call=>call.url==='/api/dev/commit'));
+});
+
+test('a review without changes yields findings and completes without branch or commits',async()=>{
+  const calls=[],prompts=[];
+  const answers=[
+    JSON.stringify({kind:'feature',understanding:'Validierung prüfen',relevantFiles:['src/app.js'],searchTerms:['login']}),
+    JSON.stringify({title:'Login-Prüfung',summary:'Eine Lücke gefunden.',findings:[{title:'Keine Längenprüfung',severity:'hoch',detail:'a wird ungeprüft übernommen',files:['src/app.js']}],steps:[]})
+  ];
+  const {api}=load({fetch:planningFetch(calls),LocalOllama:{generate:async(_path,payload)=>{
+    prompts.push(payload.devPrompt);
+    return {text:answers[prompts.length-1],model:'m'};
+  }}});
+  const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  api.sessions[session.id]=session;
+  session.request='Prüfe die Login-Validierung';
+  Object.assign(session.settings,{baseBranch:'main',taskKind:'review'});
+  await api.runPlanning(session);
+  assert.match(prompts[0],/vom Nutzer festgelegt: kind="review"/);
+  assert.match(prompts[1],/Senior-Reviewer/);
+  assert.equal(session.analysis.kind,'review','the user choice wins over the AI classification');
+  assert.equal(session.status,'planned');
+  assert.equal(session.plan.kind,'review');
+  assert.equal(session.plan.steps.length,0);
+  assert.equal(session.plan.findings[0].severity,'hoch');
+  api.completeWithoutChanges(session);
+  assert.equal(session.status,'completed');
+  assert.ok(!calls.some(call=>call.url==='/api/dev/branch'||call.url==='/api/dev/commit'));
+  const report=api.buildReport(session);
+  assert.match(report,/## Befunde\n\n- \*\*\[Hoch\]\*\* Keine Längenprüfung \(`src\/app\.js`\)/);
+  assert.match(report,/abgeschlossen ohne Code-Änderungen/);
+  assert.doesNotMatch(report,/## Umsetzungsschritte/);
 });

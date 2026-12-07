@@ -8208,6 +8208,22 @@ button.calendar-gitgraph-row:hover .calendar-gitgraph-body { transform: translat
 .ds-file-list code { font-size: 12px; }
 .ds-file-list small { color: var(--text-muted); }
 .ds-plan-lists { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.ds-plan-more > summary { cursor: pointer; display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary); font-size: 12.5px; margin-bottom: 8px; }
+.ds-kinds { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; margin-bottom: 10px; }
+.ds-kind { position: relative; display: flex; gap: 8px; align-items: flex-start; padding: 9px 10px; border: 1px solid var(--border-color); border-radius: 9px; background: var(--bg-primary); cursor: pointer; }
+.ds-kind input { position: absolute; opacity: 0; pointer-events: none; }
+.ds-kind > .material-symbols-rounded { color: var(--text-secondary); }
+.ds-kind strong { display: block; font-size: 12.5px; }
+.ds-kind small { color: var(--text-secondary); font-size: 11.5px; }
+.ds-kind.is-active { border-color: var(--accent-blue); background: color-mix(in srgb, var(--accent-blue) 10%, var(--bg-primary)); }
+.ds-kind.is-active > .material-symbols-rounded { color: var(--accent-blue); }
+.ds-kind:focus-within { outline: 2px solid color-mix(in srgb, var(--accent-blue) 55%, transparent); }
+.ds-findings-list { list-style: none; padding: 0 !important; display: flex; flex-direction: column; gap: 8px; }
+.ds-findings-list li { display: flex; gap: 10px; align-items: flex-start; padding: 8px 10px; border-left: 3px solid var(--accent-yellow); border-radius: 6px; background: var(--bg-primary); }
+.ds-findings-list li.is-hoch { border-left-color: var(--accent-red); }
+.ds-findings-list li.is-niedrig { border-left-color: var(--accent-blue); }
+.ds-findings-list p { margin: 4px 0 0; font-size: 12.5px; }
+.ds-findings-list small { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 .ds-plan-meta { display: flex; flex-wrap: wrap; gap: 16px; margin: 6px 0 10px; color: var(--text-secondary); font-size: 12.5px; }
 .ds-plan-meta span { display: inline-flex; align-items: center; gap: 4px; }
 .ds-step-cards { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; }

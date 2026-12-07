@@ -381,13 +381,22 @@ Die Datei enthält den vollständigen Dateibaum, den Commit und Hinweise auf nic
 Administratoren starten über den Button **KI-Entwicklung** (Projektkarte, Kartenmenü oder KI-Bereich der InfoHub)
 ein Entwicklungsfenster für das Projekt. Ablauf:
 
-1. **Auftrag** – im Klartext beschreiben, was geändert oder ergänzt werden soll; Basis-/Arbeits-Branch, Push,
-   Pull Request, Entwicklungsprotokoll, optionaler Prüfbefehl und KI-Budget einstellen.
-2. **Analyse & Planung** – die KI liest Projektdaten, Projektwissen (Rohdatei und Wissensbereiche), den Dateibaum
-   und relevanten Code einer eigenen Arbeitskopie und erstellt einen Implementierungsplan. Jede Phase zeigt live,
-   welche Dateien und wie viel Kontext verwendet werden.
-3. **Plan prüfen** – Titel, Vorgehen, Ziele, Annahmen, Risiken und Schritte (Dateien, Akzeptanzkriterien,
-   Commit-Nachricht) bearbeiten, umsortieren, ergänzen oder mit KI überarbeiten; Erkenntnisse notieren.
+1. **Auftrag** – im Klartext beschreiben, was getan werden soll, und die **Auftragsart** wählen; Basis-/Arbeits-Branch,
+   Push, Pull Request, Entwicklungsprotokoll, optionaler Prüfbefehl und KI-Budget einstellen. Auftragsarten:
+   - *Automatisch erkennen* (Standard) – die KI-Analyse ordnet den Auftrag einer der folgenden Arten zu.
+   - *Direkte Änderung* – kurze, klar umrissene Änderung oder Korrektur: Die Analyse legt direkt einen
+     Umsetzungsschritt fest (kein Feature-Plan, kein zusätzlicher Planungsaufruf); die Umsetzung startet ohne
+     Planfreigabe (abschaltbar: „Direkte Änderungen ohne Freigabe sofort umsetzen“).
+   - *Feature / größere Entwicklung* – Implementierungsplan mit so wenigen Schritten wie sinnvoll zur Freigabe.
+   - *Prüfen / Überarbeiten* – die KI prüft den relevanten Code und liefert Befunde (Schwere, Datei, Empfehlung);
+     verlangt der Auftrag eine Überarbeitung, schlägt sie Umsetzungsschritte vor. Befunde lassen sich als Schritte
+     übernehmen oder die Prüfung wird ohne Code-Änderungen abgeschlossen (Bericht mit Befunden).
+2. **Analyse** – die KI liest Projektdaten, Projektwissen (Rohdatei und Wissensbereiche), den Dateibaum
+   und relevanten Code einer eigenen Arbeitskopie, ordnet den Auftrag ein und erstellt je nach Art Änderung, Plan
+   oder Prüfergebnis. Jede Phase zeigt live, welche Dateien und wie viel Kontext verwendet werden.
+3. **Plan / Änderung / Befunde prüfen** – Titel, Vorgehen, Ziele, Annahmen, Risiken und Schritte (Dateien,
+   Akzeptanzkriterien, Commit-Nachricht) bearbeiten, umsortieren, ergänzen oder mit KI überarbeiten; Erkenntnisse
+   notieren.
 4. **Umsetzung** – je Schritt: Kontext laden, Code mit KI erzeugen (SEARCH/REPLACE-Blöcke), atomar anwenden,
    optional prüfen, committen und pushen. Nicht anwendbare Änderungen, fehlgeschlagene Prüfungen und abgeschnittene
    Antworten werden automatisch korrigiert (einstellbare Versuche). Pausieren, Stoppen, Wiederholen, Überspringen.

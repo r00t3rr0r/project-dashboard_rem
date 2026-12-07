@@ -25,15 +25,35 @@ var STAGES=[
   {id:'verify',title:'Prüfung',icon:'bug_report'},
   {id:'done',title:'Abschluss',icon:'verified'}
 ];
+// Not every order is a feature: the kind decides how much planning a request gets. "auto" lets the analysis decide.
+var TASK_KINDS={
+  auto:{label:'Automatisch erkennen',icon:'auto_awesome',hint:'Die KI ordnet den Auftrag in der Analyse ein und wählt den passenden Ablauf.'},
+  change:{label:'Direkte Änderung',icon:'bolt',hint:'Kurze, klar umrissene Änderung oder Korrektur: kurze Analyse, ein Umsetzungsschritt, kein Feature-Plan.'},
+  feature:{label:'Feature / größere Entwicklung',icon:'account_tree',hint:'Mehrstufige Entwicklung: Implementierungsplan mit Schritten, Zielen und Risiken zur Freigabe.'},
+  review:{label:'Prüfen / Überarbeiten',icon:'rule',hint:'Bestehenden Code prüfen oder bewerten: liefert Befunde; Überarbeitungen werden als Schritte vorgeschlagen.'}
+};
 var PLANNING_PHASES=[
   {id:'project',title:'Projektdaten laden',icon:'folder_open'},
   {id:'knowledge',title:'Projektwissen lesen',icon:'neurology'},
   {id:'workspace',title:'Repository vorbereiten',icon:'cloud_download'},
-  {id:'analysis',title:'KI-Kontextanalyse',icon:'psychology'},
-  {id:'code',title:'Relevanten Code sammeln',icon:'code'},
-  {id:'plan',title:'KI-Implementierungsplan',icon:'account_tree'},
-  {id:'review',title:'Plan aufbereiten',icon:'fact_check'}
+  {id:'analysis',title:'KI-Kontextanalyse',icon:'psychology'}
 ];
+// Phases after the analysis depend on the kind of order.
+var KIND_PHASES={
+  feature:[
+    {id:'code',title:'Relevanten Code sammeln',icon:'code'},
+    {id:'plan',title:'KI-Implementierungsplan',icon:'account_tree'},
+    {id:'review',title:'Plan aufbereiten',icon:'fact_check'}
+  ],
+  change:[
+    {id:'direct',title:'Änderung festlegen',icon:'bolt'}
+  ],
+  review:[
+    {id:'code',title:'Relevanten Code sammeln',icon:'code'},
+    {id:'plan',title:'KI-Prüfung & Befunde',icon:'rule'},
+    {id:'review',title:'Ergebnis aufbereiten',icon:'fact_check'}
+  ]
+};
 var STEP_PHASES=[
   {id:'context',title:'Kontext'},
   {id:'generate',title:'KI generiert'},
@@ -55,7 +75,7 @@ var LEVEL_META={
 var DEFAULT_SETTINGS={
   baseBranch:'',workBranch:'',workBranchManual:false,autoPush:true,createPullRequest:true,docsCommit:true,
   checkCommand:'',verify:true,maxRepairAttempts:3,contextTokens:32768,contextChars:60000,knowledgeChars:14000,maxOutputTokens:8192,
-  engine:'dashboard',copilotModel:'',copilotShell:false
+  engine:'dashboard',copilotModel:'',copilotShell:false,taskKind:'auto',autoExecute:true
 };
 
 var sessions={};
@@ -316,6 +336,19 @@ function sessionStage(session){
 }
 
 function isRunning(session){return !!(session&&runners[session.id]);}
+
+// Effective kind of the order: as analysed, else the plan's kind, else the user's choice ('' while "auto" is undecided).
+function taskKind(session){
+  if(!session)return '';
+  return normalizeKind(session.analysis&&session.analysis.kind)||(session.plan&&session.plan.kind)||normalizeKind(session.settings.taskKind)||'';
+}
+
+function stageTitle(session,item){
+  var kind=taskKind(session);
+  if(item.id==='analysis')return kind==='change'||kind==='review'?'Analyse':(kind?'Analyse & Planung':'Analyse');
+  if(item.id==='plan')return kind==='change'?'Änderung prüfen':kind==='review'?'Befunde':'Plan prüfen';
+  return item.title;
+}
 
 function serializeSession(session){
   var copy=Object.assign({},session);
@@ -631,13 +664,29 @@ function normalizeStep(raw,index,keepState){
   return step;
 }
 
+function normalizeFinding(raw){
+  raw=raw&&typeof raw==='object'?raw:{title:raw};
+  var severity=String(raw.severity||'').toLowerCase();
+  return {
+    title:String(raw.title||'').trim().slice(0,200),
+    severity:SEVERITY_LABELS[severity]?severity:'mittel',
+    detail:String(raw.detail||raw.description||'').trim().slice(0,3000),
+    files:asList(raw.files,10).map(cleanPath).filter(Boolean),
+    recommendation:String(raw.recommendation||'').trim().slice(0,2000)
+  };
+}
+
+function normalizeKind(kind){return kind==='change'||kind==='review'||kind==='feature'?kind:'';}
+
 function normalizePlan(raw,keepState){
   raw=raw&&typeof raw==='object'?raw:{};
   var steps=(Array.isArray(raw.steps)?raw.steps:[]).slice(0,20).map(function(step,index){return normalizeStep(step,index,keepState);});
   return {
+    kind:normalizeKind(raw.kind)||'feature',
     title:String(raw.title||'').trim().slice(0,160),
     summary:String(raw.summary||'').trim().slice(0,6000),
     goals:asList(raw.goals,20),assumptions:asList(raw.assumptions,20),risks:asList(raw.risks,20),
+    findings:(Array.isArray(raw.findings)?raw.findings:[]).slice(0,30).map(normalizeFinding).filter(function(item){return item.title;}),
     steps:steps,
     revisions:Array.isArray(raw.revisions)?raw.revisions.slice(-50):[],
     createdAt:raw.createdAt||nowIso(),model:String(raw.model||'')
@@ -934,18 +983,26 @@ function analysisKnowledge(session){
 
 function buildAnalysisPrompt(session){
   var a=session.analysis;
+  var forced=normalizeKind(session.settings.taskKind);
   return [
-    'Du bist ein Senior Software-Architekt und analysierst einen Entwicklungsauftrag für ein bestehendes Software-Projekt.',
+    'Du bist ein Senior Software-Architekt und analysierst einen Auftrag für ein bestehendes Software-Projekt.',
+    'Nicht jeder Auftrag ist ein neues Feature: Es kann eine kurze, direkte Änderung, eine Korrektur, eine Überarbeitung oder eine Prüfung sein. Gehe konkret auf den Inhalt des Auftrags ein und plane nicht mehr, als er verlangt.',
     'Repository: '+session.repo.owner+'/'+session.repo.repo+' (Basis-Branch: '+session.settings.baseBranch+')',
-    '','## Entwicklungsauftrag des Nutzers',session.request,
+    '','## Auftrag des Nutzers',session.request,
     '','## Projektdaten aus dem Dashboard',a.projectContext||'Keine',
     '','## Projektwissen aus dem Dashboard',analysisKnowledge(session),
     '','## Dateibaum ('+(a.totalFiles||0)+' Dateien)',treeForPrompt(a.tree||[],14000),
     '','## Aufgabe',
-    'Verstehe den Auftrag im Kontext des Projekts und bestimme, welche Teile des Codes betroffen sind.',
+    'Verstehe den Auftrag im Kontext des Projekts, ordne ihn ein und bestimme, welche Teile des Codes betroffen sind.',
     'Antworte ausschließlich mit genau einem JSON-Objekt ohne Erklärtext:',
-    '{"understanding":"2-5 Sätze: was genau gebaut oder geändert werden soll","affectedAreas":["betroffene Komponenten/Module"],"searchTerms":["max. 12 konkrete Bezeichner, Funktions-, Klassen-, Routen- oder Fachbegriffe für die Codesuche"],"relevantFiles":["max. 12 existierende Pfade aus dem Dateibaum, die gelesen werden müssen"],"newFiles":["ggf. neu anzulegende Pfade"],"openQuestions":["Unklarheiten oder Annahmen"],"risks":["technische Risiken"]}',
-    'Regeln: Nutze nur Pfade, die im Dateibaum stehen, für relevantFiles. Erfinde nichts, was dem Projektwissen widerspricht. Schreibe auf Deutsch.'
+    '{"kind":"change|feature|review","understanding":"2-5 Sätze: was genau getan werden soll","affectedAreas":["betroffene Komponenten/Module"],"searchTerms":["max. 12 konkrete Bezeichner, Funktions-, Klassen-, Routen- oder Fachbegriffe für die Codesuche"],"relevantFiles":["max. 12 existierende Pfade aus dem Dateibaum, die gelesen werden müssen"],"newFiles":["ggf. neu anzulegende Pfade"],"openQuestions":["Unklarheiten oder Annahmen"],"risks":["technische Risiken"],"step":{"title":"prägnanter Titel der Änderung","type":"fix|feature|refactor|test|docs|config|chore","description":"konkrete Anweisung: was wo (Datei/Funktion) wie zu ändern ist, inkl. Randfälle","acceptance":["prüfbares Kriterium"],"commitMessage":"Conventional Commit auf Englisch"}}',
+    'Einordnung (kind):',
+    '- "change": überschaubare, direkt umsetzbare Änderung, Korrektur oder Anpassung (typisch 1-5 Dateien, ein Commit) – z. B. Text/Stil ändern, Bug beheben, Parameter anpassen, kleine Ergänzung.',
+    '- "feature": neue Funktion oder größere Entwicklung, die mehrere aufeinander aufbauende Schritte braucht.',
+    '- "review": der Auftrag verlangt vor allem Prüfen, Bewerten, Analysieren oder Überarbeiten bestehenden Codes anhand von Befunden.',
+    forced?'Die Auftragsart wurde vom Nutzer festgelegt: kind="'+forced+'".':'Wähle die kleinste Einordnung, die den Auftrag vollständig abdeckt.',
+    '"step" nur bei kind="change" ausfüllen, sonst weglassen.',
+    'Regeln: Nutze nur Pfade, die im Dateibaum stehen, für relevantFiles. Erfinde nichts, was dem Projektwissen widerspricht. Schreibe auf Deutsch (Commit-Nachricht auf Englisch).'
   ].join('\n');
 }
 
@@ -967,7 +1024,7 @@ function buildPlanPrompt(session){
     'Antworte ausschließlich mit genau einem JSON-Objekt ohne Erklärtext:',
     '{"title":"kurzer Titel der Entwicklung","summary":"Zusammenfassung des Vorgehens (3-6 Sätze)","goals":["prüfbare Ziele"],"assumptions":["Annahmen"],"risks":["Risiken und Gegenmaßnahmen"],"steps":[{"title":"prägnanter Schritt-Titel","type":"feature|fix|refactor|test|docs|config|chore","description":"konkret, was zu tun ist: Funktionen, Komponenten, Datenflüsse, Randfälle","files":["betroffene Pfade (existierend oder neu)"],"acceptance":["prüfbares Akzeptanzkriterium"],"commitMessage":"Conventional Commit, z. B. feat(auth): add login form","estimateMinutes":30}]}',
     'Regeln:',
-    '- 2 bis 10 Schritte, nach Abhängigkeiten geordnet; jeder Schritt ist ein in sich abgeschlossener, lauffähiger Commit.',
+    '- So wenige Schritte wie sinnvoll (1 bis 10), nach Abhängigkeiten geordnet; jeder Schritt ist ein in sich abgeschlossener, lauffähiger Commit. Keine Schritte erfinden, die der Auftrag nicht verlangt.',
     '- Höchstens 6 Dateien je Schritt; nutze echte Pfade aus dem Dateibaum oder klar benannte neue Dateien.',
     '- Tests und Dokumentation als eigene Schritte, wenn das Projekt sie vorsieht.',
     '- Bestehende Architektur, Konventionen und Sprache des Projekts beibehalten. Nichts erfinden, was dem Projektwissen widerspricht.',
@@ -975,9 +1032,34 @@ function buildPlanPrompt(session){
   ].filter(function(line){return line!==undefined;}).join('\n');
 }
 
+var STEP_JSON_SCHEMA='{"title":"prägnanter Schritt-Titel","type":"feature|fix|refactor|test|docs|config|chore","description":"konkret, was zu tun ist","files":["betroffene Pfade"],"acceptance":["prüfbares Akzeptanzkriterium"],"commitMessage":"Conventional Commit auf Englisch","estimateMinutes":15}';
+
+function buildReviewPrompt(session){
+  var a=session.analysis;
+  return [
+    'Du bist Senior-Reviewer und bearbeitest einen Prüf- bzw. Überarbeitungsauftrag für ein bestehendes Projekt.',
+    'Repository: '+session.repo.owner+'/'+session.repo.repo+' (Basis-Branch: '+session.settings.baseBranch+')',
+    '','## Auftrag',session.request,
+    '','## Analyse',a.understanding||'',
+    a.affectedAreas&&a.affectedAreas.length?'Betroffene Bereiche: '+a.affectedAreas.join(', '):'',
+    knowledgeBlock(session,[session.request,a.understanding,(a.affectedAreas||[]).join(' '),(a.searchTerms||[]).join(' '),(a.relevantFiles||[]).join(' ')],
+      Math.floor((Number(session.settings.knowledgeChars)||14000)*0.5)),
+    '','## Dateibaum (Auszug)',treeForPrompt(a.tree||[],4000),
+    '','## Zu prüfender Code',a.codeContext||'Kein Code geladen.',
+    '','## Aufgabe',
+    'Prüfe genau das, was der Auftrag verlangt, am gezeigten Code. Antworte ausschließlich mit genau einem JSON-Objekt ohne Erklärtext:',
+    '{"title":"kurzer Titel","summary":"Ergebnis der Prüfung in 2-6 Sätzen","findings":[{"title":"Befund","severity":"hoch|mittel|niedrig","detail":"was, wo (Datei/Funktion) und warum","files":["pfad"],"recommendation":"konkrete Empfehlung"}],"steps":['+STEP_JSON_SCHEMA+']}',
+    'Regeln:',
+    '- Befunde nur mit konkretem Bezug zum gezeigten Code; nichts erfinden. Gibt es nichts zu beanstanden, bleibt findings leer und summary sagt das.',
+    '- steps: Verlangt der Auftrag eine Überarbeitung, Korrektur oder Verbesserung, leite daraus 1-6 Umsetzungsschritte ab (zusammengehörige Befunde in einem Schritt). Verlangt er nur eine Prüfung oder Bewertung, bleibt steps leer.',
+    '- Schreibe auf Deutsch, Commit-Nachrichten auf Englisch.'
+  ].filter(function(line){return line!==undefined;}).join('\n');
+}
+
 function planForPrompt(plan,onlyPending){
   return JSON.stringify({
     title:plan.title,summary:plan.summary,goals:plan.goals,assumptions:plan.assumptions,risks:plan.risks,
+    findings:plan.findings&&plan.findings.length?plan.findings:undefined,
     steps:plan.steps.filter(function(step){return !onlyPending||step.status==='pending'||step.status==='failed';}).map(function(step){
       return {title:step.title,type:step.type,description:step.description,files:step.files,acceptance:step.acceptance,commitMessage:step.commitMessage,estimateMinutes:step.estimateMinutes};
     })
@@ -1067,18 +1149,22 @@ var EDIT_FORMAT_RULES=[
   'Beginne deine Antwort direkt mit "ZUSAMMENFASSUNG:".'
 ].join('\n');
 
+function planOverview(plan,step){
+  return plan.steps.map(function(item,position){
+    var mark=item===step?'▶':(item.status==='done'?'✓':(item.status==='skipped'?'–':'○'));
+    return mark+' '+(position+1)+'. '+item.title;
+  }).join('\n');
+}
+
 function buildStepPrompt(session,step,context){
-  var plan=session.plan,index=plan.steps.indexOf(step);
+  var plan=session.plan,index=plan.steps.indexOf(step),single=plan.steps.length===1;
   var knowledge=context.knowledge||stepKnowledge(session,step);
   return [
-    'Du bist Senior-Softwareentwickler und setzt genau EINEN Schritt eines Implementierungsplans im Repository '+session.repo.owner+'/'+session.repo.repo+' um. Konzentriere dich ausschließlich auf diesen Schritt.',
-    '','## Gesamtauftrag (Hintergrund)',clip(session.request,1500),
-    '','## Plan: '+(plan.title||session.title),
-    plan.steps.map(function(item,position){
-      var mark=item===step?'▶':(item.status==='done'?'✓':(item.status==='skipped'?'–':'○'));
-      return mark+' '+(position+1)+'. '+item.title;
-    }).join('\n'),
-    '','## Aktueller Schritt '+(index+1)+'/'+plan.steps.length+': '+step.title,
+    single?'Du bist Senior-Softwareentwickler und setzt den folgenden Auftrag im Repository '+session.repo.owner+'/'+session.repo.repo+' direkt und vollständig um.'
+      :'Du bist Senior-Softwareentwickler und setzt genau EINEN Schritt eines Implementierungsplans im Repository '+session.repo.owner+'/'+session.repo.repo+' um. Konzentriere dich ausschließlich auf diesen Schritt.',
+    '','## '+(single?'Auftrag':'Gesamtauftrag (Hintergrund)'),clip(session.request,1500),
+    single?'':'\n## Plan: '+(plan.title||session.title)+'\n'+planOverview(plan,step),
+    '','## '+(single?'Umsetzung':'Aktueller Schritt '+(index+1)+'/'+plan.steps.length)+': '+step.title,
     'Typ: '+step.type,
     'Beschreibung: '+step.description,
     step.files.length?'Geplante Dateien: '+step.files.join(', '):'',
@@ -1604,9 +1690,11 @@ async function runPlanning(session){
   startRunner(session,'planning');
   session.status='planning';
   session.analysis={};
-  session.phases=PLANNING_PHASES.map(function(phase){return {id:phase.id,title:phase.title,icon:phase.icon,status:'pending'};});
+  delete session.completedWithoutChanges;
+  var forcedKind=normalizeKind(session.settings.taskKind),autoRun=false;
+  session.phases=PLANNING_PHASES.concat(forcedKind?KIND_PHASES[forcedKind]:[]).map(function(phase){return {id:phase.id,title:phase.title,icon:phase.icon,status:'pending'};});
   ui.stageView='';
-  log(session,'info','Planung','Analyse & Planung gestartet für „'+session.title+'“ mit '+providerLabel()+'.');
+  log(session,'info','Planung','Analyse gestartet für „'+session.title+'“ mit '+providerLabel()+' · Auftragsart: '+TASK_KINDS[session.settings.taskKind||'auto'].label+'.');
   syncTask(session);
   publishRun(session,false);
   render();
@@ -1652,66 +1740,95 @@ async function runPlanning(session){
       session.analysis.relevantFiles=requested.filter(function(path){return tree.indexOf(path)!==-1;}).slice(0,12);
       var unknown=requested.filter(function(path){return tree.indexOf(path)===-1;});
       if(unknown.length)log(session,'warn','Kontextanalyse','Nicht im Repository gefundene Pfade ignoriert: '+unknown.join(', '));
+      session.analysis.kind=forcedKind||normalizeKind(String(data.kind||'').toLowerCase())||'feature';
+      session.analysis.directStep=data.step&&typeof data.step==='object'?data.step:null;
+      if(!forcedKind){
+        session.phases=session.phases.concat(KIND_PHASES[session.analysis.kind].map(function(item){return {id:item.id,title:item.title,icon:item.icon,status:'pending'};}));
+        log(session,'info','Kontextanalyse','Auftragsart erkannt: '+TASK_KINDS[session.analysis.kind].label+'.');
+      }
       log(session,'info','Kontextanalyse','Verständnis: '+session.analysis.understanding);
       log(session,'info','Kontextanalyse','Suchbegriffe: '+(session.analysis.searchTerms.join(', ')||'keine')+' · Relevante Dateien: '+(session.analysis.relevantFiles.join(', ')||'keine'));
-      phase.detail=session.analysis.relevantFiles.length+' relevante Dateien, '+session.analysis.searchTerms.length+' Suchbegriffe';
-      phase.items=[{label:'Verständnis',value:session.analysis.understanding},{label:'Bereiche',value:session.analysis.affectedAreas.join(', ')||'–'}];
+      phase.detail=TASK_KINDS[session.analysis.kind].label+' · '+session.analysis.relevantFiles.length+' relevante Dateien, '+session.analysis.searchTerms.length+' Suchbegriffe';
+      phase.items=[{label:'Auftragsart',value:TASK_KINDS[session.analysis.kind].label},{label:'Verständnis',value:session.analysis.understanding},{label:'Bereiche',value:session.analysis.affectedAreas.join(', ')||'–'}];
     });
-    await runPhase(session,'code',async function(phase){
-      var budget=Math.floor((Number(session.settings.contextChars)||60000)*0.55);
-      var parts=[],used=0,loaded=[];
-      if(session.analysis.relevantFiles.length){
-        var perFile=Math.max(2000,Math.floor(budget*0.7/session.analysis.relevantFiles.length));
-        var files=await api('POST','/api/dev/files',{sessionId:session.id,paths:session.analysis.relevantFiles,maxChars:perFile});
-        (files.files||[]).forEach(function(file){
-          if(!file.exists){log(session,'warn','Code',file.path+': '+(file.skipped||'nicht vorhanden'));return;}
-          loaded.push(file);used+=file.content.length;
-          log(session,'file','Code','Gelesen: '+file.path+' – '+file.lines+' Zeilen, '+formatChars(file.chars)+(file.truncated?' (gekürzt auf '+formatChars(file.content.length)+')':'')+(file.masked?' · Geheimnisse maskiert':''));
-        });
-        if(loaded.length)parts.push(filesBlock(loaded));
-      }
-      var snippets=[];
-      if(session.analysis.searchTerms.length&&used<budget){
-        try{
-          var search=await api('POST','/api/dev/search',{sessionId:session.id,terms:session.analysis.searchTerms,maxBytes:Math.max(2000,Math.min(30000,budget-used))});
-          snippets=(search.snippets||[]).filter(function(snippet){return !loaded.some(function(file){return file.path===snippet.path;});});
-          log(session,'info','Codesuche',search.matchedFiles+' Treffer-Dateien, '+snippets.length+' zusätzliche Ausschnitte: '+snippets.map(function(snippet){return snippet.path;}).join(', '));
-          if(snippets.length)parts.push('## Fundstellen der Codesuche\n'+snippetsBlock(snippets));
-        }catch(error){log(session,'warn','Codesuche',error.message);}
-      }
-      session.analysis.codeContext=parts.join('\n\n');
-      session.analysis.loadedFiles=loaded.map(function(file){return {path:file.path,lines:file.lines,chars:file.chars,truncated:file.truncated};});
-      session.analysis.searchHits=snippets.map(function(snippet){return {path:snippet.path,terms:snippet.terms};});
-      phase.detail=loaded.length+' Dateien + '+snippets.length+' Fundstellen · '+formatChars(session.analysis.codeContext.length);
-      phase.items=loaded.map(function(file){return {label:file.path,value:file.lines+' Zeilen'+(file.truncated?' (gekürzt)':'')};})
-        .concat(snippets.slice(0,8).map(function(snippet){return {label:snippet.path,value:'Fundstelle: '+(snippet.terms||[]).join(', ')};}));
-    });
-    await runPhase(session,'plan',async function(phase){
-      var result=await aiJson(session,'Implementierungsplan',buildPlanPrompt(session),{maxTokens:6000});
-      var plan=normalizePlan(result.data);
-      if(!plan.steps.length)throw new Error('Die KI hat keine Umsetzungsschritte geliefert.');
-      plan.model=result.model;
-      session.plan=plan;
-      phase.detail=plan.steps.length+' Schritte';
-      phase.items=plan.steps.map(function(step,index){return {label:(index+1)+'. '+step.title,value:step.files.join(', ')||'–'};});
-    });
-    await runPhase(session,'review',async function(phase){
-      var tree=session.analysis.tree||[];
-      var minutes=0,newFiles=0;
-      session.plan.steps.forEach(function(step,index){
-        minutes+=step.estimateMinutes;
-        var missing=step.files.filter(function(path){return tree.indexOf(path)===-1;});
-        newFiles+=missing.length;
-        log(session,'info','Plan','Schritt '+(index+1)+': '+step.title+' ['+step.type+'] – '+(step.files.join(', ')||'keine Dateien angegeben')+(missing.length?' · neu: '+missing.join(', '):''));
+    var kind=session.analysis.kind;
+    if(kind==='change'){
+      await runPhase(session,'direct',async function(phase){
+        session.plan=directPlan(session);
+        var step=session.plan.steps[0];
+        phase.detail=step.title+' · '+(step.files.join(', ')||'Dateien ermittelt die KI bei der Umsetzung');
+        phase.items=[{label:'Änderung',value:step.description},{label:'Dateien',value:step.files.join(', ')||'–'}];
       });
       if(session.plan.title)session.title=session.plan.title;
       if(!session.settings.workBranchManual)session.settings.workBranch=defaultWorkBranch(session);
-      session.plan.revisions.push({at:nowIso(),by:'ki',text:'Plan erstellt ('+session.plan.steps.length+' Schritte)'});
-      phase.detail=session.plan.steps.length+' Schritte'+(minutes?' · ca. '+formatDuration(minutes*60000)+' Aufwand':'')+' · '+newFiles+' neue Dateien';
-    });
-    session.status='planned';
-    log(session,'success','Planung','Implementierungsplan bereit: '+session.plan.steps.length+' Schritte. Bitte prüfen, anpassen und speichern.');
-    toast('KI-Entwicklung: Plan für „'+session.title+'“ ist bereit.');
+      session.status='planned';
+      autoRun=session.settings.autoExecute!==false;
+      log(session,'success','Planung','Direkte Änderung festgelegt: '+session.plan.steps[0].title+(autoRun?' – Umsetzung startet ohne Planfreigabe.':' – bitte prüfen und Umsetzung starten.'));
+    }else{
+      await runPhase(session,'code',async function(phase){
+        var budget=Math.floor((Number(session.settings.contextChars)||60000)*0.55);
+        var parts=[],used=0,loaded=[];
+        if(session.analysis.relevantFiles.length){
+          var perFile=Math.max(2000,Math.floor(budget*0.7/session.analysis.relevantFiles.length));
+          var files=await api('POST','/api/dev/files',{sessionId:session.id,paths:session.analysis.relevantFiles,maxChars:perFile});
+          (files.files||[]).forEach(function(file){
+            if(!file.exists){log(session,'warn','Code',file.path+': '+(file.skipped||'nicht vorhanden'));return;}
+            loaded.push(file);used+=file.content.length;
+            log(session,'file','Code','Gelesen: '+file.path+' – '+file.lines+' Zeilen, '+formatChars(file.chars)+(file.truncated?' (gekürzt auf '+formatChars(file.content.length)+')':'')+(file.masked?' · Geheimnisse maskiert':''));
+          });
+          if(loaded.length)parts.push(filesBlock(loaded));
+        }
+        var snippets=[];
+        if(session.analysis.searchTerms.length&&used<budget){
+          try{
+            var search=await api('POST','/api/dev/search',{sessionId:session.id,terms:session.analysis.searchTerms,maxBytes:Math.max(2000,Math.min(30000,budget-used))});
+            snippets=(search.snippets||[]).filter(function(snippet){return !loaded.some(function(file){return file.path===snippet.path;});});
+            log(session,'info','Codesuche',search.matchedFiles+' Treffer-Dateien, '+snippets.length+' zusätzliche Ausschnitte: '+snippets.map(function(snippet){return snippet.path;}).join(', '));
+            if(snippets.length)parts.push('## Fundstellen der Codesuche\n'+snippetsBlock(snippets));
+          }catch(error){log(session,'warn','Codesuche',error.message);}
+        }
+        session.analysis.codeContext=parts.join('\n\n');
+        session.analysis.loadedFiles=loaded.map(function(file){return {path:file.path,lines:file.lines,chars:file.chars,truncated:file.truncated};});
+        session.analysis.searchHits=snippets.map(function(snippet){return {path:snippet.path,terms:snippet.terms};});
+        phase.detail=loaded.length+' Dateien + '+snippets.length+' Fundstellen · '+formatChars(session.analysis.codeContext.length);
+        phase.items=loaded.map(function(file){return {label:file.path,value:file.lines+' Zeilen'+(file.truncated?' (gekürzt)':'')};})
+          .concat(snippets.slice(0,8).map(function(snippet){return {label:snippet.path,value:'Fundstelle: '+(snippet.terms||[]).join(', ')};}));
+      });
+      await runPhase(session,'plan',async function(phase){
+        var review=kind==='review';
+        var result=await aiJson(session,review?'Prüfung':'Implementierungsplan',review?buildReviewPrompt(session):buildPlanPrompt(session),{maxTokens:6000});
+        var plan=normalizePlan(Object.assign({},result.data,{kind:kind}));
+        if(!review&&!plan.steps.length)throw new Error('Die KI hat keine Umsetzungsschritte geliefert.');
+        if(review&&!plan.summary&&!plan.findings.length&&!plan.steps.length)throw new Error('Die KI hat kein Prüfergebnis geliefert.');
+        plan.model=result.model;
+        session.plan=plan;
+        phase.detail=(review?plan.findings.length+' Befunde · ':'')+plan.steps.length+' Schritte';
+        phase.items=plan.findings.map(function(item){return {label:'['+SEVERITY_LABELS[item.severity]+'] '+item.title,value:item.files.join(', ')||'–'};})
+          .concat(plan.steps.map(function(step,index){return {label:(index+1)+'. '+step.title,value:step.files.join(', ')||'–'};}));
+      });
+      await runPhase(session,'review',async function(phase){
+        var tree=session.analysis.tree||[];
+        var minutes=0,newFiles=0;
+        session.plan.steps.forEach(function(step,index){
+          minutes+=step.estimateMinutes;
+          var missing=step.files.filter(function(path){return tree.indexOf(path)===-1;});
+          newFiles+=missing.length;
+          log(session,'info','Plan','Schritt '+(index+1)+': '+step.title+' ['+step.type+'] – '+(step.files.join(', ')||'keine Dateien angegeben')+(missing.length?' · neu: '+missing.join(', '):''));
+        });
+        if(session.plan.title)session.title=session.plan.title;
+        if(!session.settings.workBranchManual)session.settings.workBranch=defaultWorkBranch(session);
+        session.plan.revisions.push({at:nowIso(),by:'ki',text:(kind==='review'?'Prüfung erstellt ('+session.plan.findings.length+' Befunde, ':'Plan erstellt (')+session.plan.steps.length+' Schritte)'});
+        phase.detail=session.plan.steps.length+' Schritte'+(minutes?' · ca. '+formatDuration(minutes*60000)+' Aufwand':'')+' · '+newFiles+' neue Dateien';
+      });
+      session.status='planned';
+      if(kind==='review'){
+        log(session,'success','Prüfung','Prüfergebnis bereit: '+session.plan.findings.length+' Befunde, '+session.plan.steps.length+' vorgeschlagene Überarbeitungsschritte.');
+        toast('KI-Entwicklung: Prüfergebnis für „'+session.title+'“ ist bereit.');
+      }else{
+        log(session,'success','Planung','Implementierungsplan bereit: '+session.plan.steps.length+' Schritte. Bitte prüfen, anpassen und speichern.');
+        toast('KI-Entwicklung: Plan für „'+session.title+'“ ist bereit.');
+      }
+    }
   }catch(error){
     session.status='plan-failed';
     if(isAbort(error))log(session,'warn','Planung','Planung wurde gestoppt.');
@@ -1723,6 +1840,34 @@ async function runPlanning(session){
     scheduleSave(session,true);
     render();
   }
+  if(autoRun)await runExecution(session);
+}
+
+// A direct change needs no planning call: the analysis already describes the one step.
+function directPlan(session){
+  var a=session.analysis,raw=a.directStep||{};
+  var files=asList(raw.files,12).map(cleanPath).filter(Boolean);
+  if(!files.length)files=(a.relevantFiles||[]).concat(a.newFiles||[]).slice(0,8);
+  var title=String(raw.title||session.title||clip(session.request.split('\n')[0],80)).trim();
+  var description=String(raw.description||'').trim()||[session.request,a.understanding].filter(Boolean).join('\n\n');
+  var plan=normalizePlan({kind:'change',title:title,summary:a.understanding||'',risks:a.risks||[],assumptions:a.openQuestions||[],
+    steps:[Object.assign({},raw,{title:title,description:description,files:files})]});
+  plan.revisions.push({at:nowIso(),by:'ki',text:'Direkte Änderung festgelegt'});
+  return plan;
+}
+
+// A review that needs no changes is complete without a branch, commits or verification.
+function completeWithoutChanges(session){
+  if(isRunning(session)||!session.plan)return;
+  session.status='completed';
+  session.completedWithoutChanges=true;
+  session.plan.steps.forEach(function(step){if(step.status==='pending'||step.status==='failed')step.status='skipped';});
+  log(session,'success','Abschluss','Abgeschlossen ohne Code-Änderungen'+(session.plan.findings.length?' ('+session.plan.findings.length+' Befunde dokumentiert)':'')+'.');
+  ui.stageView='';
+  updateProgress(session);
+  syncTask(session);
+  scheduleSave(session,true);
+  render();
 }
 
 /* ---------- plan revision with AI ---------- */
@@ -1845,17 +1990,13 @@ var COPILOT_LOG_LEVEL={prompt:'debug',info:'info',tool:'file','tool-result':'deb
 function sleep(ms){return new Promise(function(resolve){setTimeout(resolve,ms);});}
 
 function buildCopilotPrompt(session,step,knowledge){
-  var plan=session.plan,index=plan.steps.indexOf(step);
+  var plan=session.plan,index=plan.steps.indexOf(step),single=plan.steps.length===1;
   var shell=!!(session.settings.copilotShell&&capabilities&&capabilities.checksEnabled);
   return [
-    'Du arbeitest in der Arbeitskopie des Repositories '+session.repo.owner+'/'+session.repo.repo+' (aktuelles Verzeichnis, Branch '+session.settings.workBranch+'). Setze genau EINEN Schritt eines Implementierungsplans um.',
-    '','## Gesamtauftrag (Hintergrund)',clip(session.request,1500),
-    '','## Plan: '+(plan.title||session.title),
-    plan.steps.map(function(item,position){
-      var mark=item===step?'▶':(item.status==='done'?'✓':(item.status==='skipped'?'–':'○'));
-      return mark+' '+(position+1)+'. '+item.title;
-    }).join('\n'),
-    '','## Aktueller Schritt '+(index+1)+'/'+plan.steps.length+': '+step.title,
+    'Du arbeitest in der Arbeitskopie des Repositories '+session.repo.owner+'/'+session.repo.repo+' (aktuelles Verzeichnis, Branch '+session.settings.workBranch+'). '+(single?'Setze den folgenden Auftrag direkt und vollständig um.':'Setze genau EINEN Schritt eines Implementierungsplans um.'),
+    '','## '+(single?'Auftrag':'Gesamtauftrag (Hintergrund)'),clip(session.request,1500),
+    single?'':'\n## Plan: '+(plan.title||session.title)+'\n'+planOverview(plan,step),
+    '','## '+(single?'Umsetzung':'Aktueller Schritt '+(index+1)+'/'+plan.steps.length)+': '+step.title,
     'Typ: '+step.type,
     'Beschreibung: '+step.description,
     step.files.length?'Voraussichtlich betroffene Dateien: '+step.files.join(', '):'',
@@ -1863,7 +2004,7 @@ function buildCopilotPrompt(session,step,knowledge){
     step.note?'Hinweis des Nutzers: '+step.note:'',
     knowledge&&knowledge.text?'\n## Projektwissen zu diesem Schritt\n'+knowledge.text:'',
     '','## Regeln',
-    '- Lies die nötigen Dateien selbst und ändere nur, was für diesen Schritt nötig ist; spätere Schritte folgen separat.',
+    single?'- Lies die nötigen Dateien selbst und ändere nur, was für diesen Auftrag nötig ist.':'- Lies die nötigen Dateien selbst und ändere nur, was für diesen Schritt nötig ist; spätere Schritte folgen separat.',
     '- Halte Architektur, Stil und Konventionen des Projekts ein; vollständiger, lauffähiger Code ohne Platzhalter.',
     '- Keine Git-Befehle (commit, push, checkout, branch …): Commit und Push übernimmt das Dashboard.',
     '- Geheimnis-Dateien (.env, Schlüssel) weder lesen noch ändern.',
@@ -2240,18 +2381,20 @@ function buildReport(session){
   var lines=['# KI-Entwicklung: '+(plan.title||session.title),'',
     '- Projekt: '+session.projectTitle,
     '- Repository: '+session.repo.owner+'/'+session.repo.repo,
-    '- Branch: `'+session.settings.workBranch+'` (Basis: `'+session.settings.baseBranch+'`)',
+    '- Auftragsart: '+TASK_KINDS[plan.kind||'feature'].label,
+    session.completedWithoutChanges&&!session.execution?'- Ergebnis: abgeschlossen ohne Code-Änderungen':'- Branch: `'+session.settings.workBranch+'` (Basis: `'+session.settings.baseBranch+'`)',
     '- Gestartet: '+(exec.startedAt||session.createdAt),
     '- KI-Schnittstelle: '+providerLabel()+(plan.model?' · Modell '+plan.model:''),
     usesCopilot(session)?'- Umsetzung: GitHub Copilot (Agent)'+(session.settings.copilotModel?' · Modell '+session.settings.copilotModel:''):'',
     session.createdBy?'- Beauftragt von: '+session.createdBy:'',
     '','## Auftrag','',session.request,'',
     '## Analyse','',session.analysis.understanding||'–',''];
-  if(plan.summary)lines.push('## Vorgehen','',plan.summary,'');
+  if(plan.summary)lines.push(plan.kind==='review'?'## Prüfergebnis':'## Vorgehen','',plan.summary,'');
+  if(plan.findings.length)lines.push('## Befunde','',findingsMarkdown(plan.findings),'');
   [['Ziele','goals'],['Annahmen','assumptions'],['Risiken','risks']].forEach(function(pair){
     if(plan[pair[1]].length)lines.push('## '+pair[0],'',plan[pair[1]].map(function(item){return '- '+item;}).join('\n'),'');
   });
-  lines.push('## Umsetzungsschritte','','| # | Schritt | Typ | Status | Commit |','|---|---|---|---|---|');
+  if(plan.steps.length)lines.push('## Umsetzungsschritte','','| # | Schritt | Typ | Status | Commit |','|---|---|---|---|---|');
   plan.steps.forEach(function(step,index){
     lines.push('| '+(index+1)+' | '+step.title.replace(/\|/g,'/')+' | '+step.type+' | '+({done:'erledigt',skipped:'übersprungen',failed:'fehlgeschlagen'}[step.status]||'offen')+' | '+(step.commit?'`'+step.commit.sha.slice(0,7)+'`':'–')+' |');
   });
@@ -2275,6 +2418,13 @@ function buildReport(session){
   return lines.filter(function(line){return line!==null;}).join('\n').replace(/\n{3,}/g,'\n\n')+'\n';
 }
 
+function findingsMarkdown(findings){
+  return findings.map(function(item){
+    return '- **['+(SEVERITY_LABELS[item.severity]||item.severity)+']** '+item.title+(item.files.length?' ('+item.files.map(function(path){return '`'+path+'`';}).join(', ')+')':'')
+      +(item.detail?'\n  '+item.detail.replace(/\n+/g,' '):'')+(item.recommendation?'\n  Empfehlung: '+item.recommendation.replace(/\n+/g,' '):'');
+  }).join('\n');
+}
+
 function buildPullRequestBody(session){
   var plan=session.plan;
   return [
@@ -2282,6 +2432,7 @@ function buildPullRequestBody(session){
     '### Umgesetzte Schritte',
     plan.steps.map(function(step){return '- ['+(step.status==='done'?'x':' ')+'] '+step.title+(step.commit?' ('+step.commit.sha.slice(0,7)+')':'')+(step.status==='skipped'?' – übersprungen':'');}).join('\n'),
     '',
+    plan.findings.length?'### Befunde\n'+findingsMarkdown(plan.findings)+'\n':'',
     plan.goals.length?'### Ziele\n'+plan.goals.map(function(item){return '- '+item;}).join('\n')+'\n':'',
     plan.risks.length?'### Risiken\n'+plan.risks.map(function(item){return '- '+item;}).join('\n')+'\n':'',
     session.verification&&session.verification.rounds.length?'### Prüfung\n'+verificationSummaryText(session)+'\n':'',
@@ -3831,7 +3982,7 @@ function renderSessionView(session){
     var reachable=stageReachable(session,item.id);
     var state=item.id===current?(runner?'is-running':'is-current'):(STAGES.findIndex(function(entry){return entry.id===current;})>index?'is-done':'');
     return '<button type="button" class="ds-stage '+state+(item.id===stage?' is-viewed':'')+'" data-ds-action="stage" data-stage="'+item.id+'"'+(reachable?'':' disabled')+'>'
-      +'<span class="ds-stage-num">'+(state==='is-done'?icon('check'):index+1)+'</span>'+icon(item.icon,'ds-stage-icon')+'<span>'+esc(item.title)+'</span></button>';
+      +'<span class="ds-stage-num">'+(state==='is-done'?icon('check'):index+1)+'</span>'+icon(item.icon,'ds-stage-icon')+'<span>'+esc(stageTitle(session,item))+'</span></button>';
   }).join('<span class="ds-stage-sep" aria-hidden="true"></span>');
   var main={request:renderRequestStage,analysis:renderAnalysisStage,plan:renderPlanStage,execution:renderExecutionStage,verify:renderVerifyStage,done:renderDoneStage}[stage](session);
   return renderHeader(session)
@@ -3859,8 +4010,24 @@ function renderRequestStage(session){
   var locked=isRunning(session)||!!session.execution;
   var s=session.settings;
   var branches=(ui.branches[session.projectId]||[]).map(function(name){return '<option value="'+esc(name)+'">';}).join('');
-  return '<div class="ds-stage-intro">'+icon('edit_note')+'<div><h3>Was soll am Projekt entwickelt werden?</h3><p>Beschreibe Änderung oder neue Funktion im Klartext. Die KI liest Projektwissen, Projektdaten und Code, plant die Umsetzung in nachvollziehbaren Schritten und setzt sie nach deiner Freigabe Schritt für Schritt in einem eigenen Branch um.</p></div></div>'
-    +'<label class="ds-field ds-field-wide"><span>Entwicklungsauftrag</span><textarea data-ds-field="request" rows="8" placeholder="z. B. Im Kundenbereich soll man Rechnungen als PDF herunterladen können. Die Liste soll nach Datum filterbar sein und Tests sollen ergänzt werden."'+(locked?' disabled':'')+'>'+esc(session.request)+'</textarea></label>'
+  var kind=TASK_KINDS[s.taskKind]?s.taskKind:'auto';
+  var placeholders={
+    auto:'z. B. „Der Speichern-Button im Profil soll grün statt blau sein“ oder „Im Kundenbereich sollen Rechnungen als PDF herunterladbar und nach Datum filterbar sein“ oder „Prüfe die Login-Route auf fehlende Eingabevalidierung“.',
+    change:'z. B. Der Speichern-Button im Profil soll grün statt blau sein und „Übernehmen“ heißen.',
+    feature:'z. B. Im Kundenbereich soll man Rechnungen als PDF herunterladen können. Die Liste soll nach Datum filterbar sein und Tests sollen ergänzt werden.',
+    review:'z. B. Prüfe die Login- und Registrierungsrouten auf fehlende Eingabevalidierung und überarbeite gefundene Schwachstellen.'
+  };
+  var startLabels={auto:'Analysieren & loslegen',change:'Analysieren & umsetzen',feature:'Analyse & Planung starten',review:'Prüfung starten'};
+  var kindOptions=Object.keys(TASK_KINDS).map(function(key){
+    var item=TASK_KINDS[key];
+    return '<label class="ds-kind'+(key===kind?' is-active':'')+'"><input type="radio" name="ds-task-kind" value="'+key+'" data-ds-field="setting-taskKind"'+(key===kind?' checked':'')+(locked?' disabled':'')+'>'
+      +icon(item.icon)+'<span><strong>'+esc(item.label)+'</strong><small>'+esc(item.hint)+'</small></span></label>';
+  }).join('');
+  return '<div class="ds-stage-intro">'+icon('edit_note')+'<div><h3>Was soll am Projekt gemacht werden?</h3><p>Beschreibe den Auftrag im Klartext – eine kurze Änderung, eine Korrektur, ein neues Feature oder eine Prüfung. Die KI liest Projektwissen, Projektdaten und Code und wählt den passenden Ablauf: direkte Änderungen werden ohne Feature-Planung umgesetzt, größere Entwicklungen schrittweise nach deiner Freigabe, Prüfaufträge liefern Befunde. Gearbeitet wird immer in einem eigenen Branch.</p></div></div>'
+    +'<label class="ds-field ds-field-wide"><span>Auftrag</span><textarea data-ds-field="request" rows="8" placeholder="'+esc(placeholders[kind])+'"'+(locked?' disabled':'')+'>'+esc(session.request)+'</textarea></label>'
+    +'<section class="ds-card"><h4>'+icon('category')+'Auftragsart</h4><div class="ds-kinds" role="radiogroup" aria-label="Auftragsart">'+kindOptions+'</div>'
+    +(kind==='auto'||kind==='change'?'<label class="ds-check"><input type="checkbox" data-ds-field="setting-autoExecute"'+(s.autoExecute!==false?' checked':'')+(locked?' disabled':'')+'><span>Direkte Änderungen ohne Freigabe sofort umsetzen</span></label>':'')
+    +'</section>'
     +'<label class="ds-field"><span>Titel (optional)</span><input type="text" data-ds-field="title" value="'+esc(session.title)+'" placeholder="Wird aus dem Auftrag abgeleitet"'+(locked?' disabled':'')+'></label>'
     +'<section class="ds-card"><h4>'+icon('fact_check')+'Voraussetzungen</h4><ul class="ds-ready-list">'
     +readinessItem(!!gh,'GitHub-Repository',gh?gh.owner+'/'+gh.repo:'Am Projekt ist kein Repository hinterlegt.')
@@ -3887,8 +4054,8 @@ function renderRequestStage(session){
     +numberField('maxOutputTokens','Max. Ausgabe-Tokens',s.maxOutputTokens,1000,16384)
     +'</div></details>'
     +'<footer class="ds-actions">'
-    +(session.plan?'<span class="ds-hint">'+icon('info')+'Neu planen ersetzt den aktuellen Plan.</span>':'')
-    +'<button type="button" class="btn btn-primary" data-ds-action="start-planning"'+(gh&&!locked&&session.request.trim()?'':' disabled')+'>'+icon('play_arrow')+(session.plan?'Neu analysieren & planen':'Analyse & Planung starten')+'</button>'
+    +(session.plan?'<span class="ds-hint">'+icon('info')+'Neu analysieren ersetzt den aktuellen Plan.</span>':'')
+    +'<button type="button" class="btn btn-primary" data-ds-action="start-planning"'+(gh&&!locked&&session.request.trim()?'':' disabled')+'>'+icon('play_arrow')+(session.plan?'Neu analysieren':startLabels[kind])+'</button>'
     +'</footer>';
 }
 
@@ -3930,7 +4097,8 @@ function renderPhaseList(phases){
 function renderAnalysisStage(session){
   var a=session.analysis||{};
   var running=isRunning(session)&&session.status==='planning';
-  var html='<div class="ds-stage-intro">'+icon('troubleshoot')+'<div><h3>Analyse & Planung</h3><p>Die KI verarbeitet Projektdaten, Projektwissen und Code. Jede Phase zeigt live, welche Dateien gelesen und welche Informationen verwendet werden.</p></div></div>'
+  var kind=taskKind(session);
+  var html='<div class="ds-stage-intro">'+icon('troubleshoot')+'<div><h3>'+esc(stageTitle(session,STAGES[1]))+(kind?' · '+esc(TASK_KINDS[kind].label):'')+'</h3><p>Die KI verarbeitet Projektdaten, Projektwissen und Code und ordnet den Auftrag ein. Jede Phase zeigt live, welche Dateien gelesen und welche Informationen verwendet werden.</p></div></div>'
     +renderPhaseList(session.phases);
   if(a.understanding){
     html+='<section class="ds-card"><h4>'+icon('psychology')+'Verständnis der KI</h4><p>'+esc(a.understanding)+'</p>'
@@ -3947,7 +4115,7 @@ function renderAnalysisStage(session){
   html+='<footer class="ds-actions">'
     +(running?'<button type="button" class="btn btn-secondary" data-ds-action="stop">'+icon('stop_circle')+'Stoppen</button>':'')
     +(!running&&session.status==='plan-failed'?'<button type="button" class="btn btn-secondary" data-ds-action="stage" data-stage="request">'+icon('edit')+'Auftrag anpassen</button><button type="button" class="btn btn-primary" data-ds-action="start-planning">'+icon('refresh')+'Erneut planen</button>':'')
-    +(session.plan&&!running?'<button type="button" class="btn btn-primary" data-ds-action="stage" data-stage="plan">'+icon('checklist')+'Zum Plan</button>':'')
+    +(session.plan&&!running?'<button type="button" class="btn btn-primary" data-ds-action="stage" data-stage="plan">'+icon('checklist')+esc(kind==='review'?'Zu den Befunden':kind==='change'?'Zur Änderung':'Zum Plan')+'</button>':'')
     +'</footer>';
   return html;
 }
@@ -3982,17 +4150,34 @@ function renderPlanStage(session){
       +'</li>';
   }).join('');
   var executionStarted=!!session.execution;
-  return '<div class="ds-stage-intro">'+icon('checklist')+'<div><h3>Implementierungsplan prüfen & anpassen</h3><p>Alle Felder sind editierbar. Schritte lassen sich umsortieren, ergänzen oder einzeln mit KI verfeinern. Änderungen werden automatisch gespeichert.</p></div></div>'
-    +'<section class="ds-card ds-plan-head">'
-    +'<label class="ds-field"><span>Titel</span><input type="text" data-ds-field="plan-title" value="'+esc(plan.title)+'"'+(lockedPlan?' disabled':'')+'></label>'
-    +'<label class="ds-field"><span>Zusammenfassung & Vorgehen</span><textarea rows="4" data-ds-field="plan-summary"'+(lockedPlan?' disabled':'')+'>'+esc(plan.summary)+'</textarea></label>'
-    +'<div class="ds-plan-lists">'
+  var kind=plan.kind||'feature',hasSteps=plan.steps.length>0,dis=lockedPlan?' disabled':'';
+  var intro={
+    feature:['checklist','Implementierungsplan prüfen & anpassen','Alle Felder sind editierbar. Schritte lassen sich umsortieren, ergänzen oder einzeln mit KI verfeinern. Änderungen werden automatisch gespeichert.'],
+    change:['bolt','Direkte Änderung','Der Auftrag wird ohne Feature-Planung als eine Änderung umgesetzt. Beschreibung und Dateien lassen sich vor dem Start anpassen; bei Bedarf weitere Schritte ergänzen.'],
+    review:['rule','Prüfergebnis & Befunde',hasSteps?'Die KI hat Befunde ermittelt und Überarbeitungsschritte vorgeschlagen. Schritte anpassen, entfernen oder ohne Änderungen abschließen.':'Die KI hat den Code geprüft. Befunde lassen sich als Umsetzungsschritte übernehmen – oder die Prüfung wird ohne Code-Änderungen abgeschlossen.']
+  }[kind]||[];
+  var findingsHtml=plan.findings.length||kind==='review'?'<section class="ds-card ds-review-findings"><h4>'+icon('rule')+'Befunde ('+plan.findings.length+')</h4>'
+    +(plan.findings.length?'<ul class="ds-findings-list">'+plan.findings.map(function(item){
+      return '<li class="is-'+esc(item.severity)+'"><span class="ds-chip">'+esc(SEVERITY_LABELS[item.severity]||item.severity)+'</span><div><strong>'+esc(item.title)+'</strong>'
+        +(item.detail?'<p>'+esc(item.detail)+'</p>':'')+(item.recommendation?'<p><em>Empfehlung:</em> '+esc(item.recommendation)+'</p>':'')
+        +(item.files.length?'<small>'+item.files.map(function(path){return '<code>'+esc(path)+'</code>';}).join(' ')+'</small>':'')+'</div></li>';
+    }).join('')+'</ul>':'<p>'+icon('check_circle')+'Keine Befunde – kein Änderungsbedarf erkannt.</p>')
+    +(!hasSteps&&plan.findings.length&&!running?'<div class="ds-actions-inline"><button type="button" class="btn btn-secondary" data-ds-action="findings-to-steps">'+icon('auto_awesome')+'Befunde als Umsetzungsschritte übernehmen</button></div>':'')
+    +'</section>':'';
+  var listsHtml='<div class="ds-plan-lists">'
     +'<label class="ds-field"><span>'+icon('flag')+'Ziele</span><textarea rows="4" data-ds-field="plan-goals"'+(lockedPlan?' disabled':'')+'>'+esc(lines(plan.goals))+'</textarea></label>'
     +'<label class="ds-field"><span>'+icon('lightbulb')+'Annahmen</span><textarea rows="4" data-ds-field="plan-assumptions"'+(lockedPlan?' disabled':'')+'>'+esc(lines(plan.assumptions))+'</textarea></label>'
     +'<label class="ds-field"><span>'+icon('warning')+'Risiken</span><textarea rows="4" data-ds-field="plan-risks"'+(lockedPlan?' disabled':'')+'>'+esc(lines(plan.risks))+'</textarea></label>'
-    +'</div></section>'
-    +'<div class="ds-plan-meta"><span>'+icon('format_list_numbered')+plan.steps.length+' Schritte</span>'+(minutes?'<span>'+icon('schedule')+'ca. '+formatDuration(minutes*60000)+'</span>':'')+'<span>'+icon('fork_right')+esc(session.settings.baseBranch)+' → '+esc(session.settings.workBranch)+'</span>'+(plan.model?'<span>'+icon('smart_toy')+esc(plan.model)+'</span>':'')+'</div>'
-    +'<ol class="ds-step-cards">'+stepsHtml+'</ol>'
+    +'</div>';
+  return '<div class="ds-stage-intro">'+icon(intro[0])+'<div><h3>'+esc(intro[1])+'</h3><p>'+esc(intro[2])+'</p></div></div>'
+    +'<section class="ds-card ds-plan-head">'
+    +'<label class="ds-field"><span>Titel</span><input type="text" data-ds-field="plan-title" value="'+esc(plan.title)+'"'+dis+'></label>'
+    +'<label class="ds-field"><span>'+(kind==='review'?'Prüfergebnis':kind==='change'?'Verständnis der KI':'Zusammenfassung & Vorgehen')+'</span><textarea rows="'+(kind==='change'?2:4)+'" data-ds-field="plan-summary"'+dis+'>'+esc(plan.summary)+'</textarea></label>'
+    +(kind==='feature'?listsHtml:'<details class="ds-plan-more" data-ds-keep="plan-lists"><summary>'+icon('tune')+'Ziele, Annahmen & Risiken</summary>'+listsHtml+'</details>')
+    +'</section>'
+    +findingsHtml
+    +(hasSteps?'<div class="ds-plan-meta"><span>'+icon('format_list_numbered')+plan.steps.length+' Schritte</span>'+(minutes?'<span>'+icon('schedule')+'ca. '+formatDuration(minutes*60000)+'</span>':'')+'<span>'+icon('fork_right')+esc(session.settings.baseBranch)+' → '+esc(session.settings.workBranch)+'</span>'+(plan.model?'<span>'+icon('smart_toy')+esc(plan.model)+'</span>':'')+'</div>'
+    +'<ol class="ds-step-cards">'+stepsHtml+'</ol>':'')
     +(running?'':'<button type="button" class="btn btn-secondary ds-add-step" data-ds-action="step-add">'+icon('add')+'Schritt hinzufügen</button>')
     +'<section class="ds-card"><h4>'+icon('auto_awesome')+'Plan mit KI überarbeiten</h4><textarea id="ds-plan-instruction" rows="3" placeholder="z. B. Bitte zuerst die Datenbank-Migration, Tests für jede API ergänzen und den UI-Teil in zwei Schritte aufteilen."'+(running?' disabled':'')+'></textarea>'
     +'<div class="ds-actions-inline"><button type="button" class="btn btn-secondary" data-ds-action="revise-plan"'+(running?' disabled':'')+'>'+icon('auto_awesome')+'Plan überarbeiten lassen</button></div></section>'
@@ -4000,9 +4185,10 @@ function renderPlanStage(session){
     +(plan.revisions.length?'<details class="ds-card" data-ds-keep="revisions"><summary>'+icon('history')+'Änderungsverlauf ('+plan.revisions.length+')</summary><ul class="ds-revisions">'+plan.revisions.slice().reverse().map(function(item){return '<li><small>'+esc(formatDateTime(item.at))+' · '+(item.by==='ki'?'KI':'Nutzer')+'</small>'+esc(item.text)+'</li>';}).join('')+'</ul></details>':'')
     +'<footer class="ds-actions">'
     +(running?'<button type="button" class="btn btn-secondary" data-ds-action="stop">'+icon('stop_circle')+'Stoppen</button>':'')
-    +(!executionStarted&&!running?'<button type="button" class="btn btn-secondary" data-ds-action="start-planning">'+icon('refresh')+'Neu planen</button>':'')
+    +(!executionStarted&&!running?'<button type="button" class="btn btn-secondary" data-ds-action="start-planning">'+icon('refresh')+(kind==='feature'?'Neu planen':'Neu analysieren')+'</button>':'')
     +'<button type="button" class="btn btn-secondary" data-ds-action="save">'+icon('save')+'Speichern</button>'
-    +(!running?'<button type="button" class="btn btn-primary" data-ds-action="start-execution">'+icon('rocket_launch')+(executionStarted?'Umsetzung fortsetzen':'Umsetzung starten')+'</button>':'')
+    +(kind==='review'&&!executionStarted&&!running?'<button type="button" class="btn '+(hasSteps?'btn-secondary':'btn-primary')+'" data-ds-action="complete-no-changes">'+icon('task_alt')+'Ohne Änderungen abschließen</button>':'')
+    +(!running&&hasSteps?'<button type="button" class="btn btn-primary" data-ds-action="start-execution">'+icon('rocket_launch')+(executionStarted?'Umsetzung fortsetzen':kind==='change'?'Änderung umsetzen':'Umsetzung starten')+'</button>':'')
     +'</footer>';
 }
 
@@ -4439,7 +4625,20 @@ function renderVerifyStage(session){
     +'</footer>';
 }
 
+function renderReviewOnlyDone(session){
+  var plan=session.plan;
+  return '<div class="ds-stage-intro is-success">'+icon('task_alt')+'<div><h3>Abgeschlossen ohne Code-Änderungen</h3><p>'+esc(plan.title||session.title)+': '+esc(plan.summary||'Kein Änderungsbedarf.')+'</p></div></div>'
+    +(plan.findings.length?'<section class="ds-card"><h4>'+icon('rule')+'Befunde ('+plan.findings.length+')</h4><ul class="ds-findings-list">'+plan.findings.map(function(item){
+      return '<li class="is-'+esc(item.severity)+'"><span class="ds-chip">'+esc(SEVERITY_LABELS[item.severity]||item.severity)+'</span><div><strong>'+esc(item.title)+'</strong>'+(item.detail?'<p>'+esc(item.detail)+'</p>':'')+(item.recommendation?'<p><em>Empfehlung:</em> '+esc(item.recommendation)+'</p>':'')+'</div></li>';
+    }).join('')+'</ul></section>':'')
+    +'<section class="ds-card"><h4>'+icon('sticky_note_2')+'Erkenntnisse & Notizen</h4><textarea rows="4" data-ds-field="notes">'+esc(session.notes)+'</textarea></section>'
+    +'<footer class="ds-actions"><button type="button" class="btn btn-secondary" data-ds-action="download-report">'+icon('download')+'Bericht (Markdown)</button>'
+    +'<button type="button" class="btn btn-secondary" data-ds-action="stage" data-stage="plan">'+icon('rule')+'Befunde ansehen</button>'
+    +'<button type="button" class="btn btn-primary" data-ds-action="new">'+icon('add')+'Neuer Auftrag</button></footer>';
+}
+
 function renderDoneStage(session){
+  if(session.completedWithoutChanges&&!session.execution)return renderReviewOnlyDone(session);
   var plan=session.plan,exec=session.execution||{commits:[]};
   var files={},added=0,removed=0;
   plan.steps.forEach(function(step){
@@ -4740,6 +4939,9 @@ function handleAction(action,target){
       render();return;
     }
     case 'start-execution':runExecution(session);return;
+    case 'complete-no-changes':completeWithoutChanges(session);return;
+    case 'findings-to-steps':
+      revisePlan(session,'Leite aus den Befunden konkrete Umsetzungsschritte ab, die die Befunde beheben (zusammengehörige Befunde in einem Schritt, höchstens 6 Schritte). Befunde und Prüfergebnis unverändert lassen.');return;
     case 'retry-pr':retryPullRequest(session);return;
     case 'open-task':openTask(session);return;
     case 'verify-start':runVerificationRound(session);return;
@@ -4876,6 +5078,7 @@ function handleField(target){
     }else session.settings[key]=typeof DEFAULT_SETTINGS[key]==='boolean'?!!value:String(value).trim();
     if(key==='workBranch')session.settings.workBranchManual=true;
     if(key==='engine'){render();if(value==='copilot')loadCopilotStatus(false);}
+    if(key==='taskKind')render();
   }else if(field.indexOf('runtime-')===0||field.indexOf('verify-')===0||field.indexOf('console-')===0||field==='finding-edit'||field==='mark-note'){
     var v=ensureVerification(session);
     if(field==='mark-note'){
@@ -5001,7 +5204,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();
