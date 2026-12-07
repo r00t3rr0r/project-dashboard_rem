@@ -521,6 +521,7 @@ test('with Copilot the verification checks actively with shell and browser, and 
   assert.equal(round.status,'done',round.error);
   const runs=calls.filter(call=>call.url==='/api/dev/copilot/run');
   assert.equal(runs[0].body.mode,'verify');
+  assert.equal(runs[0].body.role,'verify');
   assert.equal(runs[0].body.allowShell,true);
   assert.equal(runs[0].body.browser,true);
   assert.match(runs[0].body.prompt,/läuft isoliert unter http:\/\/127\.0\.0\.1:4321[\s\S]*browser_check[\s\S]*Ändere keine Dateien der Arbeitskopie/);
@@ -533,6 +534,7 @@ test('with Copilot the verification checks actively with shell and browser, and 
   await api.applyFindings(session);
   const fix=calls.filter(call=>call.url==='/api/dev/copilot/run')[1];
   assert.equal(fix.body.mode,'implement');
+  assert.equal(fix.body.role,'fix');
   assert.match(fix.body.prompt,/Division durch null stürzt ab[\s\S]*Beleg: curl/);
   assert.ok(round.findings[0].applied);
   assert.deepEqual(JSON.parse(JSON.stringify(round.fixCommit.files)),['calc.py']);
@@ -966,6 +968,7 @@ test('with GitHub Copilot as engine a step is implemented by the agent, validate
   assert.equal(runs.length,2);
   assert.equal(runs[0].body.model,'claude-sonnet-5');
   assert.equal(runs[0].body.followUp,false);
+  assert.deepEqual([runs[0].body.role,runs[1].body.role,runs[0].body.agents],['implement','fix',true],'the debugger takes over corrections');
   assert.match(runs[0].body.prompt,/## Umsetzung: divide\(\) ergänzen[\s\S]*## Projektwissen zu diesem Schritt\n### Rechenfunktionen[\s\S]*Keine Git-Befehle/);
   assert.equal(runs[1].body.followUp,true);
   assert.match(runs[1].body.prompt,/^Nach deinen Änderungen enthält der Code Syntaxfehler:\n- calc\.py Zeile 4: invalid syntax/);
@@ -998,6 +1001,9 @@ test('live feed shows thoughts, file reads/edits, commands and messages like Cop
   const items=api.liveFeedItems({feed,stream:{reasoning:'Nächster Gedanke',message:'Ich ',intent:'Running tests',running:[{id:'c',output:'1 passed'}]}});
   assert.equal(items.find(item=>item.id==='c').output,'1 passed');
   assert.deepEqual(plain(items.slice(-3).map(item=>[item.kind,!!item.live])),[['thought',true],['message',true],['status',false]]);
+  const agentFeed=api.copilotFeed([],[{seq:1,kind:'agent',title:'Subagent Reviewer übernimmt',detail:'Prüft'},{seq:2,kind:'agent',title:'Subagent Debugger fehlgeschlagen',ok:false}]);
+  assert.deepEqual(plain(agentFeed.map(item=>[item.kind,item.level,item.text])),
+    [['note','agent','Subagent Reviewer übernimmt – Prüft'],['note','error','Subagent Debugger fehlgeschlagen']]);
   assert.equal(items[items.length-1].text,'Running tests …');
   const finished=api.liveFeedItems({feed,done:true,stream:null});
   assert.equal(finished.find(item=>item.id==='n').status,'fail','unfinished tools are not shown as running after the turn');

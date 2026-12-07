@@ -75,7 +75,7 @@ var LEVEL_META={
 var DEFAULT_SETTINGS={
   baseBranch:'',workBranch:'',workBranchManual:false,autoPush:true,createPullRequest:true,docsCommit:true,
   checkCommand:'',verify:true,maxRepairAttempts:3,contextTokens:32768,contextChars:60000,knowledgeChars:14000,maxOutputTokens:8192,
-  engine:'dashboard',copilotModel:'',agentShell:true,taskKind:'auto',autoExecute:true
+  engine:'dashboard',copilotModel:'',agentShell:true,copilotAgents:true,taskKind:'auto',autoExecute:true
 };
 
 var sessions={};
@@ -1989,7 +1989,9 @@ async function loadStepContext(session,step,extraPaths){
 /* ---------- GitHub Copilot as implementation engine ---------- */
 
 var COPILOT_POLL_MS=1000;
-var COPILOT_LOG_LEVEL={prompt:'debug',info:'info',intent:'debug',reasoning:'ai',tool:'file','tool-result':'debug',permission:'info',message:'ai',error:'error',warn:'warn',done:'success'};
+var COPILOT_LOG_LEVEL={prompt:'debug',info:'info',intent:'debug',reasoning:'ai',tool:'file','tool-result':'debug',permission:'info',message:'ai',error:'error',warn:'warn',done:'success',agent:'ai'};
+// Specialised Copilot agent (copilot_agents/*.agent.md) leading each phase: implementer, debugger, reviewer.
+var COPILOT_ROLE_LABELS={implement:'Umsetzung',fix:'Korrektur',verify:'Prüfung'};
 
 /* ---------- live activity feed (like Copilot Chat: thoughts, file reads/edits, commands, messages) ---------- */
 
@@ -2003,9 +2005,10 @@ var FEED_ACTIONS={
   shell:{icon:'terminal',running:'Führt aus',done:'Ausgeführt'},
   todo:{icon:'checklist',running:'Aktualisiert Aufgaben',done:'Aufgaben aktualisiert'},
   browser:{icon:'travel_explore',running:'Öffnet im Browser',done:'Im Browser geprüft'},
+  agent:{icon:'smart_toy',running:'Beauftragt Subagent',done:'Subagent beauftragt'},
   other:{icon:'build',running:'Werkzeug',done:'Werkzeug'}
 };
-var FEED_NOTE_ICONS={info:'info',warn:'warning',error:'error',success:'check_circle'};
+var FEED_NOTE_ICONS={info:'info',warn:'warning',error:'error',success:'check_circle',agent:'smart_toy'};
 
 // Folds Copilot job events into the feed: thoughts, messages, the task prompt and tool calls with their results.
 function copilotFeed(feed,events){
@@ -2030,6 +2033,9 @@ function copilotFeed(feed,events){
     }else if(kind==='reasoning')feed.push({key:key,kind:'thought',text:event.detail||event.title||''});
     else if(kind==='message')feed.push({key:key,kind:'message',text:event.detail||event.title||''});
     else if(kind==='prompt')feed.push({key:key,kind:'prompt',title:event.title||'Auftrag',text:event.detail||''});
+    else if(kind==='agent'){
+      feed.push({key:key,kind:'note',level:event.ok===false?'error':'agent',text:(event.title||'Agent')+(event.detail?' – '+event.detail:'')});
+    }
     else if(kind==='error'||kind==='warn'||kind==='done'||kind==='info'||(kind==='permission'&&event.ok===false)){
       feed.push({key:key,kind:'note',level:kind==='permission'?'warn':kind==='done'?'success':kind,text:event.title||''});
     }
@@ -2223,7 +2229,8 @@ function buildCopilotPrompt(session,step,knowledge){
 async function runCopilotTurn(session,step,label,prompt,followUp,options){
   var opts=options||{},runner=runners[session.id],shell=agentShell(session);
   var start=await api('POST','/api/dev/copilot/run',{sessionId:session.id,prompt:prompt,model:session.settings.copilotModel||'',
-    allowShell:shell,browser:shell&&!!(capabilities&&capabilities.copilotBrowser),mode:opts.mode||'implement',followUp:!!followUp});
+    allowShell:shell,browser:shell&&!!(capabilities&&capabilities.copilotBrowser),mode:opts.mode||'implement',followUp:!!followUp,
+    role:opts.role||(opts.mode==='verify'?'verify':'implement'),agents:session.settings.copilotAgents!==false});
   // The server job keeps its events across follow-ups; only events from this turn's prompt on are new.
   var since=Math.max(0,(Number(start&&start.seq)||0)-1),tools=0,snapshot=null,started=Date.now();
   var previous=session.live;
@@ -2252,7 +2259,7 @@ async function runCopilotTurn(session,step,label,prompt,followUp,options){
       (snapshot.events||[]).forEach(function(event){if(event.kind==='reasoning'||event.kind==='message')live.chars+=String(event.detail||'').length;});
       scheduleLive(session);
     }
-    if(step)setStepPhase(session,step,'generate','active','Copilot arbeitet · '+tools+' Werkzeugaufrufe · '+(snapshot.edited||[]).length+' Datei(en) bearbeitet'
+    if(step)setStepPhase(session,step,'generate','active',(snapshot.agent?snapshot.agent+' (Copilot)':'Copilot')+' arbeitet · '+tools+' Werkzeugaufrufe · '+(snapshot.edited||[]).length+' Datei(en) bearbeitet'
       +(snapshot.model?' · '+snapshot.model:''));
     if(opts.onPoll)await opts.onPoll(snapshot,tools);
     if(snapshot.status!=='starting'&&snapshot.status!=='running')break;
@@ -2262,7 +2269,7 @@ async function runCopilotTurn(session,step,label,prompt,followUp,options){
   var usage=snapshot.usage||{};
   log(session,'ai',label,'Copilot-Lauf beendet ('+snapshot.status+') nach '+formatDuration(Date.now()-started)+': '+tools+' Werkzeugaufrufe, '
     +(usage.requests||0)+' Modellaufrufe, '+(usage.input||0).toLocaleString('de-DE')+' Eingabe- / '+(usage.output||0).toLocaleString('de-DE')+' Ausgabe-Tokens'
-    +(snapshot.model?' · '+snapshot.model:'')+'.');
+    +(snapshot.model?' · '+snapshot.model:'')+(snapshot.agent?' · Agent '+snapshot.agent:'')+'.');
   return snapshot;
 }
 
@@ -2274,13 +2281,13 @@ async function implementWithCopilot(session,step,label){
   step.knowledge={sections:knowledge.sections,chars:knowledge.chars};
   if(knowledge.sections.length)log(session,'info','Kontext','Projektwissen für Copilot: '+knowledge.sections.join(', ')+' · '+formatChars(knowledge.chars)+'.');
   setStepPhase(session,step,'context','done',knowledge.sections.length+' Wissensabschnitte · Copilot liest Dateien selbst');
-  var maxRepair=Math.max(0,Number(session.settings.maxRepairAttempts)||0),attempt=0,followUp=false;
+  var maxRepair=Math.max(0,Number(session.settings.maxRepairAttempts)||0),attempt=0,followUp=false,role='implement';
   var prompt=buildCopilotPrompt(session,step,knowledge);
   try{
     for(;;){
       checkAbort(session);
       setStepPhase(session,step,'generate','active',attempt?'Copilot korrigiert ('+attempt+'/'+maxRepair+') …':'Copilot startet …');
-      var job=await runCopilotTurn(session,step,label+(attempt?' · Korrektur '+attempt:''),prompt,followUp);
+      var job=await runCopilotTurn(session,step,label+(attempt?' · Korrektur '+attempt:''),prompt,followUp,{role:role});
       followUp=true;
       if(job.status==='error'){
         setStepPhase(session,step,'generate','error',job.error);
@@ -2315,6 +2322,7 @@ async function implementWithCopilot(session,step,label){
         attempt++;
         prompt='Nach deinen Änderungen enthält der Code Syntaxfehler:\n'+syntaxProblemText(syntax.syntax)+'\nBehebe sie.';
         log(session,'warn',label,'Korrekturversuch '+attempt+'/'+maxRepair+': Copilot behebt die Syntaxfehler.');
+        role='fix';
         continue;
       }
       setStepPhase(session,step,'apply','done','+'+step.diff.added+' / −'+step.diff.removed+' in '+diff.files.length+' Dateien · Syntax geprüft');
@@ -2325,7 +2333,7 @@ async function implementWithCopilot(session,step,label){
         if(!check.passed){
           setStepPhase(session,step,'check','error','Exit '+check.exitCode);
           if(attempt>=maxRepair)throw new Error('Prüfbefehl fehlgeschlagen (Exit '+check.exitCode+').');
-          attempt++;
+          attempt++;role='fix';
           prompt='Der Prüfbefehl `'+session.settings.checkCommand+'` ist nach deinen Änderungen fehlgeschlagen (Exit-Code '+check.exitCode+'). Ausgabe:\n'+clip(check.output,5000)+'\nBehebe die Ursache.';
           log(session,'warn',label,'Korrekturversuch '+attempt+'/'+maxRepair+': Copilot behebt die Fehler der Prüfung.');
           continue;
@@ -2595,7 +2603,7 @@ function buildReport(session){
     session.completedWithoutChanges&&!session.execution?'- Ergebnis: abgeschlossen ohne Code-Änderungen':'- Branch: `'+session.settings.workBranch+'` (Basis: `'+session.settings.baseBranch+'`)',
     '- Gestartet: '+(exec.startedAt||session.createdAt),
     '- KI-Schnittstelle: '+providerLabel()+(plan.model?' · Modell '+plan.model:''),
-    usesCopilot(session)?'- Umsetzung: GitHub Copilot (Agent)'+(session.settings.copilotModel?' · Modell '+session.settings.copilotModel:''):'',
+    usesCopilot(session)?'- Umsetzung: GitHub Copilot (Agent)'+(session.settings.copilotModel?' · Modell '+session.settings.copilotModel:'')+(session.settings.copilotAgents!==false?' · spezialisierte Agents (Implementer, Debugger, Reviewer)':''):'',
     session.createdBy?'- Beauftragt von: '+session.createdBy:'',
     '','## Auftrag','',session.request,'',
     '## Analyse','',session.analysis.understanding||'–',''];
@@ -3371,7 +3379,7 @@ async function copilotVerifyRound(session,round,runtime){
   setVerifyPhase(session,round,'agent','active','Copilot prüft aktiv …');
   var before=await api('POST','/api/dev/diff',{sessionId:session.id});
   try{
-    job=await runCopilotTurn(session,null,label,buildCopilotVerifyPrompt(session,round,runtime),false,{mode:'verify',feedId:'verify-'+round.id,
+    job=await runCopilotTurn(session,null,label,buildCopilotVerifyPrompt(session,round,runtime),false,{mode:'verify',role:'verify',feedId:'verify-'+round.id,
       onPoll:async function(snapshot,tools){
         setVerifyPhase(session,round,'agent','active','Copilot prüft · '+tools+' Aktionen'+(snapshot.intent?' · '+snapshot.intent:''));
         // Requests of the agent go straight to the server port; polling keeps the isolated server from idling out.
@@ -3421,7 +3429,7 @@ async function fixFindingsWithCopilot(session,round,findings){
   try{
     for(;;){
       checkAbort(session);
-      var job=await runCopilotTurn(session,null,label+(attempt?' · Nachbesserung '+attempt:''),prompt,followUp,{feedId:'fix-'+round.id});
+      var job=await runCopilotTurn(session,null,label+(attempt?' · Nachbesserung '+attempt:''),prompt,followUp,{feedId:'fix-'+round.id,role:'fix'});
       followUp=true;
       if(job.status==='error'){
         if(attempt>=maxRepair)throw new Error('Copilot: '+job.error);
@@ -4735,10 +4743,26 @@ function renderEngineCard(session,locked){
     +'<option value="dashboard"'+(copilot?'':' selected')+'>Dashboard-KI ('+esc(providerLabel())+') – Änderungsblöcke</option>'
     +'<option value="copilot"'+(copilot?' selected':'')+'>GitHub Copilot – Agent bearbeitet die Arbeitskopie</option></select></label>'
     +(copilot?'<label class="ds-field"><span>Copilot-Modell</span><select data-ds-field="setting-copilotModel"><option value="">Standard (auto)</option>'+models+'</select></label>'
-      +'<label class="ds-check"><input type="checkbox" data-ds-field="setting-agentShell"'+(s.agentShell&&shellAllowed?' checked':'')+(shellAllowed?'':' disabled')+'><span>Copilot darf auf dem Server Befehle ausführen und aktiv prüfen (Tests, Build, lokale Server, Vorschauseiten'+(capabilities&&capabilities.copilotBrowser?', Browser':'')+') – in Umsetzung und Prüfung'+(shellAllowed?'':' (erfordert PROJECT_DASHBOARD_DEV_CHECKS=1)')+'</span></label>':'')
-    +'</div>'+(copilot?'<p class="ds-engine-status">'+state+(status&&!copilotStatusLoading?' <button type="button" class="btn btn-secondary btn-sm" data-ds-action="copilot-recheck">'+icon('refresh')+'Erneut prüfen</button>':'')+'</p>'
+      +'<label class="ds-check"><input type="checkbox" data-ds-field="setting-agentShell"'+(s.agentShell&&shellAllowed?' checked':'')+(shellAllowed?'':' disabled')+'><span>Copilot darf auf dem Server Befehle ausführen und aktiv prüfen (Tests, Build, lokale Server, Vorschauseiten'+(capabilities&&capabilities.copilotBrowser?', Browser':'')+') – in Umsetzung und Prüfung'+(shellAllowed?'':' (erfordert PROJECT_DASHBOARD_DEV_CHECKS=1)')+'</span></label>'
+      +'<label class="ds-check"><input type="checkbox" data-ds-field="setting-copilotAgents"'+(s.copilotAgents!==false?' checked':'')+(locked?' disabled':'')+'><span>Spezialisierte Agents einsetzen (Implementer, Debugger, Reviewer mit Browser- und Security-Subagents, nach github/awesome-copilot)</span></label>':'')
+    +'</div>'+(copilot&&s.copilotAgents!==false?renderCopilotAgents(status):'')
+    +(copilot?'<p class="ds-engine-status">'+state+(status&&!copilotStatusLoading?' <button type="button" class="btn btn-secondary btn-sm" data-ds-action="copilot-recheck">'+icon('refresh')+'Erneut prüfen</button>':'')+'</p>'
       +'<p class="ds-hint">'+icon('info')+'Planung, Prüfung und Abschluss laufen weiter mit der Dashboard-KI. Copilot liest und bearbeitet nur Dateien der Arbeitskopie (keine .env/Schlüssel, kein Git, kein Web); Commit und Push übernimmt das Dashboard.</p>':'')
     +'</section>';
+}
+
+// Specialised agents reported by the server: which phase each leads and where it helps as subagent.
+function renderCopilotAgents(status){
+  var agents=status&&status.agents||[];
+  if(!agents.length)return status?'<p class="ds-hint">'+icon('info')+'Keine Agent-Dateien gefunden (copilot_agents/*.agent.md) – Copilot arbeitet mit dem Standard-Agenten.</p>':'';
+  function roles(list){return (list||[]).map(function(role){return COPILOT_ROLE_LABELS[role]||role;}).join(', ');}
+  return '<ul class="ds-agent-list">'+agents.map(function(agent){
+    var lead=roles(agent.primary),helper=roles(agent.subagent);
+    return '<li><span class="ds-agent-name">'+icon('smart_toy')+esc(agent.displayName||agent.name)+'</span>'
+      +(lead?'<span class="ds-agent-role is-lead">leitet '+esc(lead)+'</span>':'')
+      +(helper?'<span class="ds-agent-role">Subagent: '+esc(helper)+(agent.browser?' · mit Browser':'')+'</span>':'')
+      +'<span class="ds-agent-desc">'+esc(agent.description||'')+'</span></li>';
+  }).join('')+'</ul>';
 }
 
 function numberField(key,label,value,min,max){

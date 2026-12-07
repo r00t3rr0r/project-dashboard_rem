@@ -135,5 +135,91 @@ class PermissionPolicyTest(unittest.TestCase):
         self.assertEqual(env['GIT_TERMINAL_PROMPT'], '0')
 
 
+class SpecialisedAgentsTest(unittest.TestCase):
+    def test_shipped_agents_lead_each_phase_and_respect_browser_and_read_only_sessions(self):
+        agents = dev_copilot.load_agents()
+        definitions, leads = dev_copilot.agent_setup(agents, 'implement', 'implement', browser=False)
+        self.assertEqual(leads, {'implement': 'dashboard-implementer', 'fix': 'dashboard-debugger'})
+        by_name = {item['name']: item for item in definitions}
+        self.assertNotIn('dashboard-browser-tester', by_name, 'needs browser_check')
+        self.assertNotIn('browser_check', by_name['dashboard-reviewer']['tools'])
+        self.assertEqual(by_name['dashboard-security-reviewer']['tools'], ['view', 'glob', 'grep'])
+        self.assertEqual({name for name, item in by_name.items() if item['infer']},
+                         {'dashboard-debugger', 'dashboard-reviewer', 'dashboard-security-reviewer'})
+
+        definitions, leads = dev_copilot.agent_setup(agents, 'verify', 'verify', browser=True)
+        self.assertEqual(leads, {'verify': 'dashboard-reviewer'})
+        self.assertEqual({item['name'] for item in definitions},
+                         {'dashboard-reviewer', 'dashboard-browser-tester', 'dashboard-security-reviewer'})
+
+    def test_invalid_and_duplicate_agent_files_are_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            files = {'a.agent.md': '---\nname: dup-agent\nprimary: implement, bogus\n---\nPrompt A',
+                     'b.agent.md': '---\nname: dup-agent\n---\nPrompt B',
+                     'c.agent.md': '---\nname: Bad Name\n---\nPrompt',
+                     'd.agent.md': '---\nname: empty-agent\n---\n',
+                     'notes.md': '---\nname: not-an-agent\n---\nx'}
+            for name, text in files.items():
+                with open(os.path.join(directory, name), 'w', encoding='utf-8') as handle:
+                    handle.write(text)
+            agents = dev_copilot.load_agents(directory)
+        self.assertEqual([(agent['name'], agent['primary'], agent['prompt']) for agent in agents], [('dup-agent', ['implement'], 'Prompt A')])
+
+    def test_subagent_lifecycle_is_shown_while_their_inner_steps_stay_hidden(self):
+        from copilot.session_events import SessionEventType as T
+        job = dev_copilot.Job('s1', '/tmp/ws', '', False)
+        handle = dev_copilot._event_handler(job)
+
+        def emit(kind, agent_id=None, **data):
+            handle(types.SimpleNamespace(type=kind, data=types.SimpleNamespace(**data), agent_id=agent_id))
+
+        emit(T.SUBAGENT_STARTED, agent_id='sub', agent_name='dashboard-reviewer', agent_display_name='Reviewer',
+             agent_description='Prüft', tool_call_id='t1')
+        emit(T.TOOL_EXECUTION_START, agent_id='sub', tool_call_id='x', tool_name='view', arguments={'path': 'a.py'})
+        emit(T.SUBAGENT_COMPLETED, agent_id='sub', agent_name='dashboard-reviewer', agent_display_name='Reviewer',
+             tool_call_id='t1', total_tool_calls=4, total_tokens=900, model='m')
+        emit(T.SUBAGENT_FAILED, agent_name='dashboard-debugger', agent_display_name='Debugger', tool_call_id='t2', error='Zeitlimit')
+        events = job.snapshot(0)['events']
+        self.assertEqual([(event['kind'], event['title'], event.get('ok')) for event in events],
+                         [('agent', 'Subagent Reviewer übernimmt', None), ('agent', 'Subagent Reviewer fertig', True),
+                          ('agent', 'Subagent Debugger fehlgeschlagen', False)])
+        self.assertEqual(events[1]['detail'], '4 Werkzeugaufrufe · 900 Tokens · m')
+
+    def test_follow_up_with_another_role_switches_the_leading_agent(self):
+        import asyncio
+        selected = []
+
+        class Agent:
+            async def select(self, params):
+                selected.append(params.name)
+
+        job = dev_copilot.Job('s1', '/tmp/ws', '', False, agents=dev_copilot.load_agents())
+        job.session = types.SimpleNamespace(rpc=types.SimpleNamespace(agent=Agent()))
+        job.agent = 'dashboard-implementer'
+        asyncio.run(dev_copilot._select_agent(job))
+        self.assertEqual(selected, [])
+        job.role = 'fix'
+        asyncio.run(dev_copilot._select_agent(job))
+        self.assertEqual((selected, job.agent, job.snapshot(0)['agent']), (['dashboard-debugger'], 'dashboard-debugger', 'Debugger'))
+
+    def test_session_falls_back_to_the_default_agent_when_the_runtime_rejects_agents(self):
+        import asyncio
+        attempts = []
+
+        class Client:
+            async def create_session(self, **options):
+                attempts.append(sorted(options))
+                if 'agents' in options:
+                    raise ValueError('agents unsupported')
+                return 'session'
+
+        job = dev_copilot.Job('s1', '/tmp/ws', '', False, agents=dev_copilot.load_agents())
+        session = asyncio.run(dev_copilot._create_session(Client(), job, {'working_directory': '/tmp/ws', 'agents': {'definitions': []}}))
+        self.assertEqual(session, 'session')
+        self.assertEqual(attempts, [['agents', 'inference', 'working_directory'], ['agents', 'working_directory'], ['working_directory']])
+        self.assertEqual((job.agent_definitions, job.agent_leads), ([], {}))
+        self.assertIn('Standard-Agent', job.snapshot(0)['events'][-1]['title'])
+
+
 if __name__ == '__main__':
     unittest.main()

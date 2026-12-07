@@ -8180,6 +8180,13 @@ button.calendar-gitgraph-row:hover .calendar-gitgraph-body { transform: translat
 .ds-hint.is-warn { color: var(--warning-color, #c58a00); }
 .ds-engine-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 8px 0 0; }
 .ds-engine .ds-hint { margin-right: 0; }
+.ds-agent-list { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 6px; }
+.ds-agent-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 6px 10px; border-radius: 8px; background: color-mix(in srgb, var(--accent-purple) 8%, transparent); font-size: 12px; }
+.ds-agent-name { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; }
+.ds-agent-name .material-symbols-rounded { font-size: 16px; color: var(--accent-purple); }
+.ds-agent-role { padding: 1px 7px; border-radius: 99px; background: color-mix(in srgb, var(--accent-cyan) 16%, transparent); }
+.ds-agent-role.is-lead { background: color-mix(in srgb, var(--accent-blue) 18%, transparent); }
+.ds-agent-desc { flex-basis: 100%; color: var(--text-muted); }
 .ds-danger { color: var(--accent-red) !important; }
 .ds-error { display: flex; gap: 6px; align-items: flex-start; color: var(--accent-red); margin: 6px 0; }
 .ds-warn-text { color: var(--accent-yellow); display: inline-flex; gap: 4px; align-items: center; }
@@ -8384,6 +8391,7 @@ code.ds-feed-target { font-family: 'JetBrains Mono', ui-monospace, monospace; fo
 .ds-feed-note.is-success .ds-feed-icon { color: var(--accent-green); }
 .ds-feed-note.is-warn, .ds-feed-note.is-warn .ds-feed-icon { color: var(--accent-yellow); }
 .ds-feed-note.is-error, .ds-feed-note.is-error .ds-feed-icon { color: var(--accent-red); }
+.ds-feed-note.is-agent .ds-feed-icon { color: var(--accent-purple); }
 .ds-feed-status { color: var(--text-muted); font-style: italic; }
 .ds-feed-status .ds-feed-icon { color: var(--accent-blue); }
 .ds-log-head { padding: 10px 12px 6px; display: flex; flex-direction: column; gap: 6px; }

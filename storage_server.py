@@ -3280,7 +3280,8 @@ class StorageHandler(BaseHTTPRequestHandler):
                                    mode='verify' if payload.get('mode') == 'verify' else 'implement',
                                    scratch_root=DEV_SCRATCH_DIR,
                                    browser=allow_shell and payload.get('browser') is not False and dev_browser.available(),
-                                   blocked_ports=(PORT,))
+                                   blocked_ports=(PORT,), role=str(payload.get('role') or ''),
+                                   agents=payload.get('agents') is not False)
         if path == '/api/dev/copilot/abort':
             return dev_copilot.abort(session_id)
         if path == '/api/dev/copilot/close':

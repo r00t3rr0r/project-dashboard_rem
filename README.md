@@ -512,7 +512,17 @@ einem eigenen Scratch-Verzeichnis pro Lauf an (`data/dev-scratch/`, wird danach 
 mit Befehlen, HTTP-Anfragen und Browser, ohne Dateien der Arbeitskopie zu ändern (Schreiben dort ist gesperrt;
 dennoch per Befehl veränderte Dateien werden zurückgesetzt), und liefert Befunde mit Schwere und Beleg. Freigegebene
 Befunde ohne Korrekturblock behebt Copilot selbst („Von Copilot beheben“); das Dashboard prüft Syntax, committet und
-startet die nächste Runde. Screenshots und Befehlsausgaben erscheinen in der KI-Live-Ausgabe. Voraussetzungen auf dem Server:
+startet die nächste Runde. Screenshots und Befehlsausgaben erscheinen in der KI-Live-Ausgabe.
+
+**Spezialisierte Copilot-Agents** („Spezialisierte Agents einsetzen“, standardmäßig an): Jede Copilot-Phase führt ein
+eigener Agent aus [`copilot_agents/`](copilot_agents/README.md) – angepasste Fassungen von Community-Agents aus
+[github/awesome-copilot](https://github.com/github/awesome-copilot). Die **Umsetzung** übernimmt der Implementer
+(SPEC → CODE → GATE → VERIFY, minimal-invasiv); schlagen Syntax oder Prüfbefehl fehl, wechselt dieselbe Sitzung zum
+**Debugger** (reproduzieren, Ursache finden, gezielt beheben), der auch freigegebene Befunde korrigiert. Die
+**aktive Prüfung** leitet der Reviewer (unabhängig, jeder Befund mit Beleg). Als Subagents kann der jeweilige
+Hauptagent Debugger, Reviewer, einen Security-Reviewer (OWASP/LLM Top 10, nur lesend) und – mit `browser_check` – einen
+Browser-Tester beauftragen; Start und Ergebnis erscheinen in der KI-Live-Ausgabe. Die Freigaberegeln unten gelten für
+alle Agents gleichermaßen. Voraussetzungen auf dem Server:
 
 - `pip install microsoft-copilot-sdk` (lädt beim ersten Start die Copilot-Laufzeit; vorab: `python3 -m copilot download-runtime`)
 - GitHub CLI angemeldet (`gh auth login`) mit einem Konto mit Copilot-Abo; verwendet wird `gh auth token`

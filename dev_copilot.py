@@ -10,6 +10,10 @@ workspace and never in ``.git`` or secret files; shell commands only when the se
 (``PROJECT_DASHBOARD_DEV_CHECKS=1``) and never git commands that change the repository state; no web access, MCP
 servers or memory. One background thread hosts an asyncio loop with a single Copilot connection; each development
 session has at most one job whose events are buffered for polling by the browser.
+
+Specialised custom agents from ``copilot_agents/*.agent.md`` (adapted from github/awesome-copilot) lead each phase:
+``implement`` (implementer), ``fix`` (debugger) and ``verify`` (reviewer); the others are offered as subagents. The
+permission rules above apply to every agent and subagent alike.
 """
 
 import asyncio
@@ -36,6 +40,12 @@ _GIT_MUTATION = re.compile(r'(^|[\s;&|(])git\s+(?:-C\s+\S+\s+)?(commit|push|pull
 _PRIVILEGED = re.compile(r'(^|[\s;&|(])(sudo|su|doas|chmod\s+777|chown)\b')
 _DROPPED_ENV_PREFIXES = ('PROJECT_DASHBOARD_', 'OLLAMA_', 'ANTHROPIC', 'OPENAI', 'AWS_', 'AZURE_', 'GOOGLE_', 'GH_', 'GITHUB_')
 _SECRET_ENV = re.compile(r'TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE|CREDENTIAL', re.IGNORECASE)
+
+AGENTS_DIR = [os.path.join(os.path.dirname(os.path.abspath(__file__)), 'copilot_agents')]
+ROLES = ('implement', 'fix', 'verify')
+MAX_AGENT_PROMPT = 20000
+_AGENT_NAME = re.compile(r'^[a-z0-9][a-z0-9-]{1,62}$')
+_TOOL_NAME = re.compile(r'^[A-Za-z0-9_./*-]{1,80}$')
 
 
 class CopilotError(Exception):
@@ -71,6 +81,85 @@ def runtime_env():
            if not key.startswith(_DROPPED_ENV_PREFIXES) and not _SECRET_ENV.search(key)}
     env.update(GIT_TERMINAL_PROMPT='0', CI='1', COPILOT_TELEMETRY_DISABLED='true', PYTHONDONTWRITEBYTECODE='1')
     return env
+
+
+def _front_matter(text):
+    """Splits ``---`` front matter (flat ``key: value`` lines) from the Markdown body."""
+    if not text.startswith('---'):
+        return {}, text
+    end = text.find('\n---', 3)
+    if end < 0:
+        return {}, text
+    meta = {}
+    for line in text[3:end].splitlines():
+        key, sep, value = line.partition(':')
+        if sep and key.strip() and not key.startswith((' ', '\t', '#')):
+            meta[key.strip().lower()] = value.strip().strip('\'"')
+    return meta, text[end + 4:].lstrip('\n')
+
+
+def _names(value):
+    return [part.strip() for part in str(value or '').split(',') if part.strip()]
+
+
+def load_agents(directory=None):
+    """Custom agents of the studio (``*.agent.md``); invalid or duplicate definitions are skipped."""
+    directory = directory or AGENTS_DIR[0]
+    try:
+        files = sorted(name for name in os.listdir(directory) if name.endswith('.agent.md'))
+    except OSError:
+        return []
+    agents, seen = [], set()
+    for file in files:
+        try:
+            with open(os.path.join(directory, file), encoding='utf-8') as handle:
+                meta, prompt = _front_matter(handle.read())
+        except (OSError, UnicodeDecodeError):
+            continue
+        name = meta.get('name', '')
+        if not _AGENT_NAME.match(name) or name in seen or not prompt.strip() or len(prompt) > MAX_AGENT_PROMPT:
+            continue
+        seen.add(name)
+        tools = [tool for tool in _names(meta.get('tools')) if _TOOL_NAME.match(tool)]
+        agents.append({'name': name, 'displayName': _short(meta.get('display_name') or name, 80),
+                       'description': _short(meta.get('description', ''), 400),
+                       'primary': [role for role in _names(meta.get('primary')) if role in ROLES],
+                       'subagent': [role for role in _names(meta.get('subagent')) if role in ROLES],
+                       'tools': tools or None, 'browser': meta.get('browser', '').lower() == 'required',
+                       'source': [url for url in _names(meta.get('source')) if url.startswith('https://')],
+                       'prompt': prompt.strip(), 'file': file})
+    return agents
+
+
+def session_roles(mode):
+    """Roles a session can switch between with follow-ups: verification sessions stay read-only."""
+    return ('verify',) if mode == 'verify' else ('implement', 'fix')
+
+
+def agent_setup(agents, role, mode, browser):
+    """Custom agent definitions for a new session and the leading agent of each of its roles.
+
+    Agents that need the browser tool are left out without it; ``infer`` (offered as subagent) follows the
+    starting role."""
+    roles = session_roles(mode)
+    definitions, leads = [], {}
+    for agent in agents:
+        if (agent['browser'] and not browser) or not set(agent['primary'] + agent['subagent']) & set(roles):
+            continue
+        tools = agent['tools']
+        if tools is not None and not browser:
+            tools = [tool for tool in tools if tool != 'browser_check']
+        definitions.append({'name': agent['name'], 'display_name': agent['displayName'], 'description': agent['description'],
+                            'prompt': agent['prompt'], 'tools': tools, 'infer': role in agent['subagent']})
+        for lead_role in agent['primary']:
+            if lead_role in roles:
+                leads.setdefault(lead_role, agent['name'])
+    return definitions, leads
+
+
+def public_agents(agents):
+    return [{key: agent[key] for key in ('name', 'displayName', 'description', 'primary', 'subagent', 'browser', 'source')}
+            for agent in agents]
 
 
 def _inside(workspace, path):
@@ -167,6 +256,7 @@ _TOOL_ACTIONS = (
     ('shell', {'bash', 'shell', 'powershell', 'run_command', 'read_bash', 'write_bash', 'stop_bash', 'list_bash'}),
     ('todo', {'update_todo', 'todo', 'todo_write', 'manage_todo_list'}),
     ('browser', {'browser_check'}),
+    ('agent', {'task', 'read_agent', 'write_agent', 'list_agents'}),
 )
 
 
@@ -184,7 +274,7 @@ def _tool_action(name, arguments=None):
 def _tool_target(arguments, workspace='', scratch=''):
     """Main argument of a tool call (path, command, pattern …); absolute workspace paths become relative."""
     args = arguments if isinstance(arguments, dict) else {}
-    for key in ('path', 'file_path', 'filePath', 'command', 'pattern', 'query', 'url'):
+    for key in ('path', 'file_path', 'filePath', 'command', 'pattern', 'query', 'url', 'agent_type', 'agent_id', 'description'):
         if args.get(key):
             value = _relative_text(str(args[key]), workspace, scratch)
             if workspace:
@@ -228,7 +318,8 @@ def _edit_preview(action, arguments):
 
 
 class Job:
-    def __init__(self, session_id, workspace, model, allow_shell, mode='implement', scratch='', browser=False, blocked_ports=()):
+    def __init__(self, session_id, workspace, model, allow_shell, mode='implement', scratch='', browser=False, blocked_ports=(),
+                 role='implement', agents=None):
         self.session_id = session_id
         self.workspace = workspace
         self.model = model
@@ -237,6 +328,11 @@ class Job:
         self.scratch = scratch
         self.browser = browser
         self.blocked_ports = tuple(blocked_ports or ())
+        self.role = role
+        # None: specialised agents switched off; otherwise the loaded agent files of this session.
+        self.agent_files = agents
+        self.agent_definitions, self.agent_leads = agent_setup(agents, role, mode, browser) if agents else ([], {})
+        self.agent = ''
         self.images = {}
         self.status = 'starting'
         self.events = []
@@ -296,7 +392,14 @@ class Job:
                     'running': running, 'usage': dict(self.usage), 'turns': self.turns,
                     'edited': list(self.edited), 'lastMessage': self.messages[-1] if self.messages else '',
                     'elapsedSeconds': int(time.time() - self.started), 'shell': self.allow_shell, 'mode': self.mode,
-                    'browser': self.browser}
+                    'browser': self.browser, 'role': self.role, 'agent': self.agent_label(self.agent),
+                    'agents': self.agent_files is not None}
+
+    def agent_label(self, name):
+        for agent in self.agent_files or []:
+            if agent['name'] == name:
+                return agent['displayName']
+        return name or ''
 
 
 class _Host:
@@ -372,29 +475,50 @@ async def _status_async():
 
 
 def status():
-    """Availability for the studio: SDK installed, gh token usable, Copilot login and models."""
+    """Availability for the studio: SDK installed, gh token usable, Copilot login, models and specialised agents."""
+    agents = public_agents(load_agents())
     if not sdk_available():
-        return {'ok': True, 'available': False, 'reason': 'Copilot SDK nicht installiert: pip install microsoft-copilot-sdk'}
+        return {'ok': True, 'available': False, 'reason': 'Copilot SDK nicht installiert: pip install microsoft-copilot-sdk', 'agents': agents}
     try:
         info = _HOST.call(_status_async(), timeout=120)
     except CopilotError as exc:
-        return {'ok': True, 'available': False, 'reason': str(exc)}
+        return {'ok': True, 'available': False, 'reason': str(exc), 'agents': agents}
     except Exception as exc:  # noqa: BLE001 - runtime download/auth problems are reported to the user
         _HOST.call(_HOST.reset_client(), timeout=30)
-        return {'ok': True, 'available': False, 'reason': 'Copilot nicht erreichbar: ' + _short(str(exc), 300)}
+        return {'ok': True, 'available': False, 'reason': 'Copilot nicht erreichbar: ' + _short(str(exc), 300), 'agents': agents}
     if not info['authenticated']:
-        return {'ok': True, 'available': False, 'reason': 'Copilot-Anmeldung mit dem gh-Token fehlgeschlagen (Copilot-Abo pruefen).'}
-    return dict(info, ok=True, available=True)
+        return {'ok': True, 'available': False, 'reason': 'Copilot-Anmeldung mit dem gh-Token fehlgeschlagen (Copilot-Abo pruefen).',
+                'agents': agents}
+    return dict(info, ok=True, available=True, agents=agents)
+
+
+def _subagent_event(job, kind, data, types):
+    name = str(getattr(data, 'agent_display_name', '') or getattr(data, 'agent_name', '') or 'Subagent')
+    extra = dict(id=str(getattr(data, 'tool_call_id', '') or ''), agent=str(getattr(data, 'agent_name', '') or ''))
+    if kind == types.SUBAGENT_STARTED:
+        job.add('agent', 'Subagent ' + name + ' übernimmt', str(getattr(data, 'agent_description', '') or ''), phase='start', **extra)
+    elif kind == types.SUBAGENT_COMPLETED:
+        calls, tokens = getattr(data, 'total_tool_calls', None), getattr(data, 'total_tokens', None)
+        facts = [str(calls) + ' Werkzeugaufrufe' if calls is not None else '', str(tokens) + ' Tokens' if tokens is not None else '',
+                 str(getattr(data, 'model', '') or '')]
+        job.add('agent', 'Subagent ' + name + ' fertig', ' · '.join(fact for fact in facts if fact), ok=True, phase='done', **extra)
+    else:
+        job.add('agent', 'Subagent ' + name + ' fehlgeschlagen', str(getattr(data, 'error', '') or ''), ok=False, phase='failed', **extra)
 
 
 def _event_handler(job):
     from copilot.session_events import SessionEventType as T
+    subagent_kinds = (T.SUBAGENT_STARTED, T.SUBAGENT_COMPLETED, T.SUBAGENT_FAILED)
 
     def on_event(event):
-        if getattr(event, 'agent_id', None):
-            return
         data = event.data
         kind = event.type
+        if kind in subagent_kinds:
+            _subagent_event(job, kind, data, T)
+            return
+        # Inner turns of subagents stay out of the feed; their start and result are shown above.
+        if getattr(event, 'agent_id', None):
+            return
         if kind == T.ASSISTANT_REASONING_DELTA:
             job.reasoning += str(getattr(data, 'delta_content', '') or '')
             job.last_activity = time.time()
@@ -589,6 +713,45 @@ def _environment_notes(job):
     return '\n'.join(notes) if len(notes) > 1 else ''
 
 
+async def _create_session(client, job, options):
+    """Creates the session; options the runtime rejects (reasoning summaries, custom agents) are dropped step by step."""
+    attempts = [dict(options, inference={'reasoning_summary': 'detailed'}), dict(options)]
+    if 'agents' in options:
+        attempts.append({key: value for key, value in options.items() if key != 'agents'})
+    for index, attempt in enumerate(attempts):
+        try:
+            session = await client.create_session(**attempt)
+        except Exception as exc:  # noqa: BLE001
+            if index == len(attempts) - 1:
+                raise
+            last_error = exc
+            continue
+        if 'agents' in options and 'agents' not in attempt:
+            job.agent_definitions, job.agent_leads = [], {}
+            job.add('warn', 'Spezialisierte Copilot-Agents konnten nicht geladen werden – es arbeitet der Standard-Agent.',
+                    _short(str(last_error), 500))
+        return session
+
+
+async def _select_agent(job):
+    """Hands a follow-up to the agent leading its role (e.g. debugger after the implementer)."""
+    wanted = job.agent_leads.get(job.role, '')
+    if not job.agent_definitions or wanted == job.agent:
+        return
+    from copilot._generated.rpc import AgentSelectRequest
+    try:
+        if wanted:
+            await job.session.rpc.agent.select(AgentSelectRequest(name=wanted))
+        else:
+            await job.session.rpc.agent.deselect()
+    except Exception as exc:  # noqa: BLE001 - the session keeps working with the previous agent
+        job.add('warn', 'Agentwechsel nicht möglich – ' + (job.agent_label(job.agent) or 'Standard-Agent') + ' arbeitet weiter.',
+                _short(str(exc), 300))
+        return
+    job.agent = wanted
+    job.add('agent', 'Agent: ' + (job.agent_label(wanted) or 'Standard-Agent'), phase='lead', agent=wanted, role=job.role)
+
+
 async def _run_turn(job, prompt):
     try:
         if job.session is None:
@@ -602,13 +765,20 @@ async def _run_turn(job, prompt):
                 options['model'] = job.model
             if job.browser:
                 options['tools'] = {'definitions': [_browser_tool(job)]}
-            try:
-                # Reasoning summaries feed the "thoughts" of the live view; older runtimes/models may reject the option.
-                job.session = await client.create_session(inference={'reasoning_summary': 'detailed'}, **options)
-            except Exception:  # noqa: BLE001
-                job.session = await client.create_session(**options)
+            if job.agent_definitions:
+                options['agents'] = {'definitions': job.agent_definitions}
+                if job.agent_leads.get(job.role):
+                    options['agents']['selected'] = job.agent_leads[job.role]
+            job.session = await _create_session(client, job, options)
             job.session.on(_event_handler(job))
             job.add('info', 'Copilot-Sitzung gestartet in der Arbeitskopie' + (' mit Modell ' + job.model if job.model else '') + '.')
+            if job.agent_definitions:
+                job.agent = job.agent_leads.get(job.role, '')
+                helpers = [item['display_name'] for item in job.agent_definitions if item['infer']]
+                job.add('agent', 'Agent: ' + (job.agent_label(job.agent) or 'Standard-Agent'),
+                        ('Subagents: ' + ', '.join(helpers)) if helpers else '', phase='lead', agent=job.agent, role=job.role)
+        else:
+            await _select_agent(job)
         job.turn_done = asyncio.Event()
         job.status = 'running'
         job.error = ''
@@ -664,25 +834,29 @@ def _reap_idle_jobs():
 
 
 def run(session_id, workspace, prompt, model='', allow_shell=False, follow_up=False, mode='implement', scratch_root='',
-        browser=False, blocked_ports=()):
+        browser=False, blocked_ports=(), role='', agents=True):
     """Starts Copilot on the workspace, or continues the existing Copilot session with ``follow_up``.
 
     ``mode='verify'`` keeps the working copy read-only for an active check; ``scratch_root`` gets a per-job directory for
     temporary files (preview pages, test scripts); ``browser`` registers the browser_check tool (needs ``allow_shell``,
-    because the page runs project code)."""
+    because the page runs project code). ``role`` (``implement``/``fix``; ``verify`` in verify mode) picks the leading
+    specialised agent, a follow-up with another role switches to it; ``agents=False`` keeps Copilot's default agent."""
     if not sdk_available():
         raise CopilotError('Copilot SDK nicht installiert: pip install microsoft-copilot-sdk', status=503)
     prompt = str(prompt or '').strip()
     if not prompt or len(prompt) > 200000:
         raise CopilotError('Auftrag fuer Copilot fehlt oder ist zu gross.')
     mode = 'verify' if mode == 'verify' else 'implement'
+    role = 'verify' if mode == 'verify' else ('fix' if role == 'fix' else 'implement')
+    agents = bool(agents)
     browser = bool(browser and allow_shell)
     _reap_idle_jobs()
     with _JOBS_LOCK:
         job = _JOBS.get(session_id)
         if job and job.status in ('starting', 'running'):
             raise CopilotError('Copilot arbeitet fuer diese Sitzung bereits.', status=409)
-        fresh = not (follow_up and job and job.session is not None and job.workspace == workspace and job.mode == mode)
+        fresh = not (follow_up and job and job.session is not None and job.workspace == workspace and job.mode == mode
+                     and (job.agent_files is not None) == agents)
         if fresh:
             if job:
                 _HOST.submit(_close_session(job))
@@ -690,8 +864,10 @@ def run(session_id, workspace, prompt, model='', allow_shell=False, follow_up=Fa
             if scratch_root:
                 scratch = os.path.join(scratch_root, session_id + '-' + format(int(time.time() * 1000), 'x'))
                 os.makedirs(scratch, exist_ok=True)
-            job = Job(session_id, workspace, str(model or '').strip(), bool(allow_shell), mode, scratch, browser, blocked_ports)
+            job = Job(session_id, workspace, str(model or '').strip(), bool(allow_shell), mode, scratch, browser, blocked_ports,
+                      role, load_agents() if agents else None)
             _JOBS[session_id] = job
+        job.role = role
         job.status = 'starting'
         job.edited = []
         job.live, job.reasoning, job.intent = '', '', ''
@@ -701,7 +877,8 @@ def run(session_id, workspace, prompt, model='', allow_shell=False, follow_up=Fa
             prompt = prompt + '\n\n' + notes
     job.add('prompt', 'Auftrag an Copilot' + (' (Folgeauftrag)' if follow_up and not fresh else ''), prompt)
     job.task = _HOST.submit(_run_turn(job, prompt))
-    return {'ok': True, 'status': job.status, 'seq': job.seq, 'mode': job.mode, 'shell': job.allow_shell, 'browser': job.browser}
+    return {'ok': True, 'status': job.status, 'seq': job.seq, 'mode': job.mode, 'shell': job.allow_shell, 'browser': job.browser,
+            'role': job.role, 'agents': job.agent_files is not None}
 
 
 def poll(session_id, since=0):
