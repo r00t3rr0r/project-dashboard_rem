@@ -4,7 +4,19 @@ const path=require('node:path');
 const vm=require('node:vm');
 const {test}=require('node:test');
 
+// Test-environment prompts get their own answer, so answer sequences of the other prompts stay as written.
+function routeTestEnv(overrides){
+  const ai=overrides.LocalOllama;
+  if(!ai||!ai.generate)return overrides;
+  const answer=overrides.testEnvAnswer===undefined?'{}':overrides.testEnvAnswer;
+  return {...overrides,LocalOllama:{...ai,generate:async(path,payload,options)=>{
+    if(/Du richtest eine isolierte Prüfinstanz/.test(String(payload&&(payload.devPrompt||payload.prompt)||'')))return {text:answer,model:'m'};
+    return ai.generate(path,payload,options);
+  }}};
+}
+
 function load(overrides={}){
+  overrides=routeTestEnv(overrides);
   const window={
     DataLayer:{getProjectById:id=>({id,title:'Shop',github:{owner:'acme',repo:'shop',url:'https://github.com/acme/shop'}}),getTasks:()=>[]},
     ProjectsModule:{getGitHubApiToken:()=>'tok'},
@@ -1199,4 +1211,50 @@ test('connection check reports each step from config to live frame and explains 
   assert.equal(broken.page,'error: net::ERR_CONNECTION_REFUSED');
   const rejected=states({runtime,rt:{state:'stopped'},check:{failed:'server',error:'Kein gültiger Startbefehl'},live:null});
   assert.equal(rejected.server,'error: Kein gültiger Startbefehl');
+});
+
+test('the test instance gets test data and logins: proposed once, sent with the start, used by the test plan and shown as a check step',async()=>{
+  const calls=[];
+  const fetch=async(url,init)=>{
+    const body=init&&init.body?JSON.parse(init.body):null;
+    calls.push({url,body});
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true,browserAvailable:false});
+    if(url==='/api/dev/files')return reply({files:[{path:'.env.example',exists:true,content:'SECRET_KEY=change-me'}]});
+    if(url==='/api/dev/search')return reply({snippets:[]});
+    if(url==='/api/dev/runtime/start')return reply({ok:true,state:'installing'});
+    if(url.startsWith('/api/dev/runtime?'))return reply({state:'running',phase:'running',port:4400,setupState:'done',setupMs:1200,logs:[],logSeq:1});
+    if(url==='/api/dev/runtime/request')return reply({ok:true,status:body.path==='/api/register'?201:200,body:'ok',headers:{}});
+    return reply({ok:true});
+  };
+  const testEnvAnswer=JSON.stringify({setupCommand:'npm run migrate',env:{DATABASE_URL:'sqlite:./pruef.db',PORT:'1'},
+    setupScript:{language:'node',content:'console.log("seed")'},accounts:[{role:'Admin',username:'admin@pruef.local',password:'Pruef-2026!',loginPath:'/login'}],
+    afterStart:[{name:'Admin registrieren',method:'POST',path:'/api/register',body:{email:'admin@pruef.local'}}],testData:'Ein Admin und drei Produkte.'});
+  const prompts=[];
+  const {api}=load({fetch,testEnvAnswer,LocalOllama:{generate:async(_path,payload)=>{
+    prompts.push(payload.devPrompt||payload.prompt);
+    return {text:prompts.length===1?JSON.stringify({runtime:{startCommand:'npm start'},apiTests:[{name:'Start',method:'GET',path:'/',expect:{status:200}}],browser:null}):'ZUSAMMENFASSUNG: ok\nKEINE BEFUNDE',model:'m'};
+  }}});
+  const session=api.createSession({id:'p1',title:'Shop',github:{owner:'acme',repo:'shop'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'Login',title:'Login',status:'verifying'});
+  session.analysis={tree:['package.json','.env.example','server.js']};
+  session.plan=api.normalizePlan({title:'Login',steps:[{title:'x',files:['server.js']}]});
+  Object.assign(session.plan.steps[0],{status:'done',diff:{files:[{path:'server.js',added:1,removed:0}],patch:'+x'}});
+  await api.runVerificationRound(session);
+  const v=session.verification;
+  assert.equal(v.runtime.setupCommand,'npm run migrate');
+  assert.equal(v.runtime.env,'DATABASE_URL=sqlite:./pruef.db');
+  assert.deepEqual(JSON.parse(JSON.stringify(v.testEnv.accounts)),[{role:'Admin',username:'admin@pruef.local',password:'Pruef-2026!',loginPath:'/login',note:''}]);
+  const start=calls.find(call=>call.url==='/api/dev/runtime/start').body;
+  assert.equal(start.setupCommand,'npm run migrate');
+  assert.deepEqual(start.env,{DATABASE_URL:'sqlite:./pruef.db'});
+  assert.equal(start.setupScript.language,'node');
+  assert.match(prompts[0],/Testzugänge[\s\S]*admin@pruef\.local[\s\S]*Pruef-2026!/);
+  assert.equal(calls.filter(call=>call.url==='/api/dev/runtime/request'&&call.body.path==='/api/register').length,1);
+  assert.ok(!session.log.some(entry=>/Pruef-2026!/.test(entry.msg+' '+(entry.detail||''))),'passwords stay out of the protocol');
+  const steps=Object.fromEntries(api.liveCheckSteps({runtime:v.runtime,rt:v.runtimeState,check:{},live:null,testEnv:v.testEnv}).map(step=>[step.id,step.state+': '+step.detail]));
+  assert.match(steps.data,/^ok: Angelegt in 1,2 s · 1 Testzugang/);
+  const preparing=Object.fromEntries(api.liveCheckSteps({runtime:v.runtime,rt:{state:'preparing',phase:'preparing'},check:{},live:null,testEnv:v.testEnv}).map(step=>[step.id,step.state]));
+  assert.deepEqual([preparing.data,preparing.server],['active','active']);
 });

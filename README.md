@@ -432,6 +432,15 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    ab, zeigt der Live-Browser das sofort mit „Neu starten“ an. Die Grenzen zwischen Hauptbereich und Protokoll,
    KI-Live-Ausgabe und Protokoll, Live-Ansicht und Entwicklerwerkzeugen sowie die Fenstergröße (Griff oben links)
    lassen sich ziehen (Pfeiltasten, Doppelklick setzt zurück); die Größen bleiben gespeichert.
+   **Testzugänge & Testdaten:** Damit die Prüfinstanz ohne Produktivdaten benutzbar ist, ermittelt die KI beim ersten
+   Start aus `.env.example`, Seeds, Migrationen, README und dem Anmelde-Code, was sie braucht: einen Vorbereitungsbefehl
+   (Migrationen/Seeds des Projekts), Testvariablen, bei Bedarf ein wiederholbares Testdaten-Skript (legt Logins im
+   Format der Anwendung an), Test-Logins je Rolle und optionale Anfragen nach dem Start (z. B. Registrierung). Ohne KI
+   werden Migrationen/Seeds aus dem Dateibaum abgeleitet. Vor dem Start erzeugt der Prüfserver eine fehlende `.env` aus
+   der Vorlage (Platzhalter-Secrets erhalten Zufallswerte) und führt die Vorbereitung einmal je Konfiguration aus
+   („Testdaten neu anlegen“ wiederholt sie); alle dabei und beim Start erzeugten Dateien werden nie committet. Die
+   Test-Logins stehen mit Kopierknöpfen und „Zum Login“ am Live-Browser, werden an Prüfplan, Browser-Szenario und
+   Copilot übergeben und im Protokoll maskiert; alles ist unter „Bearbeiten“ anpassbar.
    Optional gibt es weiterhin die **automatische KI-Prüfung**: Die KI erstellt aus Auftrag und Diffs HTTP-
    Funktionstests und ein Browser-Szenario, wertet Fehler aus und schlägt Befunde mit Korrekturen vor (Schwere,
    Beleg, bearbeitbarer Code); nach freigegebenen Korrekturen prüft eine neue Runde erneut. Das Browser-Szenario läuft

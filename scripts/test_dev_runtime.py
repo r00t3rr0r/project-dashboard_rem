@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import sys
@@ -97,6 +98,52 @@ class RuntimeTest(unittest.TestCase):
         self.assertGreaterEqual(probe.call_count, 2)
         self.assertTrue(any('antwortet langsam' in entry['text'] for entry in dev_runtime.status('session-0005')['logs']))
         self.assertNotIn('logs', state)
+
+    def test_prepares_env_test_data_and_logins_once_and_keeps_them_out_of_commits(self):
+        import subprocess
+        root = self.tmp.name
+        subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+        with open(os.path.join(root, '.env.example'), 'w') as handle:
+            handle.write('APP_NAME=Shop\nSECRET_KEY=change-me\nAPI_TOKEN=\nDEBUG=false\n')
+        subprocess.run(['git', 'add', '-A'], cwd=root, check=True)
+        script = {'language': 'python', 'content': (
+            'import os, json\n'
+            'os.makedirs("data", exist_ok=True)\n'
+            'runs = os.path.join("data", "runs.txt")\n'
+            'open(runs, "a").write("x")\n'
+            'json.dump({"user": os.environ["TEST_ADMIN_USER"]}, open(os.path.join("data", "users.json"), "w"))\n')}
+
+        def boot(session, **extra):
+            dev_runtime.start(session, root, sys.executable + ' app.py', setup_command='echo seeding',
+                              env={'TEST_ADMIN_USER': 'admin@test.local', 'PORT': '1', 'bad key': 'x'}, setup_script=script, **extra)
+            return wait_for(lambda: dev_runtime.status(session)['state'] in ('running', 'failed') and dev_runtime.status(session))
+
+        state = boot('session-0006')
+        self.assertEqual((state['state'], state['setupState'], state['envKeys']), ('running', 'done', ['TEST_ADMIN_USER']), state.get('error'))
+        with open(os.path.join(root, '.env')) as handle:
+            env_file = handle.read()
+        self.assertIn('APP_NAME=Shop', env_file)
+        self.assertNotIn('SECRET_KEY=change-me', env_file)
+        self.assertRegex(env_file, r'API_TOKEN=[0-9a-f]{48}')
+        self.assertIn('TEST_ADMIN_USER=admin@test.local', env_file)
+        with open(os.path.join(root, 'data', 'users.json')) as handle:
+            self.assertEqual(json.load(handle), {'user': 'admin@test.local'})
+        status = subprocess.run(['git', 'status', '--porcelain', '--untracked-files=all'], cwd=root, capture_output=True, text=True).stdout
+        self.assertNotIn('.env\n', status.replace('.env.example', ''))
+        self.assertNotIn('data/', status)
+        self.assertNotIn('.pd-testdata', status)
+        dev_runtime.stop('session-0006')
+        self.assertEqual(boot('session-0006')['setupState'], 'skipped')
+        self.assertEqual(boot('session-0006', reset_setup=True)['setupState'], 'done')
+        with open(os.path.join(root, 'data', 'runs.txt')) as handle:
+            self.assertEqual(handle.read(), 'xx')
+
+    def test_failing_preparation_stops_before_the_server_starts(self):
+        dev_runtime.start('session-0007', self.tmp.name, sys.executable + ' app.py', setup_command='echo kaputt && exit 4')
+        state = wait_for(lambda: dev_runtime.status('session-0007')['state'] == 'failed' and dev_runtime.status('session-0007'))
+        self.assertEqual((state['setupState'], state['exitCode']), ('failed', 4))
+        self.assertIn('Vorbereitung', state['error'])
+        self.assertFalse(any('$ ' + sys.executable in entry['text'] for entry in state['logs']))
 
     def test_install_recovers_from_node_modules_left_by_an_interrupted_install(self):
         os.makedirs(os.path.join(self.tmp.name, 'node_modules', '.expo-sqlite-hT364vgp', 'build'))

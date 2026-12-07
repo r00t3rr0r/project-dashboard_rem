@@ -707,6 +707,7 @@ function create(options){
       renderChrome();notifyInfo();poll();
     },
     info:info,
+    navigate:function(path){return runCommand('goto',{target:path||'/'},'Navigiert …');},
     // Resolves once the browser shows the loaded page (or failed); never rejects, the host judges the result.
     waitReady:function(timeoutMs){
       var until=Date.now()+(timeoutMs||90000);

@@ -6,14 +6,21 @@ that port and never follow redirects, so tests cannot reach other hosts. Runtime
 IDLE_SECONDS, or when the dashboard server exits; stopping ends the whole process tree of the project (also services
 that left the process group) and releases the port. Running project code is only allowed when the server enables it
 (PROJECT_DASHBOARD_DEV_CHECKS=1, checked by the caller).
+
+Before the start the instance is prepared for use: a missing .env is created from the project's template (placeholder
+secrets get random test values), test environment variables are applied and a setup command and/or seed script creates
+schema, test data and test logins. Setup runs once per configuration (marker in .git). Files created by installation,
+preparation or start are excluded locally via .git/info/exclude, so test data never ends up in a commit.
 """
 
 import atexit
 import collections
+import hashlib
 import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -33,6 +40,16 @@ MAX_LOG_LINES = 600
 MAX_BODY_CHARS = 30000
 MAX_REQUEST_BODY = 200 * 1024
 METHODS = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS')
+MAX_ENV_VARS = 60
+MAX_SCRIPT_CHARS = 40000
+ENV_TEMPLATES = ('.env.example', '.env.sample', '.env.template', '.env.dist', '.env.defaults', 'example.env', '.env.local.example')
+SCRIPT_RUNNERS = {'python': ('py', 'python3'), 'node': ('js', 'node'), 'bash': ('sh', 'bash')}
+SCRIPT_DIR = '.pd-testdata'
+SETUP_MARKER = os.path.join('.git', 'pd-testdata.json')
+_EXCLUDE_MARKER = '# Prüfserver: Testdaten und Laufzeitdateien'
+_RESERVED_ENV = ('PORT', 'HOST', 'HOSTNAME', 'BIND', 'PATH', 'HOME', 'PYTHONPATH', 'NODE_OPTIONS', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES')
+_PLACEHOLDER = re.compile(r'^$|change|your|replace|xxx|todo|example|secret$|<|\*\*\*', re.IGNORECASE)
+_SECRETISH = re.compile(r'SECRET|KEY|TOKEN|SALT|PASSWORD|PASSWD|PEPPER|SIGNING|ENCRYPT', re.IGNORECASE)
 _SECRET_ENV = re.compile(r'(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE|CREDENTIAL|AUTH)', re.IGNORECASE)
 _DROPPED_ENV_PREFIXES = ('PROJECT_DASHBOARD_', 'OLLAMA_', 'GITHUB_', 'GH_', 'AWS_', 'AZURE_', 'GOOGLE_', 'OPENAI_', 'ANTHROPIC_')
 
@@ -64,12 +81,60 @@ def isolated_env(port):
     return env
 
 
+def normalize_env(env):
+    """Test environment variables of the instance; reserved process variables cannot be overridden."""
+    if env in (None, '', {}):
+        return {}
+    if isinstance(env, str):
+        pairs = [line.split('=', 1) for line in env.splitlines() if '=' in line and not line.strip().startswith('#')]
+        env = {key.strip(): value.strip() for key, value in pairs}
+    if not isinstance(env, dict):
+        raise RuntimeError_('Testumgebung: Variablen als Objekt oder KEY=VALUE-Zeilen angeben.')
+    result = {}
+    for key, value in list(env.items())[:MAX_ENV_VARS]:
+        key = str(key).strip()
+        if key.startswith('export '):
+            key = key[7:].strip()
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,100}', key) or key.upper() in _RESERVED_ENV:
+            continue
+        value = '' if value is None else str(value)
+        if len(value) > 4000 or '\x00' in value:
+            raise RuntimeError_('Testumgebung: Wert von ' + key + ' ist zu lang.')
+        result[key] = value
+    return result
+
+
+def normalize_script(script):
+    if not script:
+        return None
+    if not isinstance(script, dict):
+        raise RuntimeError_('Testdaten-Skript ungültig.')
+    language = str(script.get('language') or 'python').strip().lower()
+    content = str(script.get('content') or '')
+    if language not in SCRIPT_RUNNERS:
+        raise RuntimeError_('Testdaten-Skript: Sprache muss python, node oder bash sein.')
+    if not content.strip():
+        return None
+    if len(content) > MAX_SCRIPT_CHARS:
+        raise RuntimeError_('Testdaten-Skript ist zu lang.')
+    return {'language': language, 'content': content}
+
+
 class _Runtime(object):
-    def __init__(self, session_id, path, start_command, install_command, ready_path):
+    def __init__(self, session_id, path, start_command, install_command, ready_path, setup_command='', env=None,
+                 setup_script=None, reset_setup=False):
         self.session_id = session_id
         self.path = path
         self.start_command = start_command
         self.install_command = install_command
+        self.setup_command = setup_command
+        self.env = env or {}
+        self.setup_script = setup_script
+        self.reset_setup = reset_setup
+        # none (nothing to prepare) | running | done | skipped (unchanged, already prepared) | failed
+        self.setup_state = 'none'
+        self.setup_ms = None
+        self.env_file = ''
         self.ready_path = ready_path
         self.port = _free_port()
         self.state = 'installing' if install_command else 'starting'
@@ -97,7 +162,9 @@ class _Runtime(object):
         answered yet ('responding') and a server that answered the ready path ('running')."""
         with _lock:
             phase = 'responding' if self.state == 'starting' and self.port_open else self.state
-            return {'ok': True, 'state': self.state, 'phase': phase, 'port': self.port, 'baseUrl': 'http://127.0.0.1:' + str(self.port),
+            return {'ok': True, 'state': self.state, 'phase': phase, 'setupState': self.setup_state, 'setupMs': self.setup_ms,
+                    'envFile': self.env_file, 'envKeys': sorted(self.env), 'setupCommand': self.setup_command,
+                    'setupScript': bool(self.setup_script), 'port': self.port, 'baseUrl': 'http://127.0.0.1:' + str(self.port),
                     'startCommand': self.start_command, 'installCommand': self.install_command, 'readyPath': self.ready_path,
                     'startedAt': self.started_at, 'readyAt': self.ready_at, 'readyStatus': self.ready_status, 'readyMs': self.ready_ms,
                     'exitCode': self.exit_code, 'error': self.error, 'logSeq': self.log_seq}
@@ -257,23 +324,188 @@ def _spawn(runtime, command, env):
 
 
 def _run_install(runtime, env):
-    runtime.log('$ ' + runtime.install_command, 'system')
+    return _run_step(runtime, runtime.install_command, env, 'install', 'Installation')
+
+
+def _run_step(runtime, command, env, source, label):
+    runtime.log('$ ' + command, 'system')
     first_seq = runtime.log_seq
     try:
-        install = _spawn(runtime, runtime.install_command, env)
-        if not install:
+        step = _spawn(runtime, command, env)
+        if not step:
             return -1, ''
-        reader = threading.Thread(target=_pump, args=(runtime, install.stdout, 'install'), daemon=True)
+        reader = threading.Thread(target=_pump, args=(runtime, step.stdout, source), daemon=True)
         reader.start()
-        code = install.wait(timeout=INSTALL_TIMEOUT_SECONDS)
+        code = step.wait(timeout=INSTALL_TIMEOUT_SECONDS)
         reader.join(timeout=2)
     except subprocess.TimeoutExpired:
         _kill(runtime.process)
         code = -1
-        runtime.log('Installation nach ' + str(INSTALL_TIMEOUT_SECONDS) + ' s abgebrochen.', 'system')
+        runtime.log(label + ' nach ' + str(INSTALL_TIMEOUT_SECONDS) + ' s abgebrochen.', 'system')
     with _lock:
-        output = '\n'.join(entry['text'] for entry in runtime.logs if entry['seq'] > first_seq and entry['source'] == 'install')
+        output = '\n'.join(entry['text'] for entry in runtime.logs if entry['seq'] > first_seq and entry['source'] == source)
     return code, output
+
+
+# ----- preparation of the test instance -----
+
+def _git_lines(path, args):
+    try:
+        output = subprocess.run(['git'] + args, cwd=path, capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return [line for line in output.split('\x00' if '-z' in args else '\n') if line]
+
+
+def _untracked(path):
+    return set(_git_lines(path, ['ls-files', '-z', '--others', '--exclude-standard']) or [])
+
+
+def _modified(path):
+    return set(_git_lines(path, ['diff', '--name-only']) or [])
+
+
+def exclude_locally(path, entries):
+    """Keeps generated files out of commits (.git/info/exclude is local and never committed)."""
+    entries = [entry for entry in entries if entry]
+    if not entries or not os.path.isdir(os.path.join(path, '.git')):
+        return 0
+    exclude = os.path.join(path, '.git', 'info', 'exclude')
+    try:
+        with open(exclude, encoding='utf-8') as handle:
+            current = handle.read()
+    except OSError:
+        current = ''
+    known = set(current.splitlines())
+    lines = []
+    for entry in entries[:1000]:
+        line = '/' + entry.lstrip('/').replace('\\', '/')
+        line = re.sub(r'([*?\[\]!#])', r'\\\1', line) if not entry.endswith('/') else line
+        if line not in known:
+            lines.append(line)
+    if not lines:
+        return 0
+    os.makedirs(os.path.dirname(exclude), exist_ok=True)
+    with open(exclude, 'a', encoding='utf-8') as handle:
+        prefix = '' if not current or current.endswith('\n') else '\n'
+        handle.write(prefix + ('' if _EXCLUDE_MARKER in current else _EXCLUDE_MARKER + '\n') + '\n'.join(lines) + '\n')
+    return len(lines)
+
+
+def _tracked(path, rel):
+    return bool(_git_lines(path, ['ls-files', '--', rel]))
+
+
+def prepare_env_file(path, env):
+    """Creates .env from the project's template when it is missing. Returns (state, generated secret keys)."""
+    target = os.path.join(path, '.env')
+    if os.path.lexists(target):
+        return 'existing', []
+    template = next((name for name in ENV_TEMPLATES if os.path.isfile(os.path.join(path, name))), None)
+    if not template:
+        return 'none', []
+    with open(os.path.join(path, template), encoding='utf-8', errors='replace') as handle:
+        lines = handle.read().splitlines()
+    generated, out, seen = [], [], set()
+    for line in lines:
+        match = re.match(r'^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$', line)
+        if not match:
+            out.append(line)
+            continue
+        prefix, key, value = match.groups()
+        seen.add(key)
+        bare = value.strip().strip('"\'')
+        if key in env:
+            value = env[key]
+        elif _SECRETISH.search(key) and _PLACEHOLDER.search(bare):
+            value = secrets.token_hex(24)
+            generated.append(key)
+        out.append(prefix + key + '=' + value)
+    extra = [key + '=' + value for key, value in env.items() if key not in seen and '\n' not in value]
+    if extra:
+        out += ['', '# Testumgebung der Prüfinstanz (KI-Entwicklung)'] + extra
+    with open(target, 'w', encoding='utf-8') as handle:
+        handle.write('\n'.join(out) + '\n')
+    exclude_locally(path, ['.env'])
+    return 'created:' + template, generated
+
+
+def _setup_fingerprint(runtime):
+    data = json.dumps([runtime.setup_command, runtime.setup_script, sorted(runtime.env.items())], sort_keys=True)
+    return hashlib.sha256(data.encode('utf-8')).hexdigest()
+
+
+def _setup_done(runtime):
+    try:
+        with open(os.path.join(runtime.path, SETUP_MARKER), encoding='utf-8') as handle:
+            return json.load(handle).get('fingerprint') == _setup_fingerprint(runtime)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _setup_commands(runtime):
+    commands = []
+    if runtime.setup_command:
+        commands.append(runtime.setup_command)
+    if runtime.setup_script:
+        ext, runner = SCRIPT_RUNNERS[runtime.setup_script['language']]
+        folder = os.path.join(runtime.path, SCRIPT_DIR)
+        os.makedirs(folder, exist_ok=True)
+        exclude_locally(runtime.path, [SCRIPT_DIR + '/'])
+        with open(os.path.join(folder, 'setup.' + ext), 'w', encoding='utf-8') as handle:
+            handle.write(runtime.setup_script['content'])
+        commands.append(runner + ' ' + SCRIPT_DIR + '/setup.' + ext)
+    return commands
+
+
+def _prepare(runtime, env, baseline):
+    """Runs setup command and seed script once per configuration. Returns False when the start must not continue."""
+    commands = _setup_commands(runtime) if runtime.setup_command or runtime.setup_script else []
+    if not commands:
+        return True
+    if not runtime.reset_setup and _setup_done(runtime):
+        with _lock:
+            runtime.setup_state = 'skipped'
+        runtime.log('Testdaten und Zugänge sind bereits vorbereitet (Konfiguration unverändert) – Vorbereitung übersprungen.', 'system')
+        return True
+    with _lock:
+        runtime.state, runtime.setup_state = 'preparing', 'running'
+    started = time.monotonic()
+    modified_before = _modified(runtime.path)
+    for command in commands:
+        code, _output = _run_step(runtime, command, env, 'setup', 'Vorbereitung')
+        if runtime.stopping:
+            return False
+        if code != 0:
+            with _lock:
+                runtime.state, runtime.setup_state, runtime.exit_code = 'failed', 'failed', code
+                runtime.setup_ms = int((time.monotonic() - started) * 1000)
+                runtime.error = 'Vorbereitung (Testdaten/Zugänge) fehlgeschlagen (Exit ' + str(code) + '): ' + command[:200]
+            _protect_generated(runtime, baseline)
+            return False
+    with _lock:
+        runtime.setup_state, runtime.setup_ms = 'done', int((time.monotonic() - started) * 1000)
+    try:
+        with open(os.path.join(runtime.path, SETUP_MARKER), 'w', encoding='utf-8') as handle:
+            json.dump({'fingerprint': _setup_fingerprint(runtime), 'at': _now()}, handle)
+    except OSError:
+        pass
+    changed = sorted(_modified(runtime.path) - modified_before)
+    if changed:
+        runtime.log('Achtung: Die Vorbereitung hat versionierte Dateien geändert (' + ', '.join(changed[:8])
+                    + ') – diese Änderungen würden mitcommittet. Testdaten besser in nicht versionierte Dateien schreiben.', 'system')
+    runtime.log('Vorbereitung abgeschlossen nach ' + '{:.1f}'.format(runtime.setup_ms / 1000.0) + ' s.', 'system')
+    return True
+
+
+def _protect_generated(runtime, baseline):
+    if baseline is None:
+        return
+    created = sorted(_untracked(runtime.path) - baseline)
+    count = exclude_locally(runtime.path, created)
+    if count:
+        runtime.log(str(count) + ' erzeugte Datei(en) der Prüfinstanz (z. B. ' + ', '.join(created[:3])
+                    + ') werden nicht committet.', 'system')
 
 
 def _reset_node_modules(runtime):
@@ -299,6 +531,9 @@ def _reset_node_modules(runtime):
 
 def _boot(runtime):
     env = isolated_env(runtime.port)
+    env.update(runtime.env)
+    git_repo = os.path.isdir(os.path.join(runtime.path, '.git'))
+    baseline = _untracked(runtime.path) if git_repo else None
     if runtime.install_command:
         code, output = _run_install(runtime, env)
         if code not in (0, -1) and not runtime.stopping and _BROKEN_NODE_MODULES.search(output) and _reset_node_modules(runtime) \
@@ -311,8 +546,21 @@ def _boot(runtime):
                 runtime.state, runtime.exit_code = 'failed', code
                 runtime.error = 'Installation fehlgeschlagen (Exit ' + str(code) + ').'
             return
-        with _lock:
-            runtime.state = 'starting'
+    try:
+        state, generated = prepare_env_file(runtime.path, runtime.env)
+    except OSError as exc:
+        state, generated = 'none', []
+        runtime.log('.env konnte nicht erzeugt werden: ' + str(exc), 'system')
+    runtime.env_file = state
+    if state.startswith('created:'):
+        runtime.log('.env aus ' + state.split(':', 1)[1] + ' erzeugt' + (' – Test-Secrets generiert für ' + ', '.join(generated) if generated else '')
+                    + ' (nur lokal, wird nicht committet).', 'system')
+    if runtime.env:
+        runtime.log('Testumgebung: ' + ', '.join(sorted(runtime.env)) + '.', 'system')
+    if not _prepare(runtime, env, baseline):
+        return
+    with _lock:
+        runtime.state = 'starting'
     runtime.log('$ ' + runtime.start_command + '   (PORT=' + str(runtime.port) + ')', 'system')
     process = _spawn(runtime, runtime.start_command, env)
     if not process:
@@ -327,6 +575,7 @@ def _boot(runtime):
             with _lock:
                 runtime.state, runtime.exit_code = 'failed', process.returncode
                 runtime.error = 'Der Server hat sich beendet (Exit ' + str(process.returncode) + '), bevor er erreichbar war.'
+            _protect_generated(runtime, baseline)
             return
         # A server that already accepts connections gets extra time for its first (possibly slow) answer.
         limit = deadline + (PROBE_TIMEOUT_SECONDS if runtime.port_open else 0)
@@ -353,8 +602,10 @@ def _boot(runtime):
             runtime.ready_status, runtime.ready_ms = status, int((time.monotonic() - booted) * 1000)
         runtime.log('Erreichbar auf Port ' + str(runtime.port) + ' (HTTP ' + str(status) + ' auf ' + runtime.ready_path
                     + ' nach ' + '{:.1f}'.format(runtime.ready_ms / 1000.0) + ' s).', 'system')
+        _protect_generated(runtime, baseline)
         threading.Thread(target=_watch_exit, args=(runtime,), daemon=True).start()
         return
+    _protect_generated(runtime, baseline)
     if not runtime.stopping:
         _kill(process)
         with _lock:
@@ -379,9 +630,15 @@ def _watch_exit(runtime):
         _kill(process, grace=2)
 
 
-def start(session_id, path, start_command, install_command='', ready_path='/'):
+def start(session_id, path, start_command, install_command='', ready_path='/', setup_command='', env=None, setup_script=None,
+          reset_setup=False):
     start_command = str(start_command or '').strip()
     install_command = str(install_command or '').strip()
+    setup_command = str(setup_command or '').strip()
+    if len(setup_command) > 4000:
+        raise RuntimeError_('Vorbereitungsbefehl ist zu lang.')
+    env = normalize_env(env)
+    setup_script = normalize_script(setup_script)
     ready_path = str(ready_path or '/').strip() or '/'
     if not start_command or len(start_command) > 2000 or len(install_command) > 2000:
         raise RuntimeError_('Startbefehl fehlt oder ist zu lang.')
@@ -391,10 +648,11 @@ def start(session_id, path, start_command, install_command='', ready_path='/'):
         raise RuntimeError_('Arbeitskopie nicht gefunden.', status=404)
     stop(session_id)
     with _lock:
-        active = [item for item in _runtimes.values() if item.state in ('installing', 'starting', 'running')]
+        active = [item for item in _runtimes.values() if item.state in ('installing', 'preparing', 'starting', 'running')]
         if len(active) >= MAX_RUNTIMES:
             raise RuntimeError_('Es laufen bereits ' + str(MAX_RUNTIMES) + ' Prüfserver. Bitte einen davon stoppen.', status=409)
-        runtime = _Runtime(session_id, path, start_command, install_command, ready_path)
+        runtime = _Runtime(session_id, path, start_command, install_command, ready_path, setup_command, env, setup_script,
+                           bool(reset_setup))
         _runtimes[session_id] = runtime
     threading.Thread(target=_boot, args=(runtime,), daemon=True).start()
     return runtime.snapshot()

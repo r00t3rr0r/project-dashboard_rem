@@ -770,6 +770,15 @@ def start(session_id, base_url, path='/', viewport='desktop'):
     target = resolve_url(base_url, path)
     with _lock:
         current = _sessions.get(session_id)
+        stale = current and current.state in ('starting', 'running') and current.base_url != base_url
+    if stale:
+        # The test server was restarted on a new port: the old browser would keep talking to the dead one.
+        current.stop_requested = True
+        deadline = time.monotonic() + 15
+        while current.state in ('starting', 'running') and time.monotonic() < deadline:
+            time.sleep(0.1)
+    with _lock:
+        current = _sessions.get(session_id)
         if current and current.state in ('starting', 'running'):
             current.commands.put(_Command('goto', {'target': target[len(base_url):] or '/'}, wait=False))
             return current.snapshot(-1, 0, 0)
@@ -789,7 +798,7 @@ def run_scenario(session_id, base_url, steps, slow_mo=350, name=''):
         raise LiveError(str(exc))
     with _lock:
         live = _sessions.get(session_id)
-        running = live and live.state in ('starting', 'running')
+        running = live and live.state in ('starting', 'running') and live.base_url == base_url
     if not running:
         start(session_id, base_url, '/')
         with _lock:

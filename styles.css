@@ -8542,7 +8542,7 @@ code.ds-feed-target { font-family: 'JetBrains Mono', ui-monospace, monospace; fo
 .ds-verify-grid > .ds-card { margin: 12px 0 0; }
 .ds-runtime-state { margin-left: auto; padding: 2px 9px; border-radius: 99px; font-size: 11.5px; font-weight: 600; background: var(--progress-bg); color: var(--text-secondary); }
 .ds-runtime-state.is-running { background: color-mix(in srgb, var(--accent-green) 20%, transparent); color: var(--accent-green); }
-.ds-runtime-state.is-starting, .ds-runtime-state.is-installing { background: color-mix(in srgb, var(--accent-blue) 20%, transparent); color: var(--accent-blue); }
+.ds-runtime-state.is-starting, .ds-runtime-state.is-installing, .ds-runtime-state.is-preparing { background: color-mix(in srgb, var(--accent-blue) 20%, transparent); color: var(--accent-blue); }
 .ds-runtime-state.is-failed { background: color-mix(in srgb, var(--accent-red) 20%, transparent); color: var(--accent-red); }
 .ds-runtime-log { max-height: 300px; white-space: pre-wrap; }
 .ds-live-badge { margin-left: auto; display: inline-flex; align-items: center; gap: 3px; padding: 1px 8px; border-radius: 99px; background: color-mix(in srgb, var(--accent-red) 20%, transparent); color: var(--accent-red); font-size: 11px; font-weight: 700; }
@@ -8862,3 +8862,31 @@ body.dl-resizing .dl-screen, body.dl-resizing .ds-main, body.dl-resizing .ds-sid
 .ds-test-main code { overflow: hidden; text-overflow: ellipsis; }
 .ds-side-sec .ds-test-detail { grid-template-columns: 1fr; padding-left: 8px; }
 @media (prefers-reduced-motion: reduce) { .dl-loadbar, .dl-state .material-symbols-rounded, .dl-spin { animation: none; } }
+
+/* KI-Entwicklung › Prüfung: Testzugänge & Testdaten der Prüfinstanz */
+.ds-testenv h4 .ds-round-state { margin-left: 4px; }
+.ds-accounts { width: 100%; border-collapse: collapse; margin: 6px 0 8px; font-size: 12.5px; }
+.ds-accounts th { text-align: left; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--text-muted); padding: 4px 8px; border-bottom: 1px solid var(--border-color); }
+.ds-accounts td { padding: 6px 8px; border-bottom: 1px solid var(--border-color); vertical-align: middle; }
+.ds-accounts td small { display: block; color: var(--text-muted); font-size: 11px; }
+.ds-accounts code, .ds-live-account code { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; padding: 1px 6px; border-radius: 5px; background: var(--bg-primary); border: 1px solid var(--border-color); }
+.ds-copy.ds-icon-btn { width: 24px; height: 24px; margin-left: 2px; vertical-align: middle; }
+.ds-copy .material-symbols-rounded { font-size: 15px !important; }
+.ds-link-btn { display: inline-flex; align-items: center; gap: 3px; padding: 0; border: 0; background: transparent; color: var(--accent-blue); font: inherit; font-size: 12px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.ds-link-btn .material-symbols-rounded { font-size: 15px !important; }
+.ds-empty-note { display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12.5px; }
+.ds-testdata { display: flex; gap: 6px; align-items: flex-start; padding: 7px 10px; border-radius: 8px; background: color-mix(in srgb, var(--accent-cyan) 8%, transparent); border: 1px solid color-mix(in srgb, var(--accent-cyan) 25%, transparent); font-size: 12.5px; }
+.ds-testdata > .material-symbols-rounded { color: var(--accent-cyan); }
+.ds-testenv-items { list-style: none; padding: 0 !important; margin: 8px 0 !important; display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-secondary); }
+.ds-testenv-items li { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.ds-testenv-items code { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; overflow-wrap: anywhere; }
+.ds-testenv-items .material-symbols-rounded { font-size: 16px !important; color: var(--text-muted); }
+.ds-testenv details > summary em { font-style: normal; color: var(--accent-yellow); font-size: 11.5px; }
+.ds-field-row-script { grid-template-columns: minmax(0, 1fr) minmax(110px, 140px); align-items: start; }
+.ds-live-accounts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 0 10px; padding: 7px 10px; border-radius: 8px; border: 1px dashed var(--border-color); font-size: 12px; color: var(--text-secondary); }
+.ds-live-accounts > .material-symbols-rounded { color: var(--accent-yellow); font-size: 16px !important; }
+.ds-live-account { display: inline-flex; align-items: center; gap: 4px; }
+.ds-live-account strong { color: var(--text-primary); font-weight: 600; margin-right: 2px; }
+.ds-accounts td > code, .ds-live-account > code, .ds-copy.ds-icon-btn { vertical-align: middle; }
+.ds-accounts td { white-space: nowrap; }
+.ds-accounts td:first-child { white-space: normal; }

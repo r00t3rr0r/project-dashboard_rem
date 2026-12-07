@@ -385,9 +385,25 @@ async function saveSession(session,manual){
 
 /* ---------- logging ---------- */
 
+// Test passwords of the instance stay out of the protocol (it is saved and can end up in the development log).
+function maskTestPasswords(session,text){
+  var te=session.verification&&session.verification.testEnv;
+  var secrets=te?(te.accounts||[]).map(function(item){return item.password;}).filter(function(value){return value&&value.length>=4;}):[];
+  return secrets.reduce(function(result,secret){return result.split(secret).join('••••••');},text);
+}
+
+// Entries written before the passwords were known (e.g. the raw AI answer that proposed them).
+function remaskLog(session){
+  session.log.forEach(function(entry){
+    entry.msg=maskTestPasswords(session,entry.msg);
+    if(entry.detail)entry.detail=maskTestPasswords(session,entry.detail);
+  });
+  if(session.live&&session.live.text)session.live.text=maskTestPasswords(session,session.live.text);
+}
+
 function log(session,level,phase,message,detail){
-  var entry={t:Date.now(),level:LEVEL_META[level]?level:'info',phase:String(phase||''),msg:String(message||'')};
-  if(detail!==undefined&&detail!==null&&String(detail)!=='')entry.detail=clip(typeof detail==='string'?detail:JSON.stringify(detail,null,2),20000);
+  var entry={t:Date.now(),level:LEVEL_META[level]?level:'info',phase:String(phase||''),msg:maskTestPasswords(session,String(message||''))};
+  if(detail!==undefined&&detail!==null&&String(detail)!=='')entry.detail=maskTestPasswords(session,clip(typeof detail==='string'?detail:JSON.stringify(detail,null,2),20000));
   session.log.push(entry);
   if(session.log.length>LOG_LIMIT)session.log.splice(0,session.log.length-LOG_LIMIT);
   appendLogEntry(session,entry);
@@ -2822,7 +2838,11 @@ var MANIFEST_FILES=['package.json','requirements.txt','pyproject.toml','Pipfile'
 function ensureVerification(session){
   var v=session.verification;
   if(!v||typeof v!=='object')v=session.verification={};
-  v.runtime=Object.assign({installCommand:'',startCommand:'',readyPath:'/'},v.runtime||{});
+  v.runtime=Object.assign({installCommand:'',startCommand:'',readyPath:'/',setupCommand:'',env:'',setupScript:null},v.runtime||{});
+  // Filled in place: callers keep references to the object across awaits.
+  if(!v.testEnv||typeof v.testEnv!=='object')v.testEnv={};
+  var envDefaults={accounts:[],afterStart:[],testData:'',analyzedAt:'',source:'',edited:false,resetNext:false};
+  Object.keys(envDefaults).forEach(function(key){if(v.testEnv[key]===undefined)v.testEnv[key]=envDefaults[key];});
   v.options=Object.assign({api:true,browser:true,autoRecheck:true,slowMo:350},v.options||{});
   if(typeof v.focus!=='string')v.focus='';
   if(!Array.isArray(v.rounds))v.rounds=[];
@@ -3188,6 +3208,162 @@ function adoptRuntime(session,runtime,source){
   return true;
 }
 
+/* ---------- test environment of the isolated instance (test data, logins) ---------- */
+
+var TESTENV_FILE_RE=/(?:^|\/)(?:\.env\.(?:example|sample|template|dist|defaults)|example\.env|docker-compose\.ya?ml|schema\.prisma|alembic\.ini|knexfile\.[jt]s|ormconfig\.[jt]s(?:on)?|README(?:\.md)?|INSTALL(?:\.md)?|SETUP(?:\.md)?)$|(?:^|\/)(?:seeds?|seeders|fixtures|migrations?)\/|(?:^|\/)[^/]*(?:seed|fixture|bootstrap|create[_-]?(?:admin|user|superuser))[^/]*\.(?:py|js|ts|mjs|cjs|sh|sql|json|ya?ml)$/i;
+var TESTENV_TERMS=['login','password','passwort','passwordHash','admin','seed','createUser','create_user','register','DATABASE_URL','SECRET_KEY'];
+var SCRIPT_LANGUAGES={python:'Python',node:'Node.js',bash:'Bash'};
+
+function envLines(value){
+  if(value&&typeof value==='object')return Object.keys(value).map(function(key){return key+'='+String(value[key]==null?'':value[key]);}).join('\n');
+  return String(value||'').trim();
+}
+function envObject(text){
+  var result={};
+  String(text||'').split('\n').forEach(function(line){
+    var match=line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/);
+    if(match)result[match[1]]=match[2].trim().replace(/^(['"])(.*)\1$/,'$2');
+  });
+  return result;
+}
+
+function normalizeAccounts(list){
+  return (Array.isArray(list)?list:[]).slice(0,10).map(function(item){
+    item=item&&typeof item==='object'?item:{};
+    return {role:String(item.role||item.name||'Testnutzer').slice(0,60),username:String(item.username||item.login||item.email||item.user||'').slice(0,200),
+      password:String(item.password||item.pass||'').slice(0,200),loginPath:String(item.loginPath||item.path||'').slice(0,300),note:String(item.note||item.notes||'').slice(0,300)};
+  }).filter(function(item){return item.username||item.password;});
+}
+
+function normalizeAfterStart(list){
+  return (Array.isArray(list)?list:[]).slice(0,10).map(function(item){
+    item=item&&typeof item==='object'?item:{};
+    var path=String(item.path||'').trim();
+    return {name:String(item.name||item.description||'').slice(0,160),method:String(item.method||'POST').toUpperCase().slice(0,7),
+      path:path.charAt(0)==='/'?path.slice(0,500):'',body:item.body===undefined?null:item.body,headers:item.headers&&typeof item.headers==='object'?item.headers:{}};
+  }).filter(function(item){return item.path&&['GET','POST','PUT','PATCH','DELETE'].indexOf(item.method)!==-1;});
+}
+
+function normalizeTestEnv(raw){
+  raw=raw&&typeof raw==='object'?raw:{};
+  var script=raw.setupScript&&typeof raw.setupScript==='object'&&String(raw.setupScript.content||'').trim()
+    ?{language:SCRIPT_LANGUAGES[raw.setupScript.language]?raw.setupScript.language:'python',content:String(raw.setupScript.content).slice(0,40000)}:null;
+  var env=envObject(envLines(raw.env));
+  Object.keys(env).forEach(function(key){if(/^(?:PORT|HOST|HOSTNAME|BIND|PATH|HOME)$/i.test(key))delete env[key];});
+  return {setupCommand:String(raw.setupCommand||'').trim().slice(0,2000),env:envLines(env),setupScript:script,
+    accounts:normalizeAccounts(raw.accounts||raw.logins||raw.users),afterStart:normalizeAfterStart(raw.afterStart||raw.requests),
+    testData:String(raw.testData||raw.summary||'').trim().slice(0,1200)};
+}
+
+// Fallback without AI: the project's own migration/seed mechanisms derived from the files.
+function guessTestEnv(session){
+  var tree=session.analysis&&session.analysis.tree||[];
+  function has(name){return tree.indexOf(name)!==-1;}
+  var facts=session.verification&&session.verification.projectFacts||{},scripts=facts.scripts||[];
+  var commands=[];
+  if(has('prisma/schema.prisma'))commands.push('npx prisma migrate deploy || npx prisma db push','npx prisma db seed');
+  ['migrate','db:migrate','migration:run','seed','db:seed'].forEach(function(name){
+    if(scripts.indexOf(name)!==-1&&!commands.some(function(command){return /prisma/.test(command)&&/seed|migrat/.test(name);}))commands.push('npm run '+name);
+  });
+  if(has('manage.py'))commands.push('python3 manage.py migrate --noinput');
+  if(has('alembic.ini'))commands.push('alembic upgrade head');
+  return normalizeTestEnv({setupCommand:commands.join(' && '),testData:commands.length?'Aus dem Dateibaum abgeleitet: Migrationen/Seeds des Projekts.':''});
+}
+
+function buildTestEnvPrompt(session,filesText,snippetsText){
+  var v=session.verification;
+  return [
+    'Du richtest eine isolierte Prüfinstanz einer Webanwendung so ein, dass sie vollständig benutzbar ist: Datenbank/Schema, Testdaten und Test-Logins.',
+    'Die Instanz läuft aus einer Arbeitskopie des Repositorys auf 127.0.0.1:$PORT, ohne die Secrets und Daten des Produktivsystems. Eine fehlende .env wird automatisch aus .env.example erzeugt (Platzhalter-Secrets erhalten Zufallswerte).',
+    '','## Auftrag der Entwicklung',clip(session.request,1200),
+    '','## Start der Instanz','Installation: '+(v.runtime.installCommand||'keine')+'\nStart: '+(v.runtime.startCommand||'noch offen'),
+    '','## Dateibaum (Auszug)',treeForPrompt(session.analysis.tree||[],2500),
+    filesText?'\n## Konfiguration, Seeds, Migrationen, README\n'+filesText:'',
+    snippetsText?'\n## Code zu Anmeldung, Benutzern und Daten\n'+snippetsText:'',
+    '','## Aufgabe','Antworte ausschließlich mit genau einem JSON-Objekt:',
+    '{"setupCommand":"","env":{},"setupScript":null,"accounts":[{"role":"","username":"","password":"","loginPath":"","note":""}],"afterStart":[],"testData":"","reason":""}',
+    'Felder:',
+    '- setupCommand: Shell-Befehl, der VOR dem Start Schema/Migrationen und Testdaten mit den Mitteln des Projekts anlegt (z. B. "npm run migrate && npm run seed", "python3 manage.py migrate --noinput && python3 manage.py loaddata demo"). Leer, wenn nichts nötig ist.',
+    '- env: Testwerte für Umgebungsvariablen, die die Anwendung zum Laufen braucht (Objekt KEY → Wert), z. B. eine lokale SQLite-Datenbank im Projektordner, Test-Admin-Daten für Seeds, deaktivierter Mailversand. Keine echten Secrets, keine externen Dienste; PORT/HOST nicht setzen.',
+    '- setupScript: nur wenn das Projekt keinen eigenen Seed-Mechanismus hat: {"language":"python|node|bash","content":"…"} – ein Skript, das im Projektwurzelverzeichnis läuft und Test-Logins und Testdaten genau so anlegt, wie die Anwendung sie speichert (gleiches Format, gleiches Passwort-Hashing wie im gezeigten Code). Es muss wiederholbar sein (vorhandene Einträge aktualisieren statt doppelt anlegen) und darf nur Dateien/Datenbanken im Projektordner ändern, die nicht versioniert sind.',
+    '- accounts: alle Test-Logins, die danach existieren (je Rolle, z. B. Admin und normaler Nutzer), mit Benutzername/E-Mail, Passwort und Login-Pfad. Verwende sprechende Testwerte (z. B. admin@pruef.local / Pruef-Admin-2026!). Gibt die Anwendung feste Standard-Zugänge vor, nenne diese.',
+    '- afterStart: optionale HTTP-Anfragen nach dem Start, falls Nutzer nur per API angelegt werden können (z. B. {"name":"Admin registrieren","method":"POST","path":"/api/register","body":{…}}); wiederholbar, Fehler wegen bereits vorhandener Daten sind in Ordnung.',
+    '- testData: 1–3 Sätze auf Deutsch, welche Testdaten angelegt werden und wie man die Funktion damit ausprobiert.',
+    '- Braucht die Anwendung weder Anmeldung noch Daten, gib leere Werte zurück und erkläre das in testData.'
+  ].filter(function(line){return line!=='';}).join('\n');
+}
+
+// Determines what the instance needs to be usable (schema, test data, logins) once per session or on request.
+async function ensureTestEnvironment(session,force){
+  var v=ensureVerification(session),te=v.testEnv;
+  if(te.analyzedAt&&!force)return te;
+  if(te.edited&&!force){te.analyzedAt=te.analyzedAt||nowIso();return te;}
+  var tree=session.analysis&&session.analysis.tree||[];
+  var files=tree.filter(function(path){return TESTENV_FILE_RE.test(path)&&!/node_modules\//.test(path);})
+    .sort(function(a,b){return (/README/i.test(a)?1:0)-(/README/i.test(b)?1:0);}).slice(0,10);
+  var budget=Math.floor((Number(session.settings.contextChars)||60000)*0.2);
+  var filesText='',snippetsText='',proposal=null;
+  try{
+    filesText=files.length?await readFilesBlock(session,files,budget):'';
+    try{snippetsText=snippetsBlock(((await api('POST','/api/dev/search',{sessionId:session.id,terms:TESTENV_TERMS,maxBytes:14000})).snippets||[]).slice(0,10));}
+    catch(searchError){if(isAbort(searchError))throw searchError;}
+    var answer=await aiJson(session,'Testumgebung',buildTestEnvPrompt(session,filesText,snippetsText),{maxTokens:4000});
+    proposal=normalizeTestEnv(answer.data);
+    te.source='KI';
+  }catch(error){
+    if(isAbort(error))throw error;
+    log(session,'warn','Testumgebung','KI-Vorschlag nicht verfügbar ('+clip(error.message,200)+') – Migrationen/Seeds werden aus dem Dateibaum abgeleitet.');
+    proposal=guessTestEnv(session);
+    te.source='Dateibaum';
+  }
+  applyTestEnv(session,proposal);
+  return te;
+}
+
+function applyTestEnv(session,proposal){
+  var v=session.verification,te=v.testEnv;
+  v.runtime.setupCommand=proposal.setupCommand;
+  v.runtime.env=proposal.env;
+  v.runtime.setupScript=proposal.setupScript;
+  te.accounts=proposal.accounts;te.afterStart=proposal.afterStart;te.testData=proposal.testData;
+  te.analyzedAt=nowIso();te.edited=false;
+  remaskLog(session);
+  log(session,'info','Testumgebung','Ermittelt ('+te.source+'): '
+    +(proposal.setupCommand?'Vorbereitung „'+clip(proposal.setupCommand,140)+'“':'keine Vorbereitung')
+    +(proposal.setupScript?', Testdaten-Skript ('+SCRIPT_LANGUAGES[proposal.setupScript.language]+')':'')
+    +(proposal.env?', '+Object.keys(envObject(proposal.env)).length+' Testvariable(n)':'')
+    +', '+proposal.accounts.length+' Testzugang/-zugänge'+(proposal.accounts.length?' ('+proposal.accounts.map(function(item){return item.role+': '+item.username;}).join(', ')+')':'')
+    +(proposal.afterStart.length?', '+proposal.afterStart.length+' Anfrage(n) nach dem Start':'')+'.',
+    proposal.testData||undefined);
+  scheduleSave(session);
+}
+
+// Requests that create users/data through the running app; each new server process gets them once.
+async function runAfterStart(session,runtime){
+  var te=session.verification.testEnv;
+  if(!te.afterStart.length||te.afterStartPort===runtime.port)return;
+  te.afterStartPort=runtime.port;
+  for(var index=0;index<te.afterStart.length;index++){
+    checkAbort(session);
+    var item=te.afterStart[index],response;
+    try{response=await api('POST','/api/dev/runtime/request',{sessionId:session.id,method:item.method,path:item.path,headers:item.headers,body:item.body});}
+    catch(error){if(isAbort(error))throw error;response={status:0,error:error.message};}
+    var ok=response.status>=200&&response.status<400;
+    log(session,ok?'success':'warn','Testumgebung',(item.name||'Anfrage')+': '+item.method+' '+item.path+' → HTTP '+(response.status||'–')
+      +(ok?'':' (bei bereits vorhandenen Daten erwartet)'),clip(response.body||response.error||'',1500));
+  }
+}
+
+// Test logins and data for prompts, so tests and scenarios can sign in like a user.
+function accessText(session){
+  var te=session.verification&&session.verification.testEnv;
+  if(!te||!te.accounts.length&&!te.testData)return '';
+  return '\n## Testzugänge und Testdaten der Prüfinstanz\n'
+    +te.accounts.map(function(item){return '- '+item.role+': Benutzer „'+item.username+'“, Passwort „'+item.password+'“'+(item.loginPath?', Login unter '+item.loginPath:'')+(item.note?' ('+item.note+')':'');}).join('\n')
+    +(te.testData?'\n'+te.testData:'')
+    +(te.accounts.length?'\nBraucht eine Funktion eine Anmeldung, melde dich zuerst mit einem passenden Testzugang an (im Browser-Szenario per fill/click auf dem Login-Formular, in HTTP-Tests über den Login-Endpunkt).':'');
+}
+
 var BROWSER_RULES='- browser.name: kurzer deutscher Name dessen, was geprüft wird (z. B. „Dunkelmodus umschalten“) – keine Rolle wie „QA-Ingenieur“. Jeder Schritt erhält eine "description": ein kurzer deutscher Satz, was der Schritt tut oder prüft.\n- browser: 3 bis 12 Schritte. Beginne mit goto auf die Seite, auf der die Änderung sichtbar ist (relativer Pfad). Bediene genau die umgesetzte Funktion (click, fill, press, select, check) und prüfe danach ihr Ergebnis mit expectText, expectVisible, expectHidden oder expectUrl – mindestens eine Prüfung je sichtbarer Änderung. Schritt-Felder: action, selector, value, text, path, key, ms, description. Aktionen: goto, click, fill, press, select, check, waitFor, expectText, expectVisible, expectHidden, expectUrl, wait. Selektoren in Playwright-Syntax (CSS, text=…, role=button[name="…"]) und nur mit IDs, Klassen und Texten, die im gezeigten Code vorkommen.';
 
 function buildBrowserScenarioPrompt(session,codeText){
@@ -3196,6 +3372,7 @@ function buildBrowserScenarioPrompt(session,codeText){
     '','## Auftrag',session.request,'','## Umsetzung',implementationDetails(session,Math.floor((Number(session.settings.contextChars)||60000)*0.2)),
     '','## Dateibaum (Auszug)',treeForPrompt(session.analysis.tree||[],2000),
     '','## Geänderter Code',codeText||'Nicht verfügbar.',
+    accessText(session),
     '','Antworte ausschließlich mit genau einem JSON-Objekt: {"name":"<was geprüft wird>","steps":[{"action":"goto","path":"/","description":"<was der Schritt tut>"}]}',
     BROWSER_RULES
   ].filter(function(line){return line!=='';}).join('\n');
@@ -3293,6 +3470,7 @@ function buildTestPlanPrompt(session,codeText,manifestText){
     '','## Dateibaum (Auszug)',treeForPrompt(session.analysis.tree||[],3000),
     manifestText?'\n## Projekt- und Startdateien\n'+manifestText:'',
     '','## Geänderter Code',codeText||'Nicht verfügbar.',
+    accessText(session),
     '','## Aufgabe','Antworte ausschließlich mit genau einem JSON-Objekt:',
     '{"runtime":{"installCommand":"","startCommand":"","readyPath":"/"},"apiTests":[{"name":"","method":"GET","path":"","headers":{},"body":null,"expect":{"status":200,"bodyContains":[],"bodyNotContains":[],"json":{}}}],"browser":{"name":"<was geprüft wird>","steps":[{"action":"goto","path":"/","description":"<was der Schritt tut>"}]}}',
     'Felder: expect.status = erwarteter HTTP-Status (Zahl oder Liste); bodyContains/bodyNotContains = Textstücke, die in der Antwort (nicht) vorkommen müssen; json = Objekt aus Pfad in der JSON-Antwort (z. B. result oder data.items[0].id) und erwartetem Wert. Fülle alle Werte passend zum Projekt; nichts aus diesem Muster wörtlich übernehmen.',
@@ -3368,6 +3546,7 @@ function buildCopilotVerifyPrompt(session,round,runtime){
     '','## Geänderte Dateien',changedFiles(session).join(', ')||'–',
     '','## Laufende Anwendung','Das gesamte Projekt läuft isoliert unter '+url+' (Start: '+v.runtime.startCommand+'; bereit unter '+(v.runtime.readyPath||'/')
       +'). Nutze diesen Server für HTTP- und Browser-Prüfungen; starte oder beende ihn nicht.',
+    accessText(session),
     v.focus.trim()?'\n## Prüfauftrag des Nutzers (besonders prüfen)\n'+v.focus.trim():'',
     previousRoundsSummary(session)?'\n## Bisherige Prüfrunden\n'+previousRoundsSummary(session):'',
     '','## Ergebnisse der automatischen Prüfung',roundResultsText(session,round),
@@ -3483,6 +3662,7 @@ function sleep(ms){return new Promise(function(resolve){setTimeout(resolve,ms);}
 
 function runtimeStateOf(state){
   return {state:state.state,phase:state.phase||state.state,port:state.port,error:state.error||'',exitCode:state.exitCode,
+    setupState:state.setupState||'',setupMs:state.setupMs===undefined?null:state.setupMs,envFile:state.envFile||'',
     readyStatus:state.readyStatus===undefined?null:state.readyStatus,readyMs:state.readyMs===undefined?null:state.readyMs,readyPath:state.readyPath||''};
 }
 
@@ -3528,7 +3708,8 @@ async function refreshRuntime(session){
 // The running server may only be reused when it runs the current code with the current start configuration.
 function runtimeSignature(session,runtime){
   var commits=session.execution&&session.execution.commits||[];
-  return JSON.stringify([runtime.installCommand||'',runtime.startCommand||'',runtime.readyPath||'/',commits.length,commits.length?commits[commits.length-1].sha:'']);
+  return JSON.stringify([runtime.installCommand||'',runtime.startCommand||'',runtime.readyPath||'/',runtime.setupCommand||'',runtime.env||'',
+    runtime.setupScript||null,commits.length,commits.length?commits[commits.length-1].sha:'']);
 }
 
 // Reads start-relevant files (manifests and server entry points) and the facts used to start the whole project.
@@ -3544,7 +3725,8 @@ async function readProjectSetup(session){
 async function ensureRuntime(session,manifestText){
   var v=ensureVerification(session);
   if(v.runtimeState&&v.runtimeState.state==='running'){
-    if(v.runtimeSignature&&v.runtimeSignature===runtimeSignature(session,sanitizeRuntime(session,v.runtime).runtime)){
+    if(v.testEnv.resetNext)log(session,'info','Prüfserver','Testdaten werden neu angelegt – der Prüfserver startet neu.');
+    else if(v.runtimeSignature&&v.runtimeSignature===runtimeSignature(session,sanitizeRuntime(session,v.runtime).runtime)){
       var state=await pollRuntime(session);
       if(state.state==='running'){log(session,'info','Prüfserver','Läuft bereits mit dem aktuellen Stand auf 127.0.0.1:'+state.port+' – wird weiterverwendet.');return state;}
     }else log(session,'info','Prüfserver','Code oder Startkonfiguration haben sich seit dem Start geändert – der Prüfserver startet neu.');
@@ -3555,13 +3737,17 @@ async function ensureRuntime(session,manifestText){
 async function startRuntime(session){
   var v=ensureVerification(session);
   var checked=sanitizeRuntime(session,v.runtime);
-  if(JSON.stringify(checked.runtime)!==JSON.stringify(Object.assign({installCommand:'',startCommand:'',readyPath:'/'},v.runtime))){
+  if(JSON.stringify(checked.runtime)!==JSON.stringify(Object.assign({installCommand:'',startCommand:'',readyPath:'/',setupCommand:'',env:'',setupScript:null},v.runtime))){
     if(!adoptRuntime(session,checked.runtime,'Startkonfiguration geprüft'))throw new Error('Kein gültiger Startbefehl für den Prüfserver. Bitte im Bereich „Isolierter Prüfserver“ eintragen.');
   }
   if(!v.runtime.startCommand.trim())throw new Error('Kein Startbefehl für den Prüfserver angegeben.');
   log(session,'info','Prüfserver','Starte das gesamte Projekt isoliert: '+(v.runtime.installCommand?v.runtime.installCommand+' && ':'')+v.runtime.startCommand);
   v.runtimeLogs=[];v.runtimeLogSeq=0;v.runtimeSignature='';
-  await api('POST','/api/dev/runtime/start',{sessionId:session.id,installCommand:v.runtime.installCommand,startCommand:v.runtime.startCommand,readyPath:v.runtime.readyPath});
+  var reset=!!v.testEnv.resetNext;
+  await api('POST','/api/dev/runtime/start',{sessionId:session.id,installCommand:v.runtime.installCommand,startCommand:v.runtime.startCommand,readyPath:v.runtime.readyPath,
+    setupCommand:v.runtime.setupCommand||'',env:envObject(v.runtime.env),setupScript:v.runtime.setupScript||null,resetSetup:reset});
+  v.testEnv.resetNext=false;
+  if(reset)v.testEnv.afterStartPort=null;
   var state=await pollRuntime(session,function(item){return item.state==='running'||item.state==='failed'||item.state==='stopped';});
   if(state.state!=='running'){
     var tail=(v.runtimeLogs||[]).slice(-6).map(function(entry){return entry.text;}).join(' | ');
@@ -3569,6 +3755,7 @@ async function startRuntime(session){
   }
   v.runtimeSignature=runtimeSignature(session,v.runtime);
   log(session,'success','Prüfserver','Läuft isoliert auf 127.0.0.1:'+state.port+'.');
+  await runAfterStart(session,state);
   return state;
 }
 
@@ -3705,6 +3892,9 @@ async function runVerificationRound(session){
     var budget=Math.floor((Number(session.settings.contextChars)||60000)*0.25);
     var codeText=await readFilesBlock(session,changedFiles(session),budget);
     var manifestText=await readProjectSetup(session);
+    setVerifyPhase(session,round,'plan','active','Testdaten und Zugänge ermitteln …');
+    await ensureTestEnvironment(session);
+    setVerifyPhase(session,round,'plan','active','KI erstellt den Prüfplan …');
     var testPlan;
     try{
       var plan=await aiJson(session,'Prüfplan',buildTestPlanPrompt(session,codeText,manifestText),{maxTokens:5000,salvage:function(data){
@@ -3748,7 +3938,9 @@ async function runVerificationRound(session){
       JSON.stringify({tests:round.tests,browser:round.browser},null,2));
     setVerifyPhase(session,round,'plan','done',round.tests.length+' Tests'+(round.browser?' + Browser-Szenario':''));
 
-    setVerifyPhase(session,round,'runtime','active',v.runtime.startCommand);
+    setVerifyPhase(session,round,'runtime','active','Testdaten und Zugänge ermitteln …');
+    await ensureTestEnvironment(session);
+    setVerifyPhase(session,round,'runtime','active',(v.runtime.setupCommand||v.runtime.setupScript?'Vorbereitung + ':'')+v.runtime.startCommand);
     var runtime=await ensureRuntime(session,manifestText);
     runtimeReady=true;
     setVerifyPhase(session,round,'runtime','done','127.0.0.1:'+runtime.port);
@@ -5284,6 +5476,7 @@ var LIVE_READY_WAIT_MS=100000;
 
 var LIVE_CHECK_STEPS=[
   {id:'config',icon:'tune',title:'Startkonfiguration'},
+  {id:'data',icon:'badge',title:'Testdaten & Zugänge'},
   {id:'server',icon:'dns',title:'Prüfserver gestartet'},
   {id:'respond',icon:'sync_alt',title:'Prüfserver antwortet'},
   {id:'browser',icon:'travel_explore',title:'Live-Browser verbunden'},
@@ -5303,7 +5496,20 @@ function liveCheckSteps(input){
   else if(runtime.startCommand)result.config=['ok',clip(runtime.startCommand,90)];
   else result.config=['pending','Noch kein Startbefehl – wird beim Start ermittelt.'];
 
+  var te=input.testEnv||{accounts:[]},accounts=(te.accounts||[]).length,accountText=accounts?' · '+accounts+' Testzugang'+(accounts===1?'':'/-zugänge'):'';
+  var setupNeeded=!!(runtime.setupCommand||runtime.setupScript);
+  if(check.step==='data')result.data=['active','KI ermittelt Schema, Testdaten und Test-Logins …'];
+  else if(phase==='preparing')result.data=['active','Testdaten und Zugänge werden angelegt'+(runtime.setupCommand?': '+clip(runtime.setupCommand,60):'')+' …'];
+  else if(rt.setupState==='failed')result.data=['error',rt.error||'Vorbereitung fehlgeschlagen.'];
+  else if(rt.setupState==='done')result.data=['ok','Angelegt'+(rt.setupMs!==null&&rt.setupMs!==undefined?' in '+seconds(rt.setupMs):'')+accountText];
+  else if(rt.setupState==='skipped')result.data=['ok','Bereits vorbereitet (unverändert)'+accountText];
+  else if(phase==='installing'&&setupNeeded)result.data=['pending','Wartet auf die Installation …'];
+  else if(te.analyzedAt||accounts)result.data=[setupNeeded&&phase!=='running'&&phase!=='responding'?'pending':'ok',
+    (setupNeeded?'Vorbereitung konfiguriert':'Keine Vorbereitung nötig')+accountText+(te.source?' ('+te.source+')':'')];
+  else result.data=['pending','Wird beim Start ermittelt.'];
+
   if(phase==='installing')result.server=['active','Installation läuft'+(runtime.installCommand?': '+clip(runtime.installCommand,60):'')+' …'];
+  else if(phase==='preparing')result.server=['active','Installiert – wartet auf die Vorbereitung …'];
   else if(phase==='starting')result.server=['active','Prozess läuft – wartet, bis der Port geöffnet wird …'];
   else if(phase==='responding'||phase==='running')result.server=['ok','Läuft isoliert auf 127.0.0.1:'+rt.port];
   else if(phase==='failed')result.server=['error',rt.error||'Der Prüfserver ist nicht gestartet.'];
@@ -5345,7 +5551,7 @@ function liveCheckSteps(input){
 function liveCheckInput(session){
   var v=ensureVerification(session);
   var controller=liveControllers[session.id];
-  return {runtime:v.runtime,rt:v.runtimeState,check:liveChecks[session.id],live:controller?controller.info():null};
+  return {runtime:v.runtime,rt:v.runtimeState,check:liveChecks[session.id],live:controller?controller.info():null,testEnv:v.testEnv};
 }
 
 function renderLiveChecks(session){
@@ -5420,6 +5626,16 @@ function mountLive(session){
   if(document.getElementById('ds-live-checks')){updateLiveChecks(session);ensureLiveCheckTicker();}
 }
 
+function liveAccountsStrip(session){
+  var accounts=ensureVerification(session).testEnv.accounts;
+  if(!accounts.length)return '';
+  return '<div class="ds-live-accounts">'+icon('key')+'<span>Testzugänge:</span>'+accounts.map(function(item){
+    return '<span class="ds-live-account"><strong>'+esc(item.role)+'</strong><code>'+esc(item.username)+'</code>'+copyButton(item.username,'Benutzer kopieren')
+      +'<code>'+esc(item.password)+'</code>'+copyButton(item.password,'Passwort kopieren')
+      +(item.loginPath?'<button type="button" class="ds-link-btn" data-ds-action="live-goto" data-path="'+esc(item.loginPath)+'">'+icon('login')+'Zum Login</button>':'')+'</span>';
+  }).join('')+'</div>';
+}
+
 function renderLiveCard(session,caps){
   var available=caps.liveAvailable!==false&&caps.runtimeEnabled!==false;
   var running=isRunning(session);
@@ -5429,6 +5645,7 @@ function renderLiveCard(session,caps){
     +(available?'<span class="ds-card-actions"><button type="button" class="btn btn-secondary" data-ds-action="live-connect"'+(running?' disabled':'')+'>'
       +icon(connected?'sync':'play_arrow')+(connected?'Verbindung erneut prüfen':'Prüfserver & Live-Browser starten')+'</button></span>':'')+'</h4>'
     +(available?'<div id="ds-live-checks" class="ds-live-checks" data-session="'+esc(session.id)+'" aria-live="polite">'+renderLiveChecks(session)+'</div>'
+      +liveAccountsStrip(session)
       +'<div id="ds-live-host" class="ds-live-host"></div>'
       :'<p class="ds-hint">'+icon('info')+(caps.runtimeEnabled===false?'Nicht verfügbar, solange das Ausführen von Projektcode deaktiviert ist.':'Playwright ist auf dem Server nicht installiert (pip install playwright && python3 -m playwright install --with-deps chromium).')+'</p>')
     +'</section>';
@@ -5476,7 +5693,7 @@ async function openLiveVerification(session){
   render();
   var runtimeReady=false;
   try{
-    stepTo('config','Schritt 1/6 · Startkonfiguration prüfen …');
+    stepTo('config','Schritt 1/7 · Startkonfiguration prüfen …');
     var manifestText=await readProjectSetup(session);
     if(!v.runtime.startCommand){
       try{
@@ -5493,7 +5710,9 @@ async function openLiveVerification(session){
         adoptRuntime(session,guessed,'Start aus dem Dateibaum abgeleitet');
       }
     }
-    stepTo('server','Schritt 2–3/6 · Prüfserver starten und auf seine Antwort warten (Startbefehl: '+clip(v.runtime.startCommand,120)+') …');
+    stepTo('data','Schritt 2/7 · Testdaten und Testzugänge ermitteln …');
+    await ensureTestEnvironment(session);
+    stepTo('server','Schritt 2–4/7 · Prüfserver vorbereiten (Testdaten, Zugänge), starten und auf seine Antwort warten (Startbefehl: '+clip(v.runtime.startCommand,120)+') …');
     var runtime=await ensureRuntime(session,manifestText);
     runtimeReady=true;
     var rt=v.runtimeState||{};
@@ -5501,7 +5720,7 @@ async function openLiveVerification(session){
     var controller=liveController(session);
     if(!controller)throw new Error('Die Live-Browser-Komponente ist nicht geladen – bitte die Seite neu laden.');
     var path=v.runtime.readyPath||'/';
-    stepTo('browser','Schritt 4–6/6 · Live-Browser verbinden und '+path+' laden …');
+    stepTo('browser','Schritt 5–7/7 · Live-Browser verbinden und '+path+' laden …');
     await controller.start(path);
     var result=await controller.waitReady(LIVE_READY_WAIT_MS);
     checkAbort(session);
@@ -5601,6 +5820,77 @@ async function requestMarkFixes(session){
   }
 }
 
+function copyButton(text,label){
+  return '<button type="button" class="ds-icon-btn ds-copy" data-ds-action="copy-text" data-text="'+esc(text)+'" title="'+esc(label)+'" aria-label="'+esc(label)+'">'+icon('content_copy')+'</button>';
+}
+
+function accountsHtml(accounts){
+  if(!accounts.length)return '';
+  return '<table class="ds-accounts"><thead><tr><th>Rolle</th><th>Benutzer</th><th>Passwort</th><th>Login</th></tr></thead><tbody>'
+    +accounts.map(function(item){
+      return '<tr><td>'+esc(item.role)+(item.note?'<small>'+esc(item.note)+'</small>':'')+'</td>'
+        +'<td><code>'+esc(item.username||'–')+'</code>'+(item.username?copyButton(item.username,'Benutzer kopieren'):'')+'</td>'
+        +'<td><code>'+esc(item.password||'–')+'</code>'+(item.password?copyButton(item.password,'Passwort kopieren'):'')+'</td>'
+        +'<td>'+(item.loginPath?'<button type="button" class="ds-link-btn" data-ds-action="live-goto" data-path="'+esc(item.loginPath)+'" title="Im Live-Browser öffnen">'+esc(item.loginPath)+'</button>':'–')+'</td></tr>';
+    }).join('')+'</tbody></table>';
+}
+
+function accountsText(accounts){
+  return accounts.map(function(item){return [item.role,item.username,item.password,item.loginPath,item.note].join(' | ');}).join('\n');
+}
+function parseAccountsText(text){
+  return normalizeAccounts(String(text||'').split('\n').filter(function(line){return line.trim();}).map(function(line){
+    var parts=line.split('|').map(function(part){return part.trim();});
+    return {role:parts[0],username:parts[1],password:parts[2],loginPath:parts[3],note:parts.slice(4).join(' | ')};
+  }));
+}
+function afterStartText(list){
+  return list.map(function(item){return item.method+' '+item.path+(item.body!==null&&item.body!==undefined?' '+(typeof item.body==='string'?item.body:JSON.stringify(item.body)):'')+(item.name?'  # '+item.name:'');}).join('\n');
+}
+function parseAfterStartText(text){
+  return normalizeAfterStart(String(text||'').split('\n').filter(function(line){return line.trim();}).map(function(line){
+    var name=(line.match(/\s#\s*(.*)$/)||[])[1]||'';
+    var match=line.replace(/\s#\s*.*$/,'').trim().match(/^([A-Za-z]+)\s+(\S+)\s*([\s\S]*)$/);
+    if(!match)return null;
+    var body=match[3].trim();
+    try{body=body?JSON.parse(body):null;}catch(_err){}
+    return {method:match[1],path:match[2],body:body,name:name};
+  }).filter(Boolean));
+}
+
+// What the instance needs to be usable: preparation (schema, test data), test environment and test logins.
+function renderTestEnvCard(session,caps){
+  if(caps.runtimeEnabled===false)return '';
+  var v=session.verification,te=v.testEnv,rt=v.runtimeState||{};
+  var running=isRunning(session),locked=running?' disabled':'';
+  var envCount=Object.keys(envObject(v.runtime.env)).length;
+  var state=rt.state==='preparing'?['active','wird angelegt …']:rt.setupState==='failed'?['error','Vorbereitung fehlgeschlagen']
+    :rt.setupState==='done'?['ok','angelegt']:rt.setupState==='skipped'?['ok','vorbereitet']:te.analyzedAt?['idle','ermittelt']:['idle','noch nicht ermittelt'];
+  var items=[];
+  if(v.runtime.setupCommand)items.push(icon('terminal')+'<span>Vorbereitung: <code>'+esc(clip(v.runtime.setupCommand,140))+'</code></span>');
+  if(v.runtime.setupScript)items.push(icon('description')+'<span>Testdaten-Skript ('+esc(SCRIPT_LANGUAGES[v.runtime.setupScript.language])+', '+v.runtime.setupScript.content.split('\n').length+' Zeilen)</span>');
+  if(envCount)items.push(icon('key')+'<span>'+envCount+' Testvariable(n): '+esc(Object.keys(envObject(v.runtime.env)).join(', '))+'</span>');
+  if(rt.envFile&&rt.envFile.indexOf('created:')===0)items.push(icon('note_add')+'<span>.env aus '+esc(rt.envFile.split(':')[1])+' erzeugt (Test-Secrets, nicht committet)</span>');
+  if(te.afterStart.length)items.push(icon('send')+'<span>'+te.afterStart.length+' Anfrage(n) nach dem Start</span>');
+  return '<section class="ds-card ds-testenv"><h4>'+icon('badge')+'Testzugänge & Testdaten <span class="ds-round-state is-'+state[0]+'">'+esc(state[1])+'</span>'
+    +'<span class="ds-card-actions"><button type="button" class="btn btn-secondary" data-ds-action="testenv-detect"'+locked+'>'+icon('auto_awesome')+(te.analyzedAt?'Neu ermitteln':'Mit KI ermitteln')+'</button>'
+    +'<button type="button" class="btn btn-secondary" data-ds-action="testenv-reset"'+locked+' title="Vorbereitung beim nächsten Start erneut ausführen – startet einen laufenden Prüfserver neu">'+icon('restart_alt')+'Testdaten neu anlegen</button></span></h4>'
+    +'<p class="ds-hint">Die Prüfinstanz läuft ohne Produktivdaten. Hier steht, was sie zum Benutzen braucht: Schema und Testdaten werden vor dem Start angelegt, die Test-Logins nutzen auch KI-Tests und Browser-Szenarien. Erzeugte Dateien werden nie committet.</p>'
+    +(te.accounts.length?accountsHtml(te.accounts):'<p class="ds-empty-note">'+icon('info')+(te.analyzedAt?'Keine Anmeldung nötig bzw. keine Test-Logins ermittelt.':'Wird beim Start von Prüfserver und Live-Browser automatisch ermittelt.')+'</p>')
+    +(te.testData?'<p class="ds-testdata">'+icon('dataset')+'<span>'+esc(te.testData)+'</span></p>':'')
+    +(items.length?'<ul class="ds-testenv-items">'+items.map(function(item){return '<li>'+item+'</li>';}).join('')+'</ul>':'')
+    +'<details class="ds-diff-wrap" data-ds-keep="testenv-edit"><summary>'+icon('edit')+'Bearbeiten'+(te.edited?' <em>(manuell angepasst)</em>':'')+'</summary>'
+    +'<label class="ds-field"><span>Vorbereitung vor dem Start (Migrationen, Seeds)</span><input type="text" class="ds-mono" data-ds-field="testenv-setupCommand" value="'+esc(v.runtime.setupCommand)+'" placeholder="z. B. npm run migrate && npm run seed"'+locked+'></label>'
+    +'<label class="ds-field"><span>Testumgebung (KEY=Wert je Zeile, nur Testwerte)</span><textarea rows="3" class="ds-mono" data-ds-field="testenv-env" placeholder="DATABASE_URL=sqlite:///./pruef.db"'+locked+'>'+esc(v.runtime.env)+'</textarea></label>'
+    +'<div class="ds-field-row ds-field-row-script"><label class="ds-field"><span>Testdaten-Skript (optional, läuft nach der Vorbereitung)</span><textarea rows="5" class="ds-mono" data-ds-field="testenv-scriptContent" placeholder="Legt Test-Logins und Daten an – wiederholbar"'+locked+'>'+esc(v.runtime.setupScript?v.runtime.setupScript.content:'')+'</textarea></label>'
+    +'<label class="ds-field ds-field-narrow"><span>Sprache</span><select data-ds-field="testenv-scriptLanguage"'+locked+'>'+Object.keys(SCRIPT_LANGUAGES).map(function(key){return '<option value="'+key+'"'+((v.runtime.setupScript?v.runtime.setupScript.language:'python')===key?' selected':'')+'>'+SCRIPT_LANGUAGES[key]+'</option>';}).join('')+'</select></label></div>'
+    +'<label class="ds-field"><span>Testzugänge (je Zeile: Rolle | Benutzer | Passwort | Login-Pfad | Hinweis)</span><textarea rows="3" class="ds-mono" data-ds-field="testenv-accounts" placeholder="Admin | admin@pruef.local | Pruef-Admin-2026! | /login"'+locked+'>'+esc(accountsText(te.accounts))+'</textarea></label>'
+    +'<label class="ds-field"><span>Anfragen nach dem Start (je Zeile: METHODE /pfad JSON-Body  # Name)</span><textarea rows="2" class="ds-mono" data-ds-field="testenv-afterStart" placeholder="POST /api/register {&quot;email&quot;:&quot;admin@pruef.local&quot;}  # Admin registrieren"'+locked+'>'+esc(afterStartText(te.afterStart))+'</textarea></label>'
+    +'<label class="ds-field"><span>Beschreibung der Testdaten</span><textarea rows="2" data-ds-field="testenv-testData"'+locked+'>'+esc(te.testData)+'</textarea></label>'
+    +'<p class="ds-hint">'+icon('info')+'Änderungen gelten beim nächsten Start des Prüfservers; die Vorbereitung läuft nur erneut, wenn sie sich geändert hat oder „Testdaten neu anlegen“ gewählt wurde.</p>'
+    +'</details></section>';
+}
+
 function runtimeLogHtml(entries){
   if(!entries.length)return '<span class="ds-log-muted">Noch keine Ausgabe.</span>';
   return entries.map(function(entry){
@@ -5618,7 +5908,7 @@ function verifyOverview(session,rt,stateLabels){
   function tile(name,state,label,value,detail){
     return '<div class="ds-ov-tile is-'+state+'">'+icon(name)+'<span><small>'+esc(label)+'</small><strong>'+esc(value)+'</strong>'+(detail?'<em>'+esc(detail)+'</em>':'')+'</span></div>';
   }
-  var rtState=rt.state==='running'?'ok':rt.state==='failed'?'error':rt.state==='starting'||rt.state==='installing'?'active':'idle';
+  var rtState=rt.state==='running'?'ok':rt.state==='failed'?'error':rt.state==='starting'||rt.state==='installing'||rt.state==='preparing'?'active':'idle';
   return '<div class="ds-verify-overview">'
     +tile('dns',rtState,'Prüfserver',stateLabels[rt.phase||rt.state]||stateLabels[rt.state]||rt.state,rt.state==='running'&&rt.port?'127.0.0.1:'+rt.port:rt.state==='failed'?'Server-Log prüfen':'')
     +tile('flag',openMarks?'warn':'idle','Markierungen',openMarks?openMarks+' offen':'Keine offen',v.marks.length?v.marks.length+' insgesamt':'Im Inspektor markieren')
@@ -5636,7 +5926,7 @@ function renderVerifyStage(session){
   if(!ui.runtimeChecked[session.id]&&!running){ui.runtimeChecked[session.id]=true;refreshRuntime(session);}
   var caps=capabilities||{};
   var rt=v.runtimeState||{state:'unknown'};
-  var stateLabels={running:'läuft',starting:'startet',responding:'wartet auf Antwort',installing:'installiert',failed:'Fehler',stopped:'gestoppt',unknown:'wird geprüft …'};
+  var stateLabels={running:'läuft',starting:'startet',responding:'wartet auf Antwort',installing:'installiert',preparing:'legt Testdaten an',failed:'Fehler',stopped:'gestoppt',unknown:'wird geprüft …'};
   var finished=!!v.finishedAt||session.status==='completed';
   var consoleState=Object.assign({method:'GET',path:'/',body:''},v.console||{});
   var history=v.rounds.slice(0,-1).reverse();
@@ -5652,15 +5942,16 @@ function renderVerifyStage(session){
     +disabledNote
     +verifyOverview(session,rt,stateLabels)
     +renderLiveCard(session,caps)
+    +renderTestEnvCard(session,caps)
     +renderMarks(session)
     +'<div class="ds-verify-grid">'
-    +'<section class="ds-card ds-runtime-card"><h4>'+icon('dns')+'Isolierter Prüfserver <span class="ds-runtime-state is-'+esc(rt.phase==='responding'?'starting':rt.state)+'">'+esc(stateLabels[rt.phase||rt.state]||stateLabels[rt.state]||rt.state)+(rt.state==='running'&&rt.port?' · 127.0.0.1:'+rt.port:'')+'</span></h4>'
+    +'<section class="ds-card ds-runtime-card"><h4>'+icon('dns')+'Isolierter Prüfserver <span class="ds-runtime-state is-'+esc(rt.phase==='responding'||rt.state==='preparing'?'starting':rt.state)+'">'+esc(stateLabels[rt.phase||rt.state]||stateLabels[rt.state]||rt.state)+(rt.state==='running'&&rt.port?' · 127.0.0.1:'+rt.port:'')+'</span></h4>'
     +'<label class="ds-field"><span>Startbefehl ($PORT wird gesetzt)</span><input type="text" class="ds-mono" data-ds-field="runtime-startCommand" value="'+esc(v.runtime.startCommand)+'" placeholder="Wird von der KI vorgeschlagen, z. B. npm start"'+fieldsLocked+'></label>'
     +'<div class="ds-field-row"><label class="ds-field"><span>Installation (optional)</span><input type="text" class="ds-mono" data-ds-field="runtime-installCommand" value="'+esc(v.runtime.installCommand)+'" placeholder="z. B. npm ci"'+fieldsLocked+'></label>'
     +'<label class="ds-field ds-field-narrow"><span>Bereit, wenn erreichbar</span><input type="text" class="ds-mono" data-ds-field="runtime-readyPath" value="'+esc(v.runtime.readyPath)+'"'+fieldsLocked+'></label></div>'
     +(rt.error?'<p class="ds-error">'+icon('error')+esc(rt.error)+'</p>':'')
     +'<div class="ds-actions-inline"><button type="button" class="btn btn-secondary" data-ds-action="runtime-start"'+(running||!v.runtime.startCommand||caps.runtimeEnabled===false?' disabled':'')+'>'+icon(rt.state==='running'?'restart_alt':'play_arrow')+(rt.state==='running'?'Neu starten':'Nur Server starten')+'</button>'
-    +'<button type="button" class="btn btn-secondary" data-ds-action="runtime-stop"'+(rt.state==='running'||rt.state==='starting'||rt.state==='installing'?'':' disabled')+'>'+icon('stop')+'Stoppen</button></div>'
+    +'<button type="button" class="btn btn-secondary" data-ds-action="runtime-stop"'+(rt.state==='running'||rt.state==='starting'||rt.state==='installing'||rt.state==='preparing'?'':' disabled')+'>'+icon('stop')+'Stoppen</button></div>'
     +'<details class="ds-diff-wrap ds-runtime-logwrap" data-ds-keep="runtime-logs"'+(rt.state==='failed'?' open':'')+'><summary>'+icon('terminal')+'Server-Log <span class="ds-count">'+(v.runtimeLogs||[]).length+'</span></summary><pre class="ds-raw ds-runtime-log">'+runtimeLogHtml((v.runtimeLogs||[]).slice(-150))+'</pre></details>'
     +'</section>'
     +'<section class="ds-card"><h4>'+icon('smart_toy')+'Automatische KI-Prüfung <span class="ds-chip">optional</span></h4><p class="ds-hint">Die KI erstellt Funktionstests und ein Browser-Szenario, führt sie gegen den Prüfserver aus und wertet Fehler aus.</p>'
@@ -6052,6 +6343,33 @@ function handleAction(action,target){
       delete liveChecks[session.id];
       stopRuntime(session).then(function(){log(session,'info','Prüfserver','Gestoppt.');});return;
     case 'live-connect':openLiveVerification(session);return;
+    case 'copy-text':
+      if(navigator.clipboard)navigator.clipboard.writeText(target.getAttribute('data-text')||'').then(function(){toast('Kopiert.');},function(){toast('Kopieren nicht möglich.',true);});
+      return;
+    case 'live-goto':{
+      var liveCtl=liveControllers[session.id];
+      if(!liveCtl||liveCtl.status()!=='running'){toast('Bitte zuerst Prüfserver & Live-Browser starten.',true);return;}
+      liveCtl.navigate(target.getAttribute('data-path')||'/');
+      return;
+    }
+    case 'testenv-detect':
+      if(isRunning(session))return;
+      startRunner(session,'verify');render();
+      ensureTestEnvironment(session,true).catch(function(error){if(!isAbort(error)){log(session,'error','Testumgebung',error.message);toast('Testumgebung: '+error.message,true);}})
+        .then(function(){endRunner(session);scheduleSave(session);render();});
+      return;
+    case 'testenv-reset':{
+      if(isRunning(session))return;
+      var rv=ensureVerification(session);
+      rv.testEnv.resetNext=true;
+      var rstate=rv.runtimeState&&rv.runtimeState.state;
+      if(rstate==='running'||rstate==='starting'||rstate==='preparing'){
+        log(session,'info','Testumgebung','Testdaten werden neu angelegt – der Prüfserver startet neu.');
+        openLiveVerification(session);
+      }else{log(session,'info','Testumgebung','Testdaten werden beim nächsten Start neu angelegt.');toast('Testdaten werden beim nächsten Start neu angelegt.');}
+      scheduleSave(session);render();
+      return;
+    }
     case 'console-send':sendManualRequest(session);return;
     case 'findings-apply':applyFindings(session);return;
     case 'finding-accept':case 'finding-reject':{
@@ -6162,6 +6480,22 @@ function handleField(target){
     if(key==='workBranch')session.settings.workBranchManual=true;
     if(key==='engine'){render();if(value==='copilot')loadCopilotStatus(false);}
     if(key==='taskKind')render();
+  }else if(field.indexOf('testenv-')===0){
+    var tv=ensureVerification(session),key=field.slice(8);
+    if(key==='setupCommand')tv.runtime.setupCommand=String(value).trim();
+    else if(key==='env')tv.runtime.env=String(value);
+    else if(key==='scriptContent'||key==='scriptLanguage'){
+      var current=tv.runtime.setupScript||{language:'python',content:''};
+      if(key==='scriptContent')current.content=String(value);else current.language=String(value);
+      tv.runtime.setupScript=current.content.trim()?current:null;
+      if(!tv.runtime.setupScript&&key==='scriptLanguage')tv.runtime.setupScript=null;
+    }
+    else if(key==='accounts')tv.testEnv.accounts=parseAccountsText(value);
+    else if(key==='afterStart')tv.testEnv.afterStart=parseAfterStartText(value);
+    else if(key==='testData')tv.testEnv.testData=String(value);
+    tv.testEnv.edited=true;tv.testEnv.analyzedAt=tv.testEnv.analyzedAt||nowIso();
+    scheduleSave(session);
+    return;
   }else if(field.indexOf('runtime-')===0||field.indexOf('verify-')===0||field.indexOf('console-')===0||field==='finding-edit'||field==='mark-note'){
     var v=ensureVerification(session);
     if(field==='mark-note'){

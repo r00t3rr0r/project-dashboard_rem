@@ -3304,7 +3304,8 @@ class StorageHandler(BaseHTTPRequestHandler):
         if path == '/api/dev/runtime/start':
             workspace, _meta = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)
             return dev_runtime.start(session_id, workspace, payload.get('startCommand'), payload.get('installCommand') or '',
-                                     payload.get('readyPath') or '/')
+                                     payload.get('readyPath') or '/', payload.get('setupCommand') or '', payload.get('env'),
+                                     payload.get('setupScript'), payload.get('resetSetup') is True)
         if path == '/api/dev/runtime/request':
             return dev_runtime.request(session_id, payload.get('method'), payload.get('path'), payload.get('headers'),
                                        payload.get('body'), payload.get('timeout') or 45)
