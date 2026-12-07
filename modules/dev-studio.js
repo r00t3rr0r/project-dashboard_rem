@@ -3857,6 +3857,52 @@ function statusBadge(status){return '<span class="ds-status is-'+esc(status)+'">
 function stepStatusIcon(status){
   return {done:'check_circle',skipped:'remove_circle',failed:'error',running:'progress_activity',pending:'radio_button_unchecked',active:'progress_activity',error:'error'}[status]||'radio_button_unchecked';
 }
+
+// Colors of the team calendar legend (modules/calendar.js getEventTypeMeta), so steps read like calendar entries.
+var LEGEND_COLORS={blue:'var(--accent-blue)',red:'var(--accent-red)',green:'var(--accent-green)',purple:'var(--accent-purple)',
+  cyan:'var(--accent-cyan, #22b8cf)',yellow:'var(--accent-yellow)',muted:'var(--text-muted)'};
+var STEP_TYPE_META={
+  feature:{label:'Feature',icon:'auto_awesome',color:'blue'},
+  fix:{label:'Korrektur',icon:'build',color:'red'},
+  refactor:{label:'Refactoring',icon:'tune',color:'purple'},
+  test:{label:'Tests',icon:'science',color:'green'},
+  docs:{label:'Doku',icon:'menu_book',color:'yellow'},
+  config:{label:'Konfiguration',icon:'settings',color:'cyan'},
+  chore:{label:'Wartung',icon:'handyman',color:'muted'}
+};
+var STEP_STATUS_META={
+  pending:{label:'Offen',color:'muted'},running:{label:'Läuft',color:'blue'},done:{label:'Erledigt',color:'green'},
+  failed:{label:'Fehlgeschlagen',color:'red'},skipped:{label:'Übersprungen',color:'muted'}
+};
+var EDIT_OP_META={write:{label:'Neu',icon:'note_add',color:'green'},replace:{label:'Geändert',icon:'edit',color:'blue'},delete:{label:'Gelöscht',icon:'delete',color:'red'}};
+function legendColor(name){return LEGEND_COLORS[name]||LEGEND_COLORS.blue;}
+function stepTypeMeta(type){return STEP_TYPE_META[type]||STEP_TYPE_META.feature;}
+function stepStatusMeta(status){return STEP_STATUS_META[status]||STEP_STATUS_META.pending;}
+function stepColorStyle(step){
+  return ' style="--step-color:'+legendColor(stepTypeMeta(step.type).color)+';--status-color:'+legendColor(stepStatusMeta(step.status).color)+'"';
+}
+function typeChip(type,count){
+  var meta=stepTypeMeta(type);
+  return '<span class="ds-type-chip" style="--chip-color:'+legendColor(meta.color)+'">'+icon(meta.icon)+esc(meta.label)+(count?'<b>'+count+'</b>':'')+'</span>';
+}
+function formatMinutes(minutes){
+  minutes=Math.round(Number(minutes)||0);
+  return minutes>=60?Math.floor(minutes/60)+' h'+(minutes%60?' '+(minutes%60)+' min':''):minutes+' min';
+}
+function stepBadge(status){
+  return '<span class="ds-step-badge is-'+esc(status)+'" style="--chip-color:'+legendColor(stepStatusMeta(status).color)+'">'+icon(stepStatusIcon(status),status==='running'?'ds-spin':'')+esc(stepStatusMeta(status).label)+'</span>';
+}
+// Legend of the step types in use, styled like the calendar legend chips.
+function stepTypeLegend(steps){
+  var used=STEP_TYPES.filter(function(type){return steps.some(function(step){return step.type===type;});});
+  if(!used.length)return '';
+  return '<div class="ds-type-legend" aria-label="Legende der Schritt-Typen">'+used.map(function(type){
+    return typeChip(type,steps.filter(function(step){return step.type===type;}).length);
+  }).join('')+'</div>';
+}
+function sectionLabel(color,name,label,extra){
+  return '<span class="ds-sec-label" style="--sec-color:'+legendColor(color)+'">'+icon(name)+esc(label)+(extra||'')+'</span>';
+}
 function lines(value){return (Array.isArray(value)?value:[]).join('\n');}
 function ensureRoot(){
   var root=document.getElementById('dev-studio');
@@ -4129,24 +4175,28 @@ function renderPlanStage(session){
     var editable=!running&&(step.status==='pending'||step.status==='failed');
     var dis=editable?'':' disabled';
     var attr=' data-step-id="'+esc(step.id)+'"';
-    return '<li class="ds-step-card is-'+esc(step.status)+'"'+attr+'>'
+    var meta=stepTypeMeta(step.type);
+    var count=function(list){return list.length?'<b class="ds-sec-count">'+list.length+'</b>':'';};
+    return '<li class="ds-step-card is-'+esc(step.status)+'"'+attr+stepColorStyle(step)+'>'
       +'<div class="ds-step-card-head"><span class="ds-step-num">'+(index+1)+'</span>'
-      +'<select data-ds-field="step-type"'+attr+dis+'>'+STEP_TYPES.map(function(type){return '<option value="'+type+'"'+(type===step.type?' selected':'')+'>'+type+'</option>';}).join('')+'</select>'
-      +'<input type="text" class="ds-step-title-input" data-ds-field="step-title"'+attr+' value="'+esc(step.title)+'"'+dis+'>'
-      +(step.status!=='pending'?'<span class="ds-step-state is-'+esc(step.status)+'">'+icon(stepStatusIcon(step.status))+esc({done:'erledigt',skipped:'übersprungen',failed:'fehlgeschlagen',running:'läuft'}[step.status]||step.status)+'</span>':'')
+      +'<label class="ds-type-chip ds-type-select" style="--chip-color:'+legendColor(meta.color)+'" title="Schritt-Typ">'+icon(meta.icon)
+      +'<select data-ds-field="step-type" aria-label="Schritt-Typ"'+attr+dis+'>'+STEP_TYPES.map(function(type){return '<option value="'+type+'"'+(type===step.type?' selected':'')+'>'+esc(stepTypeMeta(type).label)+'</option>';}).join('')+'</select></label>'
+      +'<input type="text" class="ds-step-title-input" data-ds-field="step-title" aria-label="Titel des Schritts"'+attr+' value="'+esc(step.title)+'"'+dis+'>'
+      +(step.estimateMinutes?'<span class="ds-step-estimate" title="Geschätzter Aufwand">'+icon('schedule')+'~'+esc(formatMinutes(step.estimateMinutes))+'</span>':'')
+      +(step.status!=='pending'?stepBadge(step.status):'')
       +'<span class="ds-step-tools">'
       +(editable?iconButton('step-ai','auto_awesome','Schritt mit KI überarbeiten',attr)+iconButton('step-up','arrow_upward','Nach oben',attr+(index?'':' disabled'))+iconButton('step-down','arrow_downward','Nach unten',attr+(index<plan.steps.length-1?'':' disabled'))+iconButton('step-delete','delete','Schritt entfernen',attr):'')
       +'</span></div>'
       +(stepAiOpen[step.id]&&editable?'<div class="ds-inline-ai"><input type="text" id="ds-step-ai-'+esc(step.id)+'" placeholder="z. B. Validierung ergänzen und in zwei Funktionen aufteilen"><button type="button" class="btn btn-secondary" data-ds-action="refine-step"'+attr+'>'+icon('auto_awesome')+'KI überarbeiten</button></div>':'')
-      +'<label class="ds-field"><span>Beschreibung</span><textarea rows="3" data-ds-field="step-description"'+attr+dis+'>'+esc(step.description)+'</textarea></label>'
+      +'<label class="ds-field ds-sec">'+sectionLabel('blue','description','Was wird gemacht?')+'<textarea rows="3" data-ds-field="step-description"'+attr+dis+'>'+esc(step.description)+'</textarea></label>'
       +'<div class="ds-step-grid">'
-      +'<label class="ds-field"><span>Dateien (eine pro Zeile)</span><textarea rows="3" class="ds-mono" data-ds-field="step-files"'+attr+dis+'>'+esc(lines(step.files))+'</textarea></label>'
-      +'<label class="ds-field"><span>Akzeptanzkriterien (eine pro Zeile)</span><textarea rows="3" data-ds-field="step-acceptance"'+attr+dis+'>'+esc(lines(step.acceptance))+'</textarea></label>'
+      +'<label class="ds-field ds-sec">'+sectionLabel('cyan','folder_open','Dateien',count(step.files))+'<textarea rows="3" class="ds-mono" placeholder="Ein Pfad pro Zeile" data-ds-field="step-files"'+attr+dis+'>'+esc(lines(step.files))+'</textarea></label>'
+      +'<label class="ds-field ds-sec">'+sectionLabel('green','task_alt','Fertig, wenn …',count(step.acceptance))+'<textarea rows="3" placeholder="Ein Kriterium pro Zeile" data-ds-field="step-acceptance"'+attr+dis+'>'+esc(lines(step.acceptance))+'</textarea></label>'
       +'</div><div class="ds-step-grid">'
-      +'<label class="ds-field"><span>Commit-Nachricht</span><input type="text" class="ds-mono" data-ds-field="step-commitMessage"'+attr+' value="'+esc(step.commitMessage)+'"'+dis+'></label>'
-      +'<label class="ds-field"><span>Hinweis an die KI (optional)</span><input type="text" data-ds-field="step-note"'+attr+' value="'+esc(step.note||'')+'"'+dis+'></label>'
+      +'<label class="ds-field ds-sec">'+sectionLabel('purple','commit','Commit-Nachricht')+'<input type="text" class="ds-mono" data-ds-field="step-commitMessage"'+attr+' value="'+esc(step.commitMessage)+'"'+dis+'></label>'
+      +'<label class="ds-field ds-sec">'+sectionLabel('yellow','lightbulb','Hinweis an die KI (optional)')+'<input type="text" placeholder="z. B. bestehende Hilfsfunktion wiederverwenden" data-ds-field="step-note"'+attr+' value="'+esc(step.note||'')+'"'+dis+'></label>'
       +'</div>'
-      +(step.lastError?'<p class="ds-error">'+icon('error')+esc(step.lastError)+'</p>':'')
+      +(step.lastError?'<p class="ds-error ds-step-alert">'+icon('error')+esc(step.lastError)+'</p>':'')
       +'</li>';
   }).join('');
   var executionStarted=!!session.execution;
@@ -4177,7 +4227,7 @@ function renderPlanStage(session){
     +'</section>'
     +findingsHtml
     +(hasSteps?'<div class="ds-plan-meta"><span>'+icon('format_list_numbered')+plan.steps.length+' Schritte</span>'+(minutes?'<span>'+icon('schedule')+'ca. '+formatDuration(minutes*60000)+'</span>':'')+'<span>'+icon('fork_right')+esc(session.settings.baseBranch)+' → '+esc(session.settings.workBranch)+'</span>'+(plan.model?'<span>'+icon('smart_toy')+esc(plan.model)+'</span>':'')+'</div>'
-    +'<ol class="ds-step-cards">'+stepsHtml+'</ol>':'')
+    +stepTypeLegend(plan.steps)+'<ol class="ds-step-cards">'+stepsHtml+'</ol>':'')
     +(running?'':'<button type="button" class="btn btn-secondary ds-add-step" data-ds-action="step-add">'+icon('add')+'Schritt hinzufügen</button>')
     +'<section class="ds-card"><h4>'+icon('auto_awesome')+'Plan mit KI überarbeiten</h4><textarea id="ds-plan-instruction" rows="3" placeholder="z. B. Bitte zuerst die Datenbank-Migration, Tests für jede API ergänzen und den UI-Teil in zwei Schritte aufteilen."'+(running?' disabled':'')+'></textarea>'
     +'<div class="ds-actions-inline"><button type="button" class="btn btn-secondary" data-ds-action="revise-plan"'+(running?' disabled':'')+'>'+icon('auto_awesome')+'Plan überarbeiten lassen</button></div></section>'
@@ -4214,19 +4264,29 @@ function renderExecutionStage(session){
     var expanded=isStepExpanded(step);
     var attr=' data-step-id="'+esc(step.id)+'"';
     var duration=step.startedAt?formatDuration((step.finishedAt||Date.now())-step.startedAt):'';
+    var phases=step.phases||[];
     var body='';
     if(expanded){
       body+='<div class="ds-exec-body">';
-      if(step.phases&&step.phases.length)body+='<div class="ds-subphases">'+step.phases.map(function(phase){
-        return '<span class="ds-subphase is-'+phase.status+'" title="'+esc(phase.detail||'')+'">'+icon(stepStatusIcon(phase.status),phase.status==='active'?'ds-spin':'')+esc(phase.title)+(phase.detail?'<small>'+esc(clip(phase.detail,60))+'</small>':'')+'</span>';
-      }).join('')+'</div>';
-      body+='<p class="ds-exec-desc">'+esc(step.description)+'</p>';
-      if(step.summary)body+='<p class="ds-exec-summary">'+icon('smart_toy')+esc(step.summary)+'</p>';
-      if(step.lastError)body+='<p class="ds-error">'+icon('error')+esc(step.lastError)+'</p>';
-      if(step.edits&&step.edits.length)body+='<ul class="ds-file-list">'+step.edits.map(function(edit){
-        return '<li>'+icon(edit.op==='delete'?'delete':edit.op==='write'?'note_add':'edit')+'<code>'+esc(edit.path)+'</code><small>'+esc({replace:'Ersetzen',write:'Schreiben',delete:'Löschen'}[edit.op]||edit.op)+(edit.lines?' · '+edit.lines+' Zeilen':'')+'</small></li>';
-      }).join('')+'</ul>';
-      if(step.diff&&step.diff.patch)body+='<details class="ds-diff-wrap" data-ds-keep="diff-'+esc(step.id)+'"><summary>'+icon('difference')+'Diff: +'+step.diff.added+' / −'+step.diff.removed+' in '+step.diff.files.length+' Dateien'+(step.diff.patchTruncated?' (gekürzt)':'')+'</summary>'+renderDiff(step.diff.patch)+'</details>';
+      if(phases.length)body+='<ol class="ds-pipeline" aria-label="Ablauf des Schritts">'+phases.map(function(phase){
+        var duration=phase.startedAt?formatDuration((phase.finishedAt||Date.now())-phase.startedAt):'';
+        return '<li class="ds-pipe is-'+esc(phase.status)+'" title="'+esc(phase.detail||phase.title)+'"><span class="ds-pipe-dot">'+icon(stepStatusIcon(phase.status),phase.status==='active'?'ds-spin':'')+'</span>'
+          +'<span class="ds-pipe-text"><strong>'+esc(phase.title)+'</strong>'+(phase.detail?'<small>'+esc(clip(phase.detail,70))+'</small>':duration&&phase.status!=='pending'?'<small>'+esc(duration)+'</small>':'')+'</span></li>';
+      }).join('')+'</ol>';
+      if(step.lastError)body+='<div class="ds-exec-box is-error">'+sectionLabel('red','error','Fehler')+'<p>'+esc(step.lastError)+'</p></div>';
+      if(step.summary)body+='<div class="ds-exec-box is-result">'+sectionLabel(step.status==='skipped'?'yellow':'green','smart_toy','Ergebnis der KI')+'<p>'+esc(step.summary)+'</p></div>';
+      body+='<div class="ds-exec-grid">'
+        +'<div class="ds-exec-box">'+sectionLabel('blue','description','Was wird gemacht?')+'<p class="ds-exec-desc">'+esc(step.description||'–')+'</p></div>'
+        +(step.acceptance.length?'<div class="ds-exec-box">'+sectionLabel('green','task_alt','Fertig, wenn …')+'<ul class="ds-checklist">'+step.acceptance.map(function(item){
+          return '<li class="'+(step.status==='done'?'is-met':'')+'">'+icon(step.status==='done'?'check_circle':'radio_button_unchecked')+'<span>'+esc(item)+'</span></li>';
+        }).join('')+'</ul></div>':'')
+        +'</div>';
+      if(step.edits&&step.edits.length)body+='<div class="ds-exec-box">'+sectionLabel('cyan','folder_open','Geänderte Dateien','<b class="ds-sec-count">'+step.edits.length+'</b>')+'<ul class="ds-op-list">'+step.edits.map(function(edit){
+        var op=EDIT_OP_META[edit.op]||EDIT_OP_META.replace;
+        return '<li style="--chip-color:'+legendColor(op.color)+'"><span class="ds-op-chip">'+icon(op.icon)+esc(op.label)+'</span><code>'+esc(edit.path)+'</code>'+(edit.lines?'<small>'+edit.lines+' Zeilen</small>':'')+'</li>';
+      }).join('')+'</ul></div>';
+      else if(step.files.length&&step.status!=='done')body+='<div class="ds-exec-box">'+sectionLabel('cyan','folder_open','Geplante Dateien','<b class="ds-sec-count">'+step.files.length+'</b>')+'<p class="ds-file-chips">'+step.files.map(function(path){return '<code>'+esc(path)+'</code>';}).join('')+'</p></div>';
+      if(step.diff&&step.diff.patch)body+='<details class="ds-diff-wrap" data-ds-keep="diff-'+esc(step.id)+'"><summary>'+icon('difference')+'Diff: <span class="ds-diffstat"><span class="is-add">+'+step.diff.added+'</span> <span class="is-del">−'+step.diff.removed+'</span></span> in '+step.diff.files.length+' Dateien'+(step.diff.patchTruncated?' (gekürzt)':'')+'</summary>'+renderDiff(step.diff.patch)+'</details>';
       if(step.output)body+='<details class="ds-diff-wrap" data-ds-keep="out-'+esc(step.id)+'"><summary>'+icon('data_object')+'KI-Rohantwort</summary><pre class="ds-raw">'+esc(step.output)+'</pre></details>';
       if(!runner&&(step.status==='failed'||step.status==='pending'))body+='<div class="ds-actions-inline">'
         +(step.status==='failed'?'<button type="button" class="btn btn-primary" data-ds-action="retry-step"'+attr+'>'+icon('refresh')+'Schritt wiederholen</button>':'')
@@ -4234,10 +4294,17 @@ function renderExecutionStage(session){
         +'<button type="button" class="btn btn-secondary" data-ds-action="stage" data-stage="plan">'+icon('edit')+'Schritt bearbeiten</button></div>';
       body+='</div>';
     }
-    return '<li class="ds-exec-step is-'+esc(step.status)+(expanded?' is-expanded':'')+'">'
+    var phasesDone=phases.filter(function(phase){return phase.status==='done'||phase.status==='skipped';}).length;
+    var fileCount=step.diff?step.diff.files.length:step.files.length;
+    var mini=step.status==='running'&&phases.length?'<span class="ds-exec-mini" title="'+phasesDone+' von '+phases.length+' Teilschritten"><span style="width:'+Math.round(phasesDone/phases.length*100)+'%"></span></span>':'';
+    return '<li class="ds-exec-step is-'+esc(step.status)+(expanded?' is-expanded':'')+'"'+stepColorStyle(step)+'>'
       +'<div class="ds-exec-head"><button type="button" class="ds-exec-toggle" data-ds-action="toggle-step"'+attr+' aria-expanded="'+expanded+'">'
       +'<span class="ds-exec-icon">'+icon(stepStatusIcon(step.status),step.status==='running'?'ds-spin':'')+'</span>'
-      +'<span class="ds-exec-num">'+(index+1)+'</span><span class="ds-exec-title">'+esc(step.title)+'<small>'+esc(step.type)+(step.attempts>1?' · '+step.attempts+' Versuche':'')+'</small></span></button>'
+      +'<span class="ds-exec-title"><span class="ds-exec-name"><span class="ds-exec-num">'+(index+1)+'</span>'+esc(step.title)+'</span>'
+      +'<span class="ds-exec-meta">'+typeChip(step.type)+stepBadge(step.status)
+      +(step.attempts>1?'<span class="ds-meta-chip" style="--chip-color:'+legendColor('yellow')+'">'+icon('replay')+step.attempts+' Versuche</span>':'')
+      +(fileCount?'<span class="ds-meta-chip" style="--chip-color:'+legendColor('cyan')+'">'+icon('folder_open')+fileCount+(fileCount===1?' Datei':' Dateien')+'</span>':'')
+      +mini+'</span></span></button>'
       +(step.commit?'<a class="ds-sha" href="'+esc(step.commit.url)+'" target="_blank" rel="noopener noreferrer" title="Commit auf GitHub öffnen">'+icon(step.commit.pushed?'cloud_done':'commit')+esc(step.commit.sha.slice(0,7))+'</a>':'')
       +(step.diff?'<span class="ds-diffstat"><span class="is-add">+'+step.diff.added+'</span> <span class="is-del">−'+step.diff.removed+'</span></span>':'')
       +'<span class="ds-exec-time">'+(step.status==='running'?'<span data-ds-since="'+step.startedAt+'">'+duration+'</span>':esc(duration))+'</span>'
@@ -4260,7 +4327,7 @@ function renderExecutionStage(session){
     +(exec.pushPending?'<span class="ds-warn-text">'+icon('cloud_off')+'Push ausstehend</span>':'')
     +'<a href="'+esc(compareUrl(session))+'" target="_blank" rel="noopener noreferrer">'+icon('compare_arrows')+'Vergleich auf GitHub</a>'
     +'</div>'
-    +'<ol class="ds-exec-steps">'+stepsHtml+'</ol>'
+    +stepTypeLegend(plan.steps)+'<ol class="ds-exec-steps">'+stepsHtml+'</ol>'
     +'<footer class="ds-actions">'+controls+'</footer>';
 }
 
@@ -5122,6 +5189,7 @@ function handleField(target){
     if(stepKey==='files')step.files=String(value).split('\n').map(cleanPath).filter(Boolean);
     else if(stepKey==='acceptance')step.acceptance=String(value).split('\n').map(function(line){return line.trim();}).filter(Boolean);
     else step[stepKey]=String(value);
+    if(stepKey==='type')render();
   }
   if(field.indexOf('setting-')!==0)syncTaskSoon(session);
   scheduleSave(session);
