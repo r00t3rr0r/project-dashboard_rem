@@ -3646,6 +3646,9 @@ async function generateTestData(session){
       }
       state.busy='Generator wird auf einer Kopie der Testdatenbank erprobt'+(attempt?' (Korrektur '+attempt+')':'')+' …';render();
       trial=await api('POST','/api/dev/testdata/try',{sessionId:session.id,content:proposal.script,language:'python'});
+      // The server adds missing standard imports; the stored generator is the version that actually ran.
+      if(trial.content)proposal.script=trial.content;
+      if((trial.notes||[]).length)log(session,'info','Testdatenbank','Generator: '+trial.notes.join('; ')+'.');
       if(trial.passed)break;
       log(session,'warn','Testdatenbank','Probelauf fehlgeschlagen (Exit '+trial.exitCode+')'+(attempt<MAX_GENERATOR_REPAIRS?' – die KI korrigiert den Generator.':'.'),trial.output);
       prompt=buildGeneratorPrompt(session,data,snippets,state.prompt.trim(),state.size)

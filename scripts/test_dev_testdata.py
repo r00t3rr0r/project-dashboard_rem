@@ -148,5 +148,35 @@ class TestDataTest(unittest.TestCase):
         self.assertIn('ValueError: kaputt', bad['output'])
 
 
+    def test_missing_standard_imports_are_added_and_syntax_errors_stop_early(self):
+        script = '#!/usr/bin/env python3\n"""Seed."""\ncon = sqlite3.connect(os.path.join("data", "app.sqlite"))\ncon.execute("CREATE TABLE IF NOT EXISTS t (v TEXT)")\ncon.execute("INSERT INTO t VALUES (?)", (json.dumps({"a": 1}),))\ncon.commit()\n'
+        fixed, added = dev_testdata.fix_python_imports(script)
+        self.assertEqual(added, ['os', 'json', 'sqlite3'])
+        self.assertTrue(fixed.startswith('#!/usr/bin/env python3\n"""Seed."""\nimport os\n'))
+        self.assertEqual(dev_testdata.fix_python_imports('import sqlite3 as db\nfrom datetime import datetime\ndb.connect("x")\ndatetime.now()\n')[1], [])
+        dev_runtime.start('session-td01', self.work, sys.executable + ' app.py', setup_script={'language': 'python', 'content': script})
+        state = self.wait_for_state('session-td01')
+        self.assertEqual((state['state'], state['setupState']), ('running', 'done'), state.get('error'))
+        self.assertTrue(any('fehlende Importe ergänzt: os, json, sqlite3' in entry['text'] for entry in state['logs']))
+        self.assertEqual(self.rows('SELECT v FROM t'), [('{"a": 1}',)])
+        dev_runtime.stop('session-td01')
+        dev_runtime.start('session-td01', self.work, sys.executable + ' app.py', setup_script={'language': 'python', 'content': 'def x(:\n  pass\n'})
+        state = self.wait_for_state('session-td01')
+        self.assertEqual(state['setupState'], 'failed')
+        self.assertIn('Syntaxfehler in Zeile 1', state['error'])
+        trial = dev_testdata.try_script(self.work, '', 'print(json.dumps([1]))\n', 'python', dev_runtime.isolated_env(0))
+        self.assertTrue(trial['ok'], trial['output'])
+        self.assertTrue(trial['content'].startswith('import json\n'))
+
+    def wait_for_state(self, session):
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            state = dev_runtime.status(session)
+            if state['state'] in ('running', 'failed'):
+                return state
+            time.sleep(0.2)
+        raise AssertionError('Zeitüberschreitung')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -457,8 +457,11 @@ def _setup_commands(runtime):
         folder = os.path.join(runtime.path, SCRIPT_DIR)
         os.makedirs(folder, exist_ok=True)
         exclude_locally(runtime.path, [SCRIPT_DIR + '/'])
+        content, notes = dev_testdata.prepare_script(runtime.setup_script['content'], runtime.setup_script['language'])
+        for note in notes:
+            runtime.log('Testdaten-Skript: ' + note + '.', 'system')
         with open(os.path.join(folder, 'setup.' + ext), 'w', encoding='utf-8') as handle:
-            handle.write(runtime.setup_script['content'])
+            handle.write(content)
         commands.append(runner + ' ' + SCRIPT_DIR + '/setup.' + ext)
     return commands
 
@@ -490,7 +493,10 @@ def _import_testdata(runtime, env, phase):
 def _prepare(runtime, env, baseline):
     """Imports the test database and runs setup command and seed script once per configuration. Returns False when
     the start must not continue."""
-    commands = _setup_commands(runtime) if runtime.setup_command or runtime.setup_script else []
+    try:
+        commands = _setup_commands(runtime) if runtime.setup_command or runtime.setup_script else []
+    except dev_testdata.TestDataError as exc:
+        return _fail_preparation(runtime, time.monotonic(), baseline, -1, 'Vorbereitung (Testdaten/Zugänge) fehlgeschlagen: Testdaten-Skript – ' + str(exc))
     if not commands and not runtime.testdata:
         return True
     if not runtime.reset_setup and _setup_done(runtime):

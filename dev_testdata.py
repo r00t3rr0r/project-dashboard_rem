@@ -35,6 +35,75 @@ _SKIP_DIRS = {'.git', 'node_modules', '.venv', 'venv', '__pycache__', '.pd-testd
 _IDENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
 
 
+# Modules small models use without importing them; `name.` is only counted when `name` is not defined otherwise.
+_STDLIB_MODULES = ('os', 'sys', 'json', 'sqlite3', 'hashlib', 'hmac', 'secrets', 'random', 'time', 'datetime', 'uuid', 're',
+                   'base64', 'string', 'math', 'shutil', 'csv', 'itertools', 'collections', 'subprocess', 'pathlib', 'textwrap')
+_STDLIB_NAMES = {'Path': 'pathlib', 'timedelta': 'datetime', 'timezone': 'datetime', 'date': 'datetime'}
+
+
+def fix_python_imports(content):
+    """Adds missing standard library imports to a Python script. Returns (content, added names)."""
+    code = re.sub(r'#.*', '', content)
+    imported = set()
+    for match in re.finditer(r'^\s*import\s+([^\n#]+)', code, re.M):
+        for part in match.group(1).split(','):
+            words = part.split()
+            if words:
+                imported.add(words[-1] if 'as' in words else words[0].split('.')[0])
+    from_imports = {}
+    for match in re.finditer(r'^\s*from\s+([\w.]+)\s+import\s+\(?([^\n)]+)', code, re.M):
+        for part in match.group(2).split(','):
+            words = part.split()
+            if words:
+                imported.add(words[-1])
+                from_imports.setdefault(match.group(1), set()).add(words[0])
+    defined = set(re.findall(r'^\s*(?:def|class)\s+(\w+)', code, re.M)) | set(re.findall(r'^\s*(\w+)\s*=[^=]', code, re.M))
+    lines = []
+    for module in _STDLIB_MODULES:
+        if module not in imported and module not in defined and re.search(r'(?<![\w.])' + module + r'\.\w', code):
+            lines.append('import ' + module)
+    for name, module in _STDLIB_NAMES.items():
+        if name not in imported and name not in defined and re.search(r'(?<![\w.])' + name + r'\s*\(', code):
+            lines.append('from ' + module + ' import ' + name)
+    if not lines:
+        return content, []
+    source = content.split('\n')
+    index = 0
+    # Shebang, encoding line, module docstring and __future__ imports have to stay first.
+    while index < len(source) and (source[index].startswith('#!') or re.match(r'^#.*coding[:=]', source[index])):
+        index += 1
+    doc = re.match(r'\s*(\'\'\'|""")', '\n'.join(source[index:]))
+    if doc:
+        rest = '\n'.join(source[index:])
+        end = rest.find(doc.group(1), doc.end())
+        if end != -1:
+            index += rest[:end + 3].count('\n') + 1
+    while index < len(source) and re.match(r'^\s*from\s+__future__\s+import', source[index]):
+        index += 1
+    source[index:index] = lines
+    return '\n'.join(source), [line.split()[-1] for line in lines]
+
+
+def check_python(content):
+    """'' when the script compiles, otherwise a short description of the syntax error."""
+    try:
+        compile(content, 'skript.py', 'exec')
+        return ''
+    except SyntaxError as exc:
+        return 'Syntaxfehler in Zeile ' + str(exc.lineno or '?') + ': ' + str(exc.msg) + (': ' + exc.text.strip()[:160] if exc.text else '')
+
+
+def prepare_script(content, language):
+    """Fixes missing imports of Python scripts; raises TestDataError on syntax errors. Returns (content, notes)."""
+    if language != 'python':
+        return content, []
+    content, added = fix_python_imports(content)
+    problem = check_python(content)
+    if problem:
+        raise TestDataError(problem)
+    return content, (['fehlende Importe ergänzt: ' + ', '.join(added)] if added else [])
+
+
 class TestDataError(Exception):
     def __init__(self, message, status=400):
         super().__init__(message)
@@ -170,6 +239,7 @@ def add_script(root_dir, session_id, name, content, language='python', descripti
         raise TestDataError('Skript-Sprache muss python, node oder bash sein.')
     if not content.strip() or len(content) > MAX_SCRIPT_CHARS:
         raise TestDataError('Generator-Skript fehlt oder ist zu lang.')
+    content, _notes = prepare_script(content, language)
     ext = SCRIPT_RUNNERS[language][0]
     name = _clean_name(name, 'generator')
     if not name.endswith('.' + ext):
@@ -389,6 +459,7 @@ def apply(workspace, testdata, phase, env, log, run_command, exclude):
         for item in items:
             extra = dict(env, TESTDATA_FILE=item['path'], TESTDATA_KIND=item['kind'], TESTDATA_TABLE=item.get('table', ''))
             if item['kind'] == 'script':
+                _prepare_script_file(item, log)
                 code = run_command(_script_command(item), extra, 'Testdaten: ' + item['name'])
             else:
                 code = run_command(command, extra, 'Testdaten: ' + item['name'])
@@ -411,6 +482,7 @@ def apply(workspace, testdata, phase, env, log, run_command, exclude):
             log('Testdatenbank ' + target + ' durch ' + item['name'] + ' ersetzt.')
             continue
         if item['kind'] == 'script':
+            _prepare_script_file(item, log)
             code = run_command(_script_command(item), dict(env, TESTDB_PATH=path, TESTDB_TARGET=target), 'Generator ' + item['name'])
             if code != 0:
                 raise TestDataError('Generator ' + item['name'] + ' fehlgeschlagen (Exit ' + str(code) + ').')
@@ -450,6 +522,10 @@ def try_script(workspace, target, content, language, env, timeout=180):
     resulting tables, so broken scripts are fixed before they reach the instance."""
     if language not in SCRIPT_RUNNERS or not str(content or '').strip() or len(content) > MAX_SCRIPT_CHARS:
         raise TestDataError('Generator-Skript fehlt, ist zu lang oder hat eine unbekannte Sprache.')
+    try:
+        content, notes = prepare_script(content, language)
+    except TestDataError as exc:
+        return {'ok': False, 'exitCode': -1, 'output': str(exc), 'durationMs': 0, 'tables': [], 'notes': []}
     target = _validate_target(target)
     folder = tempfile.mkdtemp(prefix='pd-testdata-try-')
     try:
@@ -478,9 +554,20 @@ def try_script(workspace, target, content, language, env, timeout=180):
         after = inspect(folder, os.path.basename(db))
         tables = [{'name': table['name'], 'rows': table['rows'], 'added': table['rows'] - before.get(table['name'], 0)} for table in after['tables']]
         return {'ok': code == 0, 'exitCode': code, 'output': output[-6000:], 'durationMs': int((time.monotonic() - started) * 1000),
-                'tables': tables}
+                'tables': tables, 'notes': notes, 'content': content}
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+def _prepare_script_file(item, log):
+    with open(item['path'], encoding='utf-8') as handle:
+        content = handle.read()
+    fixed, notes = prepare_script(content, item.get('language') or 'python')
+    if fixed != content:
+        with open(item['path'], 'w', encoding='utf-8') as handle:
+            handle.write(fixed)
+    for note in notes:
+        log('Generator ' + item['name'] + ': ' + note + '.')
 
 
 def _script_command(item):
