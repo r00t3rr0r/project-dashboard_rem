@@ -8343,8 +8343,46 @@ button.calendar-gitgraph-row:hover .calendar-gitgraph-body { transform: translat
 .ds-live { border-bottom: 1px solid var(--border-color); }
 .ds-live > summary { display: flex; align-items: center; gap: 6px; padding: 10px 12px; cursor: pointer; font-weight: 600; }
 .ds-live-meta { margin-left: auto; font-weight: 400; font-size: 11.5px; color: var(--text-muted); max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ds-live-text { margin: 0; padding: 8px 12px 12px; height: 190px; overflow: auto; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; color: var(--text-primary); }
+.ds-live-text { margin: 0; padding: 8px 12px 12px; height: 300px; min-height: 120px; resize: vertical; overflow: auto; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; color: var(--text-primary); }
 .ds-live-text.is-idle { color: var(--text-muted); }
+.ds-live-text[data-mode="feed"] { display: flex; flex-direction: column; gap: 4px; font-family: inherit; font-size: 12.5px; white-space: normal; }
+.ds-live-text[data-mode="feed"] > * { flex-shrink: 0; }
+.ds-feed-icon { font-size: 16px !important; color: var(--text-muted); flex-shrink: 0; }
+.ds-feed-verb { font-weight: 600; color: var(--text-secondary); white-space: nowrap; }
+.ds-feed-target { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
+code.ds-feed-target { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; padding: 0 5px; border-radius: 4px; background: var(--progress-bg); }
+.ds-live-text summary { list-style: none; }
+.ds-live-text summary::-webkit-details-marker { display: none; }
+.ds-feed-tool > summary, div.ds-feed-tool, .ds-feed-thought > summary, .ds-feed-thought.is-short, .ds-feed-prompt > summary, .ds-feed-note, .ds-feed-status { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 3px 6px; border-radius: 6px; }
+.ds-feed-tool > summary, .ds-feed-thought > summary, .ds-feed-prompt > summary { cursor: pointer; }
+.ds-feed-tool > summary:hover, .ds-feed-thought > summary:hover, .ds-feed-prompt > summary:hover { background: var(--bg-card); }
+.ds-feed-tool.is-read .ds-feed-icon, .ds-feed-tool.is-search .ds-feed-icon { color: var(--accent-cyan); }
+.ds-feed-tool.is-edit .ds-feed-icon, .ds-feed-tool.is-create .ds-feed-icon { color: var(--accent-blue); }
+.ds-feed-tool.is-delete .ds-feed-icon { color: var(--accent-red); }
+.ds-feed-tool.is-shell .ds-feed-icon { color: var(--accent-yellow); }
+.ds-feed-tool.is-running .ds-feed-icon { color: var(--accent-blue); }
+.ds-feed-tool .ds-diffstat { font-size: 11px; white-space: nowrap; }
+.ds-feed-progress { color: var(--text-muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-feed-state { margin-left: auto; font-size: 15px !important; color: var(--accent-green); }
+.ds-feed-tool.is-fail .ds-feed-state, .ds-feed-tool.is-fail .ds-feed-verb { color: var(--accent-red); }
+.ds-feed-tool .ds-diff, .ds-feed-out { margin: 2px 0 6px 28px; max-height: 240px; overflow: auto; font-size: 11px; }
+.ds-feed-out { padding: 6px 8px; border-radius: 6px; background: var(--bg-secondary); font-family: 'JetBrains Mono', ui-monospace, monospace; white-space: pre-wrap; word-break: break-word; color: var(--text-secondary); }
+.ds-feed-thought .ds-feed-icon { color: var(--accent-purple); }
+.ds-feed-thought.is-short, .ds-feed-thought > summary { align-items: flex-start; }
+.ds-feed-thought .ds-feed-target { color: var(--text-muted); font-style: italic; white-space: normal; overflow: visible; }
+.ds-feed-thought .ds-feed-target code { font-style: normal; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px; padding: 0 4px; border-radius: 4px; background: var(--progress-bg); }
+.ds-feed-thought.is-live .ds-feed-verb { color: var(--accent-purple); }
+.ds-feed-text { margin: 2px 0 6px 28px; padding-left: 10px; border-left: 2px solid color-mix(in srgb, var(--accent-purple) 45%, transparent); color: var(--text-secondary); font-style: italic; white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto; }
+.ds-feed-prompt .ds-feed-text { border-left-color: var(--border-color); font-style: normal; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px; }
+.ds-feed-msg { margin: 4px 0; padding: 8px 10px; border-radius: 8px; background: var(--bg-card); border: 1px solid var(--border-color); white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
+.ds-feed-msg.is-live::after { content: '▍'; color: var(--accent-blue); animation: ds-pulse-dot 1s steps(2) infinite; }
+.ds-feed-msg code, .ds-feed-text code { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; padding: 0 4px; border-radius: 4px; background: var(--progress-bg); font-style: normal; }
+.ds-feed-note { color: var(--text-secondary); font-size: 12px; }
+.ds-feed-note.is-success .ds-feed-icon { color: var(--accent-green); }
+.ds-feed-note.is-warn, .ds-feed-note.is-warn .ds-feed-icon { color: var(--accent-yellow); }
+.ds-feed-note.is-error, .ds-feed-note.is-error .ds-feed-icon { color: var(--accent-red); }
+.ds-feed-status { color: var(--text-muted); font-style: italic; }
+.ds-feed-status .ds-feed-icon { color: var(--accent-blue); }
 .ds-log-head { padding: 10px 12px 6px; display: flex; flex-direction: column; gap: 6px; }
 .ds-log-head h4 { margin: 0; display: flex; align-items: center; gap: 6px; font-size: 13.5px; }
 .ds-count { font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 99px; background: var(--progress-bg); color: var(--text-secondary); }
@@ -8399,7 +8437,7 @@ button.calendar-gitgraph-row:hover .calendar-gitgraph-body { transform: translat
   .dev-studio { inset: 8px; width: auto; height: auto; }
   .ds-body { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) 260px; }
   .ds-side { border-left: 0; border-top: 1px solid var(--border-color); }
-  .ds-live-text { height: 90px; }
+  .ds-live-text { height: 160px; }
   .ds-plan-lists, .ds-step-grid { grid-template-columns: 1fr; }
   .ds-exec-body { padding: 4px 12px 14px 16px; }
   .ds-exec-head { flex-wrap: wrap; }

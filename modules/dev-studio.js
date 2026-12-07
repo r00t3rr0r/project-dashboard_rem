@@ -82,7 +82,7 @@ var sessions={};
 var runners={};
 var saveTimers={};
 var ui={open:false,minimized:false,maximized:false,view:'session',sessionId:'',projectId:'',stageView:'',
-  logFilter:'all',verbose:false,expandedSteps:{},savedAt:{},listCache:{},listLoading:false,branches:{}};
+  logFilter:'all',verbose:false,expandedSteps:{},savedAt:{},listCache:{},listLoading:false,branches:{},feedOpen:{}};
 var capabilities=null;
 var liveTimer=null;
 
@@ -1333,7 +1333,7 @@ async function generateEditsChunked(session,label,prompt,options){
   for(var part=1;part<=MAX_CONTINUATION_PARTS;part++){
     var text,stop=null;
     try{
-      text=(await ai(session,label+(part>1?' · Fortsetzung '+(part-1):''),current,options)).text;
+      text=(await ai(session,label+(part>1?' · Fortsetzung '+(part-1):''),current,Object.assign({},options,{feed:'edits'}))).text;
     }catch(error){
       if(error.code==='AI_EMPTY'&&!emptyRetried){
         emptyRetried=true;part--;
@@ -1533,7 +1533,8 @@ async function ai(session,purpose,prompt,options){
   prompt=fitted.prompt;
   log(session,'ai',purpose,'KI-Anfrage an '+providerLabel()+': '+formatChars(prompt.length)+' Prompt (~'+Math.ceil(prompt.length/CHARS_PER_TOKEN).toLocaleString('de-DE')+' Tokens), max. '+budget.outputTokens+' Ausgabe-Tokens, Kontextfenster '+budget.contextTokens+'.');
   log(session,'debug',purpose,'Vollständiger Prompt',prompt);
-  session.live={purpose:purpose,text:'',startedAt:started,chars:0};
+  session.live={purpose:purpose,text:'',startedAt:started,chars:0,feed:opts.feed==='edits'?[]:null};
+  if(opts.feed==='edits')ui.feedOpen={};
   renderLive(session);
   // A per-call controller lets loop detection cancel only this request; stopping the runner cancels it as well.
   var call=typeof AbortController!=='undefined'?new AbortController():null;
@@ -1555,6 +1556,7 @@ async function ai(session,purpose,prompt,options){
       onProgress:function(text){
         if(!session.live)return;
         session.live.text=text;session.live.chars=text.length;
+        if(session.live.feed)session.live.feed=editStreamFeed(text,false);
         scheduleLive(session);
         if(!loop&&text.length-checkedAt>=400){
           checkedAt=text.length;
@@ -1576,7 +1578,7 @@ async function ai(session,purpose,prompt,options){
   // The stream may finish before the abort lands; a looping answer is still not accepted as a whole.
   if(!loop&&text.length>=400)loop=detectRepetition(text);
   if(loop){if(session.live)session.live.done=true;throw loopFailure(loop);}
-  if(session.live){session.live.text=text;session.live.done=true;}
+  if(session.live){session.live.text=text;session.live.done=true;if(session.live.feed)session.live.feed=editStreamFeed(text,true);}
   renderLive(session);
   log(session,'ai',purpose,'KI-Antwort erhalten: '+formatChars(text.length)+' in '+formatDuration(Date.now()-started)+(result&&result.model?' · Modell '+result.model:'')+'.');
   log(session,'debug',purpose,'Vollständige KI-Antwort',text);
@@ -1985,7 +1987,204 @@ async function loadStepContext(session,step,extraPaths){
 /* ---------- GitHub Copilot as implementation engine ---------- */
 
 var COPILOT_POLL_MS=1000;
-var COPILOT_LOG_LEVEL={prompt:'debug',info:'info',tool:'file','tool-result':'debug',permission:'info',message:'ai',error:'error',warn:'warn',done:'success'};
+var COPILOT_LOG_LEVEL={prompt:'debug',info:'info',intent:'debug',reasoning:'ai',tool:'file','tool-result':'debug',permission:'info',message:'ai',error:'error',warn:'warn',done:'success'};
+
+/* ---------- live activity feed (like Copilot Chat: thoughts, file reads/edits, commands, messages) ---------- */
+
+var FEED_LIMIT=300;
+var FEED_ACTIONS={
+  read:{icon:'description',running:'Liest',done:'Gelesen'},
+  search:{icon:'search',running:'Durchsucht',done:'Durchsucht'},
+  edit:{icon:'edit_note',running:'Bearbeitet',done:'Bearbeitet'},
+  create:{icon:'note_add',running:'Erstellt',done:'Erstellt'},
+  delete:{icon:'delete',running:'Löscht',done:'Gelöscht'},
+  shell:{icon:'terminal',running:'Führt aus',done:'Ausgeführt'},
+  todo:{icon:'checklist',running:'Aktualisiert Aufgaben',done:'Aufgaben aktualisiert'},
+  other:{icon:'build',running:'Werkzeug',done:'Werkzeug'}
+};
+var FEED_NOTE_ICONS={info:'info',warn:'warning',error:'error',success:'check_circle'};
+
+// Folds Copilot job events into the feed: thoughts, messages, the task prompt and tool calls with their results.
+function copilotFeed(feed,events){
+  (events||[]).forEach(function(event){
+    var key='c'+event.seq,kind=event.kind;
+    if(kind==='tool'){
+      feed.push({key:key,kind:'tool',id:event.id||'',action:event.action||'other',target:event.target||'',tool:event.tool||'',title:event.title||'',status:'running'});
+    }else if(kind==='tool-result'){
+      var item=null;
+      for(var index=feed.length-1;index>=0&&!item;index--){
+        if(feed[index].kind==='tool'&&feed[index].status==='running'&&(!event.id||feed[index].id===event.id))item=feed[index];
+      }
+      if(!item){
+        item={key:key,kind:'tool',id:event.id||'',action:event.action||'other',target:'',title:String(event.title||'').replace(/^(Fertig|Fehlgeschlagen): /,'')};
+        feed.push(item);
+      }
+      var edits=event.edits||[];
+      item.status=event.ok===false?'fail':'ok';
+      item.detail=event.detail||'';item.diff=event.diff||'';item.output=event.output||'';
+      if(edits.length&&edits.every(function(edit){return edit.kind==='create';}))item.action='create';
+      if(!item.target&&edits.length)item.target=edits.map(function(edit){return edit.path;}).join(', ');
+    }else if(kind==='reasoning')feed.push({key:key,kind:'thought',text:event.detail||event.title||''});
+    else if(kind==='message')feed.push({key:key,kind:'message',text:event.detail||event.title||''});
+    else if(kind==='prompt')feed.push({key:key,kind:'prompt',title:event.title||'Auftrag',text:event.detail||''});
+    else if(kind==='error'||kind==='warn'||kind==='done'||kind==='info'||(kind==='permission'&&event.ok===false)){
+      feed.push({key:key,kind:'note',level:kind==='permission'?'warn':kind==='done'?'success':kind,text:event.title||''});
+    }
+  });
+  if(feed.length>FEED_LIMIT)feed.splice(0,feed.length-FEED_LIMIT);
+  return feed;
+}
+
+// Live view of a streamed dashboard answer: prose becomes messages, every change block a file action with its diff.
+function editStreamFeed(text,done){
+  var feed=[],prose=[],file=null,mode=null,pending=null,count=0;
+  var source=String(text||'').replace(/\r\n/g,'\n').replace(/<think>([\s\S]*?)(?:<\/think>|$)/gi,function(_all,thought){
+    if(thought.trim())feed.push({key:'d'+(count++),kind:'thought',text:thought.trim()});
+    return '';
+  });
+  function flushProse(){
+    var value=prose.join('\n').trim();prose=[];
+    if(value){feed.push({key:'d'+(count++),kind:'message',text:value});file=null;}
+  }
+  function open(action,path){
+    flushProse();
+    if(!file||file.target!==path||file.action!==action){
+      file={key:'d'+(count++),kind:'tool',action:action,target:path||'unbekannte Datei',lines:[],closed:false};
+      feed.push(file);
+    }
+    file.closed=false;
+    return file;
+  }
+  source.split('\n').forEach(function(line){
+    if(mode==='search'){if(DIVIDER.test(line))mode='replace';else file.lines.push('-'+line);return;}
+    if(mode==='replace'||mode==='content'){
+      if((mode==='replace'?REPLACE_END:CONTENT_END).test(line)){mode=null;file.closed=true;}
+      else file.lines.push('+'+line);
+      return;
+    }
+    var header=line.match(EDIT_HEADER),start;
+    if(header&&cleanPath(header[2])){
+      var path=cleanPath(header[2]);
+      if(/LÖSCHEN|LOESCHEN|DELETE/i.test(header[1])){open('delete',path).closed=true;pending=null;}
+      else pending={path:path,isNew:/NEU|NEW/i.test(header[1])};
+      return;
+    }
+    if((start=line.match(SEARCH_START))){
+      var inline=cleanPath(start[1]);
+      open(pending&&pending.isNew?'create':'edit',inline&&looksLikePath(inline)?inline:pending?pending.path:file&&file.target).lines.push('@@');
+      mode='search';return;
+    }
+    if(CONTENT_START.test(line)){open('create',pending?pending.path:file&&file.target);mode='content';return;}
+    if(FENCE.test(line))return;
+    prose.push(line);
+  });
+  flushProse();
+  feed.forEach(function(item){
+    if(item.kind!=='tool')return;
+    item.diff=item.lines.join('\n');
+    item.status=item.closed?'ok':done?'fail':'running';
+    delete item.lines;delete item.closed;
+  });
+  return feed;
+}
+
+function feedHeadline(text){
+  var value=String(text||'').trim(),bold=value.match(/^\*\*(.+?)\*\*/);
+  return clip(bold?bold[1]:value.split('\n')[0].replace(/^#+\s*/,''),200);
+}
+
+function feedRich(text){
+  return esc(text).replace(/\*\*([^*\n]+)\*\*/g,'<strong>$1</strong>').replace(/`([^`\n]+)`/g,'<code>$1</code>');
+}
+
+function diffStat(diff){
+  var stat={added:0,removed:0};
+  String(diff||'').split('\n').forEach(function(line){
+    if(line.charAt(0)==='+'&&line.indexOf('+++')!==0)stat.added++;
+    else if(line.charAt(0)==='-'&&line.indexOf('---')!==0)stat.removed++;
+  });
+  return stat;
+}
+
+// Items shown in the live panel: the feed plus what is streaming right now (thought, message, running tool output, intent).
+function liveFeedItems(live){
+  var items=live.feed.map(function(item){return live.done&&item.status==='running'?Object.assign({},item,{status:'fail'}):item;}),stream=live.stream||{};
+  (stream.running||[]).forEach(function(run){
+    for(var index=items.length-1;index>=0;index--){
+      if(items[index].kind==='tool'&&items[index].id===run.id){items[index]=Object.assign({},items[index],{output:run.output||'',progress:run.progress||''});break;}
+    }
+  });
+  if(stream.reasoning)items.push({key:'live-thought-'+live.feed.length,kind:'thought',text:stream.reasoning,live:true});
+  if(stream.message)items.push({key:'live-message',kind:'message',text:stream.message,live:true});
+  if(!live.done)items.push({key:'live-status',kind:'status',text:stream.intent?stream.intent+' …':items.length?'KI arbeitet …':'Warte auf erste Antwort der KI …'});
+  return items;
+}
+
+function feedItemHtml(item){
+  var attrs=' data-feed-key="'+esc(item.key)+'"';
+  if(item.kind==='thought'){
+    var headline=feedHeadline(item.text),whole=!item.live&&String(item.text||'').trim()===headline;
+    var thoughtHead=icon(item.live?'progress_activity':'psychology',item.live?'ds-spin ds-feed-icon':'ds-feed-icon')
+      +'<span class="ds-feed-verb">'+(item.live?'Denkt nach':'Nachgedacht')+'</span><span class="ds-feed-target">'+feedRich(headline)+'</span>';
+    // A one-line thought is shown completely; longer ones expand like the thinking blocks in Copilot Chat.
+    if(whole)return '<div class="ds-feed-thought is-short"'+attrs+'>'+thoughtHead+'</div>';
+    return '<details class="ds-feed-thought'+(item.live?' is-live':'')+'"'+attrs+'><summary>'+thoughtHead+'</summary>'
+      +'<div class="ds-feed-text">'+feedRich(item.text)+'</div></details>';
+  }
+  if(item.kind==='message')return '<div class="ds-feed-msg'+(item.live?' is-live':'')+'"'+attrs+'>'+feedRich(item.text)+'</div>';
+  if(item.kind==='prompt'){
+    return '<details class="ds-feed-prompt"'+attrs+'><summary>'+icon('person','ds-feed-icon')+'<span class="ds-feed-verb">'+esc(item.title)+'</span></summary>'
+      +'<div class="ds-feed-text">'+esc(item.text)+'</div></details>';
+  }
+  if(item.kind==='note')return '<div class="ds-feed-note is-'+esc(item.level)+'"'+attrs+'>'+icon(FEED_NOTE_ICONS[item.level]||'info','ds-feed-icon')+'<span>'+esc(item.text)+'</span></div>';
+  if(item.kind==='status')return '<div class="ds-feed-status"'+attrs+'>'+icon('progress_activity','ds-spin ds-feed-icon')+'<span>'+esc(item.text)+'</span></div>';
+  var meta=FEED_ACTIONS[item.action]||FEED_ACTIONS.other,running=item.status==='running';
+  var verb=item.action==='other'||!FEED_ACTIONS[item.action]?(item.tool||String(item.title||'Werkzeug').split(':')[0]):running?meta.running:meta.done;
+  var stat=item.diff?diffStat(item.diff):null;
+  var head=icon(running?'progress_activity':meta.icon,running?'ds-spin ds-feed-icon':'ds-feed-icon')
+    +'<span class="ds-feed-verb">'+esc(verb)+'</span>'
+    +(item.target?'<code class="ds-feed-target" title="'+esc(item.target)+'">'+esc(item.target)+'</code>':'')
+    +(stat&&(stat.added||stat.removed)?'<span class="ds-diffstat"><span class="is-add">+'+stat.added+'</span> <span class="is-del">−'+stat.removed+'</span></span>':'')
+    +(item.progress?'<span class="ds-feed-progress">'+esc(item.progress)+'</span>':'')
+    +(item.status==='fail'?icon('error','ds-feed-state'):item.status==='ok'?icon('check','ds-feed-state'):'');
+  var body=item.diff?renderDiff(item.diff):'';
+  var output=item.output||(item.detail&&(item.status==='fail'||/^(shell|search|todo|other)$/.test(item.action))?item.detail:'');
+  if(output)body+='<pre class="ds-feed-out">'+esc(output)+'</pre>';
+  var cls='ds-feed-tool is-'+esc(item.status||'ok')+' is-'+esc(item.action||'other');
+  return body?'<details class="'+cls+'"'+attrs+'><summary>'+head+'</summary>'+body+'</details>':'<div class="'+cls+'"'+attrs+'>'+head+'</div>';
+}
+
+// Keyed update so streaming does not reset scroll position or the open/closed state of entries.
+function renderFeed(box,items){
+  if(box.getAttribute('data-mode')!=='feed'){box.textContent='';box.setAttribute('data-mode','feed');}
+  if(!box._feedBound){
+    box._feedBound=true;
+    box.addEventListener('toggle',function(event){
+      var key=event.target&&event.target.getAttribute&&event.target.getAttribute('data-feed-key');
+      if(key)ui.feedOpen[key]=event.target.open;
+    },true);
+  }
+  var existing={};
+  Array.prototype.forEach.call(box.children,function(node){existing[node.getAttribute('data-feed-key')]=node;});
+  items.forEach(function(item,index){
+    var html=feedItemHtml(item),node=existing[item.key];
+    delete existing[item.key];
+    if(!node||node._feedHtml!==html){
+      var template=document.createElement('template');
+      template.innerHTML=html;
+      var fresh=template.content.firstElementChild;
+      fresh._feedHtml=html;
+      if(fresh.tagName==='DETAILS'){
+        var remembered=ui.feedOpen[item.key];
+        fresh.open=remembered!==undefined?remembered:node&&node.tagName==='DETAILS'?node.open:!!item.live;
+      }
+      if(node)box.replaceChild(fresh,node);
+      node=fresh;
+    }
+    if(box.children[index]!==node)box.insertBefore(node,box.children[index]||null);
+  });
+  Object.keys(existing).forEach(function(key){box.removeChild(existing[key]);});
+}
 
 function sleep(ms){return new Promise(function(resolve){setTimeout(resolve,ms);});}
 
@@ -2008,6 +2207,7 @@ function buildCopilotPrompt(session,step,knowledge){
     '- Halte Architektur, Stil und Konventionen des Projekts ein; vollständiger, lauffähiger Code ohne Platzhalter.',
     '- Keine Git-Befehle (commit, push, checkout, branch …): Commit und Push übernimmt das Dashboard.',
     '- Geheimnis-Dateien (.env, Schlüssel) weder lesen noch ändern.',
+    '- Schreibe vor jedem Arbeitsschritt (Dateien suchen, lesen, ändern, Befehle ausführen) 1–2 kurze Sätze, was du vorhast und warum – der Nutzer verfolgt deine Überlegungen live.',
     shell?'- Du darfst Tests oder Build ausführen, um deine Änderung zu prüfen.':'- Shell-Befehle sind nicht verfügbar; das Dashboard prüft Syntax und Tests nach deinem Lauf.',
     '- Beende deine Arbeit mit einer Zeile "ZUSAMMENFASSUNG: <ein Satz>". Ist nichts zu ändern, antworte stattdessen "KEINE ÄNDERUNGEN – <Begründung>".'
   ].filter(function(line){return line!=='';}).join('\n');
@@ -2016,10 +2216,15 @@ function buildCopilotPrompt(session,step,knowledge){
 // Starts (or continues) the Copilot session for this step and mirrors its events into the studio log until it is done.
 async function runCopilotTurn(session,step,label,prompt,followUp){
   var runner=runners[session.id];
-  await api('POST','/api/dev/copilot/run',{sessionId:session.id,prompt:prompt,model:session.settings.copilotModel||'',
+  var start=await api('POST','/api/dev/copilot/run',{sessionId:session.id,prompt:prompt,model:session.settings.copilotModel||'',
     allowShell:!!session.settings.copilotShell,followUp:!!followUp});
-  var since=0,tools=0,snapshot=null,started=Date.now(),activity=[];
-  session.live={purpose:label+' · Copilot',text:'',startedAt:started,chars:0};
+  // The server job keeps its events across follow-ups; only events from this turn's prompt on are new.
+  var since=Math.max(0,(Number(start&&start.seq)||0)-1),tools=0,snapshot=null,started=Date.now();
+  var previous=session.live;
+  var keep=followUp&&previous&&previous.feed&&previous.stepId===step.id;
+  if(!keep)ui.feedOpen={};
+  session.live={purpose:label+' · Copilot',text:'',startedAt:started,chars:keep?previous.chars:0,feed:keep?previous.feed:[],stepId:step.id,stream:null};
+  renderLive(session);
   for(;;){
     if(runner&&runner.controller&&runner.controller.signal.aborted){
       await api('POST','/api/dev/copilot/abort',{sessionId:session.id}).catch(function(){});
@@ -2030,17 +2235,14 @@ async function runCopilotTurn(session,step,label,prompt,followUp){
       if(event.kind==='tool')tools++;
       var level=COPILOT_LOG_LEVEL[event.kind]||'info';
       if(event.ok===false&&level!=='error')level='warn';
-      log(session,level,label+' · Copilot',event.title,event.detail||undefined);
+      log(session,level,label+' · Copilot',event.kind==='reasoning'?'Überlegung: '+event.title:event.title,event.detail||event.diff||undefined);
     });
     since=snapshot.seq||since;
-    (snapshot.events||[]).forEach(function(event){
-      if(event.kind==='tool'||event.kind==='message'||event.kind==='error'||(event.kind==='permission'&&event.ok===false))activity.push(formatTime(event.t)+'  '+event.title);
-    });
-    if(activity.length>40)activity.splice(0,activity.length-40);
     if(session.live){
-      // Live panel: running activity feed of the agent plus the message it is currently writing.
-      session.live.text=activity.join('\n')+(snapshot.live?'\n\n'+snapshot.live:'');
-      session.live.chars=session.live.text.length;
+      var live=session.live;
+      copilotFeed(live.feed,snapshot.events);
+      live.stream={reasoning:snapshot.reasoning||'',message:snapshot.live||'',intent:snapshot.intent||'',running:snapshot.running||[]};
+      (snapshot.events||[]).forEach(function(event){if(event.kind==='reasoning'||event.kind==='message')live.chars+=String(event.detail||'').length;});
       scheduleLive(session);
     }
     setStepPhase(session,step,'generate','active','Copilot arbeitet · '+tools+' Werkzeugaufrufe · '+(snapshot.edited||[]).length+' Datei(en) bearbeitet'
@@ -2048,7 +2250,7 @@ async function runCopilotTurn(session,step,label,prompt,followUp){
     if(snapshot.status!=='starting'&&snapshot.status!=='running')break;
     await sleep(COPILOT_POLL_MS);
   }
-  if(session.live)session.live.done=true;
+  if(session.live){session.live.stream=null;session.live.done=true;renderLive(session);}
   var usage=snapshot.usage||{};
   log(session,'ai',label,'Copilot-Lauf beendet ('+snapshot.status+') nach '+formatDuration(Date.now()-started)+': '+tools+' Werkzeugaufrufe, '
     +(usage.requests||0)+' Modellaufrufe, '+(usage.input||0).toLocaleString('de-DE')+' Eingabe- / '+(usage.output||0).toLocaleString('de-DE')+' Ausgabe-Tokens'
@@ -4203,6 +4405,8 @@ function renderNow(){
   var main=root.querySelector('.ds-main'),mainScroll=main?main.scrollTop:0;
   var list=document.getElementById('ds-log-list');
   var logStick=!list||list.scrollHeight-list.scrollTop-list.clientHeight<40,logScroll=list?list.scrollTop:0;
+  var liveBox=document.getElementById('ds-live-text');
+  var liveStick=!liveBox||liveBox.scrollHeight-liveBox.scrollTop-liveBox.clientHeight<30,liveScroll=liveBox?liveBox.scrollTop:0;
   var active=document.activeElement,key=active&&root.contains(active)?focusKey(active):null;
   var selection=key&&typeof active.selectionStart==='number'?[active.selectionStart,active.selectionEnd]:null;
   var openDetails={};
@@ -4225,6 +4429,8 @@ function renderNow(){
   }
   if(window.LocalOllama&&typeof window.LocalOllama.bindProviderSelect==='function')window.LocalOllama.bindProviderSelect(root);
   if(session)renderLive(session);
+  liveBox=document.getElementById('ds-live-text');
+  if(liveBox&&!liveStick)liveBox.scrollTop=liveScroll;
   if(session&&ui.view!=='list')mountLive(session);
 }
 
@@ -5071,7 +5277,7 @@ function renderSide(session){
   var filters=[['all','Alle'],['ai','KI'],['git','Git'],['file','Dateien'],['problems','Probleme']];
   var entries=session.log.filter(logPassesFilter).slice(-LOG_RENDER_LIMIT);
   return '<aside class="ds-side">'
-    +'<details class="ds-live" data-ds-keep="live" open><summary>'+icon('stream')+'KI-Live-Ausgabe <span id="ds-live-meta" class="ds-live-meta"></span></summary><pre id="ds-live-text" class="ds-live-text"></pre></details>'
+    +'<details class="ds-live" data-ds-keep="live" open><summary>'+icon('stream')+'KI-Live-Ausgabe <span id="ds-live-meta" class="ds-live-meta"></span></summary><div id="ds-live-text" class="ds-live-text" role="log" aria-live="polite"></div></details>'
     +'<div class="ds-log-head"><h4>'+icon('receipt_long')+'Protokoll <span id="ds-log-count" class="ds-count">'+session.log.length+'</span></h4>'
     +'<div class="ds-log-tools">'+filters.map(function(item){return '<button type="button" class="ds-filter'+(ui.logFilter===item[0]?' is-active':'')+'" data-ds-action="log-filter" data-filter="'+item[0]+'">'+item[1]+'</button>';}).join('')
     +'<label class="ds-verbose" title="Zeigt vollständige Prompts und KI-Antworten"><input type="checkbox" data-ds-action="toggle-verbose"'+(ui.verbose?' checked':'')+'>Verbose</label>'
@@ -5119,14 +5325,21 @@ function scheduleLive(session){
 
 function renderLive(session){
   if(typeof document==='undefined'||!ui.open||ui.minimized||ui.sessionId!==session.id)return;
-  var pre=document.getElementById('ds-live-text'),meta=document.getElementById('ds-live-meta');
-  if(!pre)return;
+  var box=document.getElementById('ds-live-text'),meta=document.getElementById('ds-live-meta');
+  if(!box)return;
   var live=session.live;
-  var stick=pre.scrollHeight-pre.scrollTop-pre.clientHeight<30;
-  pre.textContent=live?(live.text.length>16000?'…'+live.text.slice(-16000):live.text)||'Warte auf erste Antwort der KI …':'Keine laufende KI-Anfrage.';
-  pre.classList.toggle('is-idle',!live);
-  if(stick)pre.scrollTop=pre.scrollHeight;
-  if(meta)meta.textContent=live?live.purpose+' · '+formatChars(live.chars||0)+(live.done?' · fertig':''):'';
+  var stick=box.scrollHeight-box.scrollTop-box.clientHeight<30;
+  if(live&&live.feed){
+    renderFeed(box,liveFeedItems(live));
+    box.classList.remove('is-idle');
+  }else{
+    box.setAttribute('data-mode','text');
+    box.textContent=live?(live.text.length>16000?'…'+live.text.slice(-16000):live.text)||'Warte auf erste Antwort der KI …':'Keine laufende KI-Anfrage.';
+    box.classList.toggle('is-idle',!live);
+  }
+  if(stick)box.scrollTop=box.scrollHeight;
+  var actions=live&&live.feed?live.feed.filter(function(item){return item.kind==='tool';}).length:0;
+  if(meta)meta.textContent=live?live.purpose+(actions?' · '+actions+' Aktion'+(actions===1?'':'en'):'')+' · '+formatChars(live.chars||0)+(live.done?' · fertig':''):'';
 }
 
 function renderDock(){
@@ -5550,7 +5763,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderBrowserCard:renderBrowserCard,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,copilotFeed:copilotFeed,editStreamFeed:editStreamFeed,liveFeedItems:liveFeedItems,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderBrowserCard:renderBrowserCard,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

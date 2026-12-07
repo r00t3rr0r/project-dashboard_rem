@@ -924,6 +924,39 @@ test('with GitHub Copilot as engine a step is implemented by the agent, validate
   assert.match(api.buildReport(session),/- Umsetzung: GitHub Copilot \(Agent\) · Modell claude-sonnet-5/);
 });
 
+test('live feed shows thoughts, file reads/edits, commands and messages like Copilot Chat',()=>{
+  const {api}=load();
+  const plain=value=>JSON.parse(JSON.stringify(value));
+  const feed=api.copilotFeed([],[
+    {seq:1,kind:'prompt',title:'Auftrag an Copilot',detail:'Bitte divide()'},
+    {seq:2,kind:'reasoning',title:'**Datei prüfen**',detail:'**Datei prüfen**\nIch lese calc.py.'},
+    {seq:3,kind:'tool',id:'a',action:'read',target:'calc.py',title:'view: calc.py'},
+    {seq:4,kind:'tool',id:'b',action:'edit',target:'calc.py',title:'edit: calc.py'},
+    {seq:5,kind:'tool-result',id:'a',ok:true,detail:'1| def add'},
+    {seq:6,kind:'tool-result',id:'b',ok:true,diff:'-a\n+b\n+c',edits:[{kind:'edit',path:'calc.py'}]},
+    {seq:7,kind:'tool',id:'n',action:'create',target:'new.py'},
+    {seq:8,kind:'tool',id:'c',action:'shell',target:'pytest'},
+    {seq:9,kind:'permission',ok:false,title:'Abgelehnt – Shell'},
+    {seq:10,kind:'message',title:'Erledigt',detail:'Erledigt.\nZUSAMMENFASSUNG: divide()'}
+  ]);
+  assert.deepEqual(plain(feed.map(item=>item.kind)),['prompt','thought','tool','tool','tool','tool','note','message']);
+  assert.deepEqual(plain(feed.slice(2,4).map(item=>[item.action,item.target,item.status])),[['read','calc.py','ok'],['edit','calc.py','ok']]);
+  assert.equal(feed[3].diff,'-a\n+b\n+c');
+  const items=api.liveFeedItems({feed,stream:{reasoning:'Nächster Gedanke',message:'Ich ',intent:'Running tests',running:[{id:'c',output:'1 passed'}]}});
+  assert.equal(items.find(item=>item.id==='c').output,'1 passed');
+  assert.deepEqual(plain(items.slice(-3).map(item=>[item.kind,!!item.live])),[['thought',true],['message',true],['status',false]]);
+  assert.equal(items[items.length-1].text,'Running tests …');
+  const finished=api.liveFeedItems({feed,done:true,stream:null});
+  assert.equal(finished.find(item=>item.id==='n').status,'fail','unfinished tools are not shown as running after the turn');
+  assert.ok(!finished.some(item=>item.kind==='status'));
+
+  const streamed=api.editStreamFeed('<think>Plan</think>Ich ergänze divide().\nDATEI: calc.py\n<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE\nNEUE DATEI: util.py\n<<<<<<< CONTENT\nprint(1)',false);
+  assert.deepEqual(plain(streamed.map(item=>[item.kind,item.action||'',item.target||'',item.status||''])),
+    [['thought','','',''],['message','','',''],['tool','edit','calc.py','ok'],['tool','create','util.py','running']]);
+  assert.equal(streamed[2].diff,'@@\n-x = 1\n+x = 2');
+  assert.equal(api.editStreamFeed('NEUE DATEI: util.py\n<<<<<<< CONTENT\nprint(1)',true)[0].status,'fail');
+});
+
 function planningFetch(calls){
   return async(url,init)=>{
     const body=init&&init.body?JSON.parse(init.body):{};

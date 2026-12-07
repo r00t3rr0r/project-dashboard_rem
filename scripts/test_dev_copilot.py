@@ -53,6 +53,41 @@ class PermissionPolicyTest(unittest.TestCase):
         self.assertEqual(dev_copilot._tool_title('view', {'path': os.path.join(self.workspace, 'src', 'app.js')}, self.workspace), 'view: src/app.js')
         self.assertEqual(dev_copilot._tool_title('bash', {'command': 'cd ' + self.workspace + ' && npm test'}, self.workspace), 'bash: npm test')
 
+    def test_events_describe_thoughts_and_file_actions_for_the_live_view(self):
+        from copilot.session_events import SessionEventType as T
+        job = dev_copilot.Job('s1', self.workspace, '', False)
+        handle = dev_copilot._event_handler(job)
+
+        def emit(kind, **data):
+            handle(types.SimpleNamespace(type=kind, data=types.SimpleNamespace(**data), agent_id=None))
+
+        emit(T.ASSISTANT_REASONING_DELTA, delta_content='**Struktur prüfen**\nIch lese ', reasoning_id='r1')
+        self.assertIn('Struktur', job.snapshot(0)['reasoning'])
+        emit(T.ASSISTANT_INTENT, intent='Exploring codebase')
+        emit(T.TOOL_EXECUTION_START, tool_call_id='i', tool_name='report_intent', arguments={'intent': 'x'})
+        emit(T.TOOL_EXECUTION_COMPLETE, tool_call_id='i', success=True, error=None, result=None, file_edits=None)
+        emit(T.TOOL_EXECUTION_START, tool_call_id='a', tool_name='view', arguments={'path': os.path.join(self.workspace, 'src', 'app.js')})
+        emit(T.TOOL_EXECUTION_START, tool_call_id='b', tool_name='edit',
+             arguments={'path': os.path.join(self.workspace, 'src', 'app.js'), 'old_str': 'a', 'new_str': 'b'})
+        emit(T.TOOL_EXECUTION_START, tool_call_id='c', tool_name='bash', arguments={'command': 'npm test'})
+        emit(T.TOOL_SHELL_OUTPUT, tool_call_id='c', text='ok 1\n', sequence=1)
+        self.assertEqual(job.snapshot(0)['running'], [{'id': 'c', 'output': 'ok 1\n', 'progress': ''}])
+        emit(T.TOOL_EXECUTION_COMPLETE, tool_call_id='b', success=True, error=None,
+             result=types.SimpleNamespace(content='done', detailed_content='diff --git a' + os.path.join(self.workspace, 'src', 'app.js') + '\n-a\n+b\n'),
+             file_edits=[types.SimpleNamespace(kind=types.SimpleNamespace(value='edit'), path=os.path.join(self.workspace, 'src', 'app.js'))])
+        emit(T.ASSISTANT_MESSAGE, content='Jetzt prüfe ich die Tests.', tool_requests=[object()])
+        emit(T.ASSISTANT_MESSAGE, content='Erledigt.\nZUSAMMENFASSUNG: ok', tool_requests=None)
+        events = job.snapshot(0)['events']
+        self.assertEqual([event['kind'] for event in events], ['intent', 'reasoning', 'tool', 'tool', 'tool', 'tool-result', 'reasoning', 'message'])
+        self.assertEqual(events[1]['title'], '**Struktur prüfen**')
+        self.assertEqual(job.snapshot(0)['reasoning'], '')
+        self.assertEqual([(event['action'], event['target']) for event in events[2:5]], [('read', 'src/app.js'), ('edit', 'src/app.js'), ('shell', 'npm test')])
+        result = events[5]
+        self.assertEqual((result['id'], result['action'], result['diff']), ('b', 'edit', 'diff --git a/src/app.js\n-a\n+b'))
+        self.assertEqual(result['edits'], [{'kind': 'edit', 'path': 'src/app.js'}])
+        self.assertEqual(job.edited, ['src/app.js'])
+        self.assertEqual(job.messages, ['Erledigt.\nZUSAMMENFASSUNG: ok'])
+
     def test_runtime_environment_drops_secrets_and_dashboard_settings(self):
         os.environ.update(PROJECT_DASHBOARD_X='1', MY_API_KEY='k', GH_TOKEN='t', LANG_TEST_OK='1')
         try:
