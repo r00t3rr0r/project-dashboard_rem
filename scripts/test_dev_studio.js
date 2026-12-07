@@ -485,6 +485,59 @@ test('after the implementation the server for the live check starts by itself; t
   assert.equal(starts,3,'a server started before the latest commit is restarted');
 });
 
+test('with Copilot the verification checks actively with shell and browser, and Copilot fixes approved findings',async()=>{
+  const calls=[];
+  let diffs=0;
+  const fetch=async(url,init)=>{
+    const body=init&&init.body?JSON.parse(init.body):{};
+    calls.push({url,body});
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url==='/api/dev/capabilities')return reply({runtimeEnabled:true,checksEnabled:true,browserAvailable:false,copilotBrowser:true});
+    if(url==='/api/dev/files')return reply({files:[]});
+    if(url==='/api/dev/runtime/start')return reply({ok:true,state:'starting'});
+    if(url.startsWith('/api/dev/runtime?'))return reply({state:'running',port:4321,logs:[]});
+    if(url==='/api/dev/copilot/run')return reply({ok:true,status:'starting',seq:1});
+    if(url.startsWith('/api/dev/copilot/job')){
+      const verify=calls.filter(call=>call.url==='/api/dev/copilot/run').length===1;
+      return reply({ok:true,status:'idle',seq:2,events:[{seq:2,kind:'tool',id:'b',action:'browser',target:'http://127.0.0.1:4321/'}],
+        lastMessage:verify?'ZUSAMMENFASSUNG: Division geprüft.\nBEFUND: Division durch null stürzt ab\nSCHWERE: hoch\nBESCHREIBUNG: divide() fängt b == 0 nicht ab.\nBELEG: curl /api/div?a=1&b=0 → 500\nENDE':'ZUSAMMENFASSUNG: Fehler abgefangen'});
+    }
+    if(url==='/api/dev/diff'){diffs++;return reply({ok:true,files:diffs===2?[{path:'tmp.log'}]:diffs>=3?[{path:'calc.py',added:2,removed:0}]:[],added:2,removed:0,patch:'PATCH'});}
+    if(url==='/api/dev/syntax')return reply({ok:true,syntax:[]});
+    if(url==='/api/dev/commit')return reply({sha:'f'.repeat(40)});
+    if(url==='/api/dev/runtime/stop')return reply({ok:true,portFree:true});
+    return reply({ok:true});
+  };
+  const {api}=load({fetch,LocalOllama:{generate:async()=>({text:JSON.stringify({runtime:{startCommand:'python3 app.py'},apiTests:[],browser:null}),model:'m'})}});
+  const session=api.createSession({id:'p1',title:'Rechner',github:{owner:'acme',repo:'calc'}});
+  api.sessions[session.id]=session;
+  Object.assign(session,{request:'Division ergänzen',title:'Division',status:'verifying',execution:{commits:[]},analysis:{tree:['app.py','calc.py']}});
+  Object.assign(session.settings,{engine:'copilot',workBranch:'ki/x',autoPush:false});
+  session.plan=api.normalizePlan({steps:[{title:'divide()',files:['calc.py']}]});
+  session.plan.steps[0].status='done';
+  session.verification={runtime:{startCommand:'python3 app.py',readyPath:'/'},options:{autoRecheck:false}};
+  await api.runVerificationRound(session);
+  const round=session.verification.rounds[0];
+  assert.equal(round.status,'done',round.error);
+  const runs=calls.filter(call=>call.url==='/api/dev/copilot/run');
+  assert.equal(runs[0].body.mode,'verify');
+  assert.equal(runs[0].body.allowShell,true);
+  assert.equal(runs[0].body.browser,true);
+  assert.match(runs[0].body.prompt,/läuft isoliert unter http:\/\/127\.0\.0\.1:4321[\s\S]*browser_check[\s\S]*Ändere keine Dateien der Arbeitskopie/);
+  assert.ok(calls.some(call=>call.url==='/api/dev/revert'),'changes made by check commands are reset');
+  assert.equal(round.phases.find(phase=>phase.id==='agent').status,'done');
+  assert.equal(round.phases.find(phase=>phase.id==='analysis').status,'skipped');
+  assert.equal(round.findings.length,1);
+  assert.equal(round.findings[0].decision,'accepted','severe findings without edit blocks are preselected for Copilot');
+
+  await api.applyFindings(session);
+  const fix=calls.filter(call=>call.url==='/api/dev/copilot/run')[1];
+  assert.equal(fix.body.mode,'implement');
+  assert.match(fix.body.prompt,/Division durch null stürzt ab[\s\S]*Beleg: curl/);
+  assert.ok(round.findings[0].applied);
+  assert.deepEqual(JSON.parse(JSON.stringify(round.fixCommit.files)),['calc.py']);
+});
+
 test('a round whose server never becomes ready stops it instead of leaving it behind',async()=>{
   const calls=[];
   const fetch=async(url,init)=>{

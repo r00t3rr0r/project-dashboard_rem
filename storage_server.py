@@ -47,6 +47,8 @@ KNOWLEDGE_DRAFT_DIR = os.path.join(ROOT, 'data', 'project-knowledge-drafts')
 MEETINGS_DIR = os.path.join(ROOT, 'data', 'meetings')
 TASK_ATTACHMENT_DIR = os.path.join(ROOT, 'data', 'task-attachments')
 DEV_WORKSPACE_DIR = os.path.join(ROOT, 'data', 'dev-workspaces')
+# Temporary files of Copilot runs (preview pages, test scripts); one directory per run, removed when the run ends.
+DEV_SCRATCH_DIR = os.path.join(ROOT, 'data', 'dev-scratch')
 DEV_SESSIONS_DIR = os.path.join(ROOT, 'data', 'dev-sessions')
 HOST = os.environ.get('PROJECT_DASHBOARD_STORAGE_HOST', '0.0.0.0')
 PORT = int(os.environ.get('PROJECT_DASHBOARD_STORAGE_PORT', '8766'))
@@ -3132,6 +3134,7 @@ class StorageHandler(BaseHTTPRequestHandler):
                 result = {'ok': True, 'checksEnabled': DEV_CHECKS_ENABLED, 'maxEdits': dev_workspace.MAX_EDITS,
                           'runtimeEnabled': DEV_CHECKS_ENABLED, 'browserAvailable': DEV_CHECKS_ENABLED and dev_browser.available(),
                           'liveAvailable': DEV_CHECKS_ENABLED and dev_live.available(),
+                          'copilotBrowser': DEV_CHECKS_ENABLED and dev_browser.available(),
                           'clientVersion': asset_version('modules/dev-studio.js')}
             elif parsed.path == '/api/dev/sessions':
                 result = {'ok': True, 'sessions': dev_workspace.list_sessions(DEV_SESSIONS_DIR, param('projectId'))}
@@ -3269,10 +3272,15 @@ class StorageHandler(BaseHTTPRequestHandler):
         session_id = dev_workspace.validate_session_id(payload.get('sessionId'))
         if path == '/api/dev/copilot/run':
             workspace, _meta = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)
-            # Shell commands execute project code, so they follow the same switch as checks and verification.
+            # Shell commands and the browser tool execute project code, so they follow the same switch as checks
+            # and verification; the dashboard's own port stays closed to the browser tool.
+            allow_shell = DEV_CHECKS_ENABLED and payload.get('allowShell') is True
             return dev_copilot.run(session_id, workspace, payload.get('prompt'), payload.get('model') or '',
-                                   allow_shell=DEV_CHECKS_ENABLED and payload.get('allowShell') is True,
-                                   follow_up=payload.get('followUp') is True)
+                                   allow_shell=allow_shell, follow_up=payload.get('followUp') is True,
+                                   mode='verify' if payload.get('mode') == 'verify' else 'implement',
+                                   scratch_root=DEV_SCRATCH_DIR,
+                                   browser=allow_shell and payload.get('browser') is not False and dev_browser.available(),
+                                   blocked_ports=(PORT,))
         if path == '/api/dev/copilot/abort':
             return dev_copilot.abort(session_id)
         if path == '/api/dev/copilot/close':
@@ -4037,6 +4045,8 @@ def run_hosting_monitor():
 
 if __name__ == '__main__':
     init_db()
+    # Leftovers of runs interrupted by a crash; every Copilot run creates its own scratch directory.
+    shutil.rmtree(DEV_SCRATCH_DIR, ignore_errors=True)
     httpd = DashboardHTTPServer((HOST, PORT), StorageHandler)
     threading.Thread(target=run_hosting_monitor, daemon=True, name='hosting-monitor').start()
     print(f'Storage server listening on http://{HOST}:{PORT}')

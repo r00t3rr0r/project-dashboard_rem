@@ -9,6 +9,9 @@ PORT=${PROJECT_DASHBOARD_STORAGE_PORT:-8766}
 PYTHON_BIN=${PROJECT_DASHBOARD_PYTHON_BIN:-python3}
 ADMIN_PIN=${PROJECT_DASHBOARD_ADMIN_PIN:-1337}
 TRUSTED_ORIGINS=${PROJECT_DASHBOARD_TRUSTED_ORIGINS:-}
+# KI-Entwicklung: shell commands, checks, verification server and browser run project code on this machine.
+# On by default for this local start; disable with PROJECT_DASHBOARD_DEV_CHECKS=0.
+DEV_CHECKS=${PROJECT_DASHBOARD_DEV_CHECKS:-1}
 
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
   echo "[ERROR] Python executable not found: $PYTHON_BIN"
@@ -36,6 +39,7 @@ echo "  host:   $HOST"
 echo "  port:   $PORT"
 echo "  python: $PYTHON_BIN"
 echo "  trusted origins: $TRUSTED_ORIGINS"
+echo "  dev checks/shell: $DEV_CHECKS (PROJECT_DASHBOARD_DEV_CHECKS)"
 echo ""
 if [[ -n "$LAN_IP" ]]; then
   echo "Open from this Mac:    http://127.0.0.1:$PORT/app.html"
@@ -52,4 +56,5 @@ exec env \
   PROJECT_DASHBOARD_STORAGE_PORT="$PORT" \
   PROJECT_DASHBOARD_ADMIN_PIN="$ADMIN_PIN" \
   PROJECT_DASHBOARD_TRUSTED_ORIGINS="$TRUSTED_ORIGINS" \
+  PROJECT_DASHBOARD_DEV_CHECKS="$DEV_CHECKS" \
   "$PYTHON_BIN" storage_server.py

@@ -45,6 +45,39 @@ class PermissionPolicyTest(unittest.TestCase):
         self.assertFalse(self.decide('shell', allow_shell=True, full_command_text='cat /Users/x/.ssh/id_rsa',
                                      possible_paths=['/Users/x/.ssh/id_rsa']))
 
+    def test_verification_keeps_the_working_copy_read_only_and_allows_scratch_and_local_servers(self):
+        scratch = os.path.join(self.tmp.name, 'scratch')
+        os.makedirs(scratch)
+
+        def decide(kind, mode, **fields):
+            return dev_copilot.decide_permission(kind, request(**fields), self.workspace, True, mode, scratch, (8766,))[0]
+
+        self.assertTrue(decide('write', 'implement', file_name='src/app.js'))
+        self.assertFalse(decide('write', 'verify', file_name='src/app.js'))
+        self.assertTrue(decide('read', 'verify', path=os.path.join(self.workspace, 'src', 'app.js')))
+        self.assertTrue(decide('write', 'verify', file_name=os.path.join(scratch, 'preview.html')))
+        self.assertTrue(decide('shell', 'verify', full_command_text='ls', possible_paths=[os.path.join(scratch, 'x')]))
+        self.assertTrue(decide('url', 'verify', url='http://127.0.0.1:5123/'))
+        self.assertTrue(decide('url', 'verify', url='http://127.0.0.1:$PORT/index.html'))
+        self.assertFalse(decide('url', 'verify', url='http://127.0.0.1:$(cat x)/'))
+        self.assertFalse(decide('url', 'verify', url='http://127.0.0.1:8766/api/kv'))
+        self.assertFalse(decide('url', 'verify', url='https://example.com/'))
+        self.assertFalse(dev_copilot.decide_permission('url', request(url='http://127.0.0.1:5123/'), self.workspace, False)[0])
+        self.assertEqual(dev_copilot._relative_text('cat ' + os.path.join(scratch, 'preview.html'), self.workspace, scratch), 'cat scratch/preview.html')
+
+    def test_browser_check_only_opens_local_pages_and_files_of_the_run(self):
+        import dev_browser
+        scratch = os.path.join(self.tmp.name, 'scratch')
+        os.makedirs(scratch)
+        with open(os.path.join(scratch, 'preview.html'), 'w') as handle:
+            handle.write('<p>x</p>')
+        roots = [self.workspace, scratch]
+        self.assertEqual(dev_browser.local_target('http://localhost:5000/a', roots), 'http://localhost:5000/a')
+        self.assertTrue(dev_browser.local_target(os.path.join(scratch, 'preview.html'), roots).startswith('file://'))
+        for url in ('https://example.com/', 'http://127.0.0.1:8766/', '/etc/hosts', 'file:///etc/hosts', 'javascript:alert(1)'):
+            with self.assertRaises(dev_browser.BrowserError, msg=url):
+                dev_browser.local_target(url, roots, (8766,))
+
     def test_web_mcp_and_memory_are_rejected(self):
         for kind in ('url', 'mcp', 'memory', 'extension-launch'):
             self.assertFalse(self.decide(kind), kind)

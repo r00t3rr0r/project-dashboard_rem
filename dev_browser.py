@@ -7,8 +7,10 @@ isolated app, and the app never runs inside the dashboard's own origin.
 """
 
 import base64
+import os
 import threading
 import time
+import urllib.parse
 
 MAX_STEPS = 40
 MAX_PARALLEL = 2
@@ -230,6 +232,85 @@ def stop(session_id):
     if run:
         run.stop_requested = True
     return {'ok': True}
+
+
+INSPECT_TIMEOUT_MS = 20000
+_LOCAL_HOSTS = ('127.0.0.1', 'localhost', '::1')
+
+
+def local_target(url, roots, blocked_ports=()):
+    """URL for an agent page check: http(s) on this machine or a file inside one of ``roots`` (absolute or relative to
+    the first root). Anything else is rejected, so the check never reaches other hosts or files of the server."""
+    value = str(url or '').strip()
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme in ('http', 'https'):
+        if (parsed.hostname or '') not in _LOCAL_HOSTS:
+            raise BrowserError('Nur lokale Adressen (127.0.0.1/localhost) können geöffnet werden.')
+        if (parsed.port or (443 if parsed.scheme == 'https' else 80)) in blocked_ports:
+            raise BrowserError('Das Dashboard selbst kann nicht geöffnet werden; starte die Anwendung auf einem eigenen Port.')
+        return value
+    if parsed.scheme not in ('', 'file') or not roots:
+        raise BrowserError('Erlaubt sind http://127.0.0.1:<port>/… oder Dateien der Arbeitskopie bzw. des Scratch-Verzeichnisses.')
+    path = urllib.parse.unquote(parsed.path) if parsed.scheme == 'file' else value
+    full = os.path.realpath(path if os.path.isabs(path) else os.path.join(roots[0], path))
+    for root in roots:
+        root = os.path.realpath(root)
+        if full == root or full.startswith(root + os.sep):
+            if not os.path.isfile(full):
+                raise BrowserError('Datei nicht gefunden: ' + path)
+            return 'file://' + urllib.parse.quote(full)
+    raise BrowserError('Die Datei liegt außerhalb der Arbeitskopie und des Scratch-Verzeichnisses.')
+
+
+def inspect_page(url, steps=None, roots=(), full_page=False, blocked_ports=()):
+    """Opens a local page headless, runs optional steps and returns screenshot (JPEG), title, visible text and errors."""
+    if not available():
+        raise BrowserError('Playwright ist auf dem Server nicht installiert (pip install playwright && playwright install chromium).', status=501)
+    target = local_target(url, list(roots), blocked_ports)
+    steps = normalize_steps(steps) if steps else []
+    parsed = urllib.parse.urlparse(target)
+    base_url = parsed.scheme + '://' + parsed.netloc if parsed.scheme in ('http', 'https') else ''
+    report = {'url': target, 'steps': [], 'console': [], 'pageErrors': [], 'network': []}
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_context(viewport=VIEWPORT).new_page()
+            page.set_default_timeout(STEP_TIMEOUT_MS)
+            page.on('console', lambda message: message.type in ('error', 'warning') and len(report['console']) < 50 and report['console'].append(
+                {'type': message.type, 'text': message.text[:400]}))
+            page.on('pageerror', lambda error: len(report['pageErrors']) < 30 and report['pageErrors'].append(str(error)[:600]))
+            page.on('response', lambda response: response.status >= 400 and len(report['network']) < 50 and report['network'].append(
+                {'status': response.status, 'url': response.url[:300], 'method': response.request.method}))
+            page.on('requestfailed', lambda request: len(report['network']) < 50 and report['network'].append(
+                {'status': 0, 'url': request.url[:300], 'method': request.method, 'error': str(request.failure or '')[:200]}))
+            try:
+                response = page.goto(target, wait_until='load', timeout=INSPECT_TIMEOUT_MS)
+                report['status'] = response.status if response is not None else None
+            except Exception as exc:
+                raise BrowserError('Seite konnte nicht geladen werden: ' + str(exc).split('\nCall log:')[0][:400])
+            for index, step in enumerate(steps):
+                entry = _result_entry(index, step)
+                try:
+                    if step['action'] == 'goto' and not base_url:
+                        raise AssertionError('goto mit Pfad ist nur bei http-Seiten möglich.')
+                    _execute(page, step, base_url)
+                    entry['status'] = 'passed'
+                except Exception as exc:
+                    entry['status'] = 'failed'
+                    entry['error'] = str(exc).split('\nCall log:')[0][:400]
+                report['steps'].append(entry)
+            page.wait_for_timeout(400)
+            report['finalUrl'] = page.url
+            report['title'] = page.title()[:300]
+            try:
+                report['text'] = page.locator('body').inner_text(timeout=3000)[:4000]
+            except Exception:
+                report['text'] = ''
+            report['screenshot'] = page.screenshot(type='jpeg', quality=70, full_page=bool(full_page))
+        finally:
+            browser.close()
+    return report
 
 
 def snapshot(session_id, since_frame=-1):

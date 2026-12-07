@@ -496,27 +496,40 @@ Fortschritt. Sitzungen (Auftrag, Analyse, Plan, Notizen, vollständiges Protokol
 Das Protokoll ist nach KI/Git/Dateien/Problemen filterbar, „Verbose“ zeigt vollständige Prompts und KI-Antworten.
 
 **GitHub Copilot als Umsetzungs-KI:** Im Auftrag lässt sich unter „Umsetzung durch“ statt der Dashboard-KI
-„GitHub Copilot“ wählen (Modell, optional „Copilot darf Tests/Build ausführen“). Dann setzt der Copilot-Agent jeden
+„GitHub Copilot“ wählen (Modell, „Copilot darf auf dem Server Befehle ausführen und aktiv prüfen“ – standardmäßig an).
+Dann setzt der Copilot-Agent jeden
 Planschritt selbst in der Arbeitskopie um: Er liest, durchsucht und bearbeitet Dateien wie in Copilot CLI. Studio
 und Protokoll zeigen live jeden Werkzeugaufruf, jede Freigabe oder Ablehnung und seine Nachrichten. Anschließend
 prüft das Dashboard Diff, Syntax und den optionalen Prüfbefehl; Fehler gehen als Folgeauftrag an dieselbe
 Copilot-Sitzung. Commit, Push, Prüfung, Projektwissen-Abgleich und Abschluss bleiben beim Dashboard, Analyse und
-Planung bei der Dashboard-KI. Voraussetzungen auf dem Server:
+Planung bei der Dashboard-KI.
+
+Mit freigegebenen Befehlen prüft Copilot aktiv: Er führt Tests, Build und Linter aus, startet bei Bedarf lokale Server
+(127.0.0.1, freier Port) und öffnet Oberflächen mit dem Werkzeug `browser_check` (Headless-Chromium auf dem Server:
+Screenshot, sichtbarer Text, Konsolen-/JavaScript-/Netzwerkfehler). Temporäre Dateien wie Vorschauseiten legt er in
+einem eigenen Scratch-Verzeichnis pro Lauf an (`data/dev-scratch/`, wird danach gelöscht, nie committet). In der
+**Prüfung** kommt die Phase „Aktive Prüfung (Copilot)“ hinzu: Copilot prüft die laufende Anwendung des Prüfservers
+mit Befehlen, HTTP-Anfragen und Browser, ohne Dateien der Arbeitskopie zu ändern (Schreiben dort ist gesperrt;
+dennoch per Befehl veränderte Dateien werden zurückgesetzt), und liefert Befunde mit Schwere und Beleg. Freigegebene
+Befunde ohne Korrekturblock behebt Copilot selbst („Von Copilot beheben“); das Dashboard prüft Syntax, committet und
+startet die nächste Runde. Screenshots und Befehlsausgaben erscheinen in der KI-Live-Ausgabe. Voraussetzungen auf dem Server:
 
 - `pip install microsoft-copilot-sdk` (lädt beim ersten Start die Copilot-Laufzeit; vorab: `python3 -m copilot download-runtime`)
 - GitHub CLI angemeldet (`gh auth login`) mit einem Konto mit Copilot-Abo; verwendet wird `gh auth token`
   (klassische `ghp_`-Tokens unterstützt Copilot nicht). Der Token verlässt den Server nicht.
 
 Jede Copilot-Aktion läuft durch eine Freigaberegel: Lesen und Schreiben nur in der Arbeitskopie (nicht in `.git`,
-keine `.env`-/Schlüsseldateien), Shell-Befehle nur mit `PROJECT_DASHBOARD_DEV_CHECKS=1` und aktivierter Option,
-niemals verändernde Git-Befehle oder `sudo`; Webzugriffe, MCP-Server (auch der GitHub-MCP-Server) und das
+keine `.env`-/Schlüsseldateien; in der Prüfung nur lesen, Schreiben nur im Scratch-Verzeichnis), Shell-Befehle nur
+mit `PROJECT_DASHBOARD_DEV_CHECKS=1` und aktivierter Option, niemals verändernde Git-Befehle oder `sudo`; Webzugriffe
+nur auf selbst gestartete lokale Server (nicht auf den Dashboard-Port), MCP-Server (auch der GitHub-MCP-Server) und das
 Copilot-Gedächtnis sind gesperrt. Die Laufzeit erhält eine Umgebung ohne Secrets und Dashboard-Variablen und
 speichert ihre Daten unter `data/copilot-home/`.
 
 Jede Sitzung arbeitet in einem eigenen Klon unter `data/dev-workspaces/<sitzung>`. Commits landen ausschließlich
 im separaten Arbeits-Branch, nie im Basis-Branch. Für Push und Pull Request wird ein GitHub Token benötigt
 (Projekt, Mitarbeiterprofil oder zentraler Token). Prüfbefehle führen KI-generierten Code auf dem Server aus und
-sind deshalb standardmäßig aus; freischalten mit `PROJECT_DASHBOARD_DEV_CHECKS=1`.
+sind deshalb im Server standardmäßig aus; freischalten mit `PROJECT_DASHBOARD_DEV_CHECKS=1`. Das lokale Startskript
+`scripts/start-lan-server.sh` setzt die Variable standardmäßig auf `1` (abschalten mit `PROJECT_DASHBOARD_DEV_CHECKS=0`).
 
 ### Projektwissen und Hosting
 

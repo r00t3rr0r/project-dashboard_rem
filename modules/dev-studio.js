@@ -75,7 +75,7 @@ var LEVEL_META={
 var DEFAULT_SETTINGS={
   baseBranch:'',workBranch:'',workBranchManual:false,autoPush:true,createPullRequest:true,docsCommit:true,
   checkCommand:'',verify:true,maxRepairAttempts:3,contextTokens:32768,contextChars:60000,knowledgeChars:14000,maxOutputTokens:8192,
-  engine:'dashboard',copilotModel:'',copilotShell:false,taskKind:'auto',autoExecute:true
+  engine:'dashboard',copilotModel:'',agentShell:true,taskKind:'auto',autoExecute:true
 };
 
 var sessions={};
@@ -259,6 +259,8 @@ async function loadCopilotStatus(force){
 }
 
 function usesCopilot(session){return session.settings.engine==='copilot';}
+// Copilot may run commands on the server (tests, build, local servers, browser check) when the server allows it.
+function agentShell(session){return usesCopilot(session)&&!!session.settings.agentShell&&!!(capabilities&&capabilities.checksEnabled);}
 
 async function loadCapabilities(){
   if(capabilities&&!capabilities.unavailable)return capabilities;
@@ -2000,6 +2002,7 @@ var FEED_ACTIONS={
   delete:{icon:'delete',running:'Löscht',done:'Gelöscht'},
   shell:{icon:'terminal',running:'Führt aus',done:'Ausgeführt'},
   todo:{icon:'checklist',running:'Aktualisiert Aufgaben',done:'Aufgaben aktualisiert'},
+  browser:{icon:'travel_explore',running:'Öffnet im Browser',done:'Im Browser geprüft'},
   other:{icon:'build',running:'Werkzeug',done:'Werkzeug'}
 };
 var FEED_NOTE_ICONS={info:'info',warn:'warning',error:'error',success:'check_circle'};
@@ -2021,7 +2024,7 @@ function copilotFeed(feed,events){
       }
       var edits=event.edits||[];
       item.status=event.ok===false?'fail':'ok';
-      item.detail=event.detail||'';item.diff=event.diff||'';item.output=event.output||'';
+      item.detail=event.detail||'';item.diff=event.diff||'';item.output=event.output||'';item.image=event.image||'';
       if(edits.length&&edits.every(function(edit){return edit.kind==='create';}))item.action='create';
       if(!item.target&&edits.length)item.target=edits.map(function(edit){return edit.path;}).join(', ');
     }else if(kind==='reasoning')feed.push({key:key,kind:'thought',text:event.detail||event.title||''});
@@ -2148,7 +2151,8 @@ function feedItemHtml(item){
     +(item.progress?'<span class="ds-feed-progress">'+esc(item.progress)+'</span>':'')
     +(item.status==='fail'?icon('error','ds-feed-state'):item.status==='ok'?icon('check','ds-feed-state'):'');
   var body=item.diff?renderDiff(item.diff):'';
-  var output=item.output||(item.detail&&(item.status==='fail'||/^(shell|search|todo|other)$/.test(item.action))?item.detail:'');
+  if(item.image&&/^data:image\/(?:jpeg|png);base64,/.test(item.image))body+='<a class="ds-feed-shot" href="'+esc(item.image)+'" target="_blank" rel="noopener" title="Screenshot in voller Größe öffnen"><img src="'+esc(item.image)+'" alt="Screenshot: '+esc(item.target||'')+'" loading="lazy"></a>';
+  var output=item.output||(item.detail&&(item.status==='fail'||/^(shell|search|todo|browser|other)$/.test(item.action))?item.detail:'');
   if(output)body+='<pre class="ds-feed-out">'+esc(output)+'</pre>';
   var cls='ds-feed-tool is-'+esc(item.status||'ok')+' is-'+esc(item.action||'other');
   return body?'<details class="'+cls+'"'+attrs+'><summary>'+head+'</summary>'+body+'</details>':'<div class="'+cls+'"'+attrs+'>'+head+'</div>';
@@ -2190,7 +2194,7 @@ function sleep(ms){return new Promise(function(resolve){setTimeout(resolve,ms);}
 
 function buildCopilotPrompt(session,step,knowledge){
   var plan=session.plan,index=plan.steps.indexOf(step),single=plan.steps.length===1;
-  var shell=!!(session.settings.copilotShell&&capabilities&&capabilities.checksEnabled);
+  var shell=agentShell(session),browser=shell&&!!capabilities.copilotBrowser;
   return [
     'Du arbeitest in der Arbeitskopie des Repositories '+session.repo.owner+'/'+session.repo.repo+' (aktuelles Verzeichnis, Branch '+session.settings.workBranch+'). '+(single?'Setze den folgenden Auftrag direkt und vollständig um.':'Setze genau EINEN Schritt eines Implementierungsplans um.'),
     '','## '+(single?'Auftrag':'Gesamtauftrag (Hintergrund)'),clip(session.request,1500),
@@ -2208,22 +2212,25 @@ function buildCopilotPrompt(session,step,knowledge){
     '- Keine Git-Befehle (commit, push, checkout, branch …): Commit und Push übernimmt das Dashboard.',
     '- Geheimnis-Dateien (.env, Schlüssel) weder lesen noch ändern.',
     '- Schreibe vor jedem Arbeitsschritt (Dateien suchen, lesen, ändern, Befehle ausführen) 1–2 kurze Sätze, was du vorhast und warum – der Nutzer verfolgt deine Überlegungen live.',
-    shell?'- Du darfst Tests oder Build ausführen, um deine Änderung zu prüfen.':'- Shell-Befehle sind nicht verfügbar; das Dashboard prüft Syntax und Tests nach deinem Lauf.',
+    shell?'- Prüfe deine Änderung aktiv, bevor du fertig bist: führe passende Tests, Build oder Linter aus'+(browser?'; Oberflächen öffnest du mit browser_check – über einen lokal gestarteten Server oder eine temporäre Vorschauseite im Scratch-Verzeichnis':'')+'. Behebe, was dabei auffällt.'
+      :'- Shell-Befehle sind nicht verfügbar; das Dashboard prüft Syntax und Tests nach deinem Lauf.',
     '- Beende deine Arbeit mit einer Zeile "ZUSAMMENFASSUNG: <ein Satz>". Ist nichts zu ändern, antworte stattdessen "KEINE ÄNDERUNGEN – <Begründung>".'
   ].filter(function(line){return line!=='';}).join('\n');
 }
 
-// Starts (or continues) the Copilot session for this step and mirrors its events into the studio log until it is done.
-async function runCopilotTurn(session,step,label,prompt,followUp){
-  var runner=runners[session.id];
+// Starts (or continues) the Copilot session and mirrors its events into log and live view until it is done. Without a
+// plan step (verification) progress goes to options.onPoll; options.mode 'verify' keeps the working copy read-only.
+async function runCopilotTurn(session,step,label,prompt,followUp,options){
+  var opts=options||{},runner=runners[session.id],shell=agentShell(session);
   var start=await api('POST','/api/dev/copilot/run',{sessionId:session.id,prompt:prompt,model:session.settings.copilotModel||'',
-    allowShell:!!session.settings.copilotShell,followUp:!!followUp});
+    allowShell:shell,browser:shell&&!!(capabilities&&capabilities.copilotBrowser),mode:opts.mode||'implement',followUp:!!followUp});
   // The server job keeps its events across follow-ups; only events from this turn's prompt on are new.
   var since=Math.max(0,(Number(start&&start.seq)||0)-1),tools=0,snapshot=null,started=Date.now();
   var previous=session.live;
-  var keep=followUp&&previous&&previous.feed&&previous.stepId===step.id;
+  var feedId=step?step.id:opts.feedId||'';
+  var keep=followUp&&previous&&previous.feed&&previous.stepId===feedId;
   if(!keep)ui.feedOpen={};
-  session.live={purpose:label+' · Copilot',text:'',startedAt:started,chars:keep?previous.chars:0,feed:keep?previous.feed:[],stepId:step.id,stream:null};
+  session.live={purpose:label+' · Copilot',text:'',startedAt:started,chars:keep?previous.chars:0,feed:keep?previous.feed:[],stepId:feedId,stream:null};
   renderLive(session);
   for(;;){
     if(runner&&runner.controller&&runner.controller.signal.aborted){
@@ -2245,8 +2252,9 @@ async function runCopilotTurn(session,step,label,prompt,followUp){
       (snapshot.events||[]).forEach(function(event){if(event.kind==='reasoning'||event.kind==='message')live.chars+=String(event.detail||'').length;});
       scheduleLive(session);
     }
-    setStepPhase(session,step,'generate','active','Copilot arbeitet · '+tools+' Werkzeugaufrufe · '+(snapshot.edited||[]).length+' Datei(en) bearbeitet'
+    if(step)setStepPhase(session,step,'generate','active','Copilot arbeitet · '+tools+' Werkzeugaufrufe · '+(snapshot.edited||[]).length+' Datei(en) bearbeitet'
       +(snapshot.model?' · '+snapshot.model:''));
+    if(opts.onPoll)await opts.onPoll(snapshot,tools);
     if(snapshot.status!=='starting'&&snapshot.status!=='running')break;
     await sleep(COPILOT_POLL_MS);
   }
@@ -2797,6 +2805,7 @@ var VERIFY_PHASES=[
   {id:'runtime',title:'Prüfserver starten',icon:'dns'},
   {id:'api',title:'Funktionstests',icon:'api'},
   {id:'browser',title:'Live-Browser',icon:'travel_explore'},
+  {id:'agent',title:'Aktive Prüfung (Copilot)',icon:'smart_toy'},
   {id:'analysis',title:'KI-Auswertung',icon:'bug_report'}
 ];
 var SEVERITY_LABELS={hoch:'Hoch',mittel:'Mittel',niedrig:'Niedrig'};
@@ -3278,7 +3287,8 @@ function buildTestPlanPrompt(session,codeText,manifestText){
   ].filter(function(line){return line!=='';}).join('\n');
 }
 
-function buildAnalysisFindingsPrompt(session,round,codeText){
+// Results of the automatic checks of a round (failed API tests, browser run, server log) for AI evaluation.
+function roundResultsText(session,round){
   var failed=(round.tests||[]).filter(function(test){return test.result&&!test.passed;});
   var passed=(round.tests||[]).filter(function(test){return test.passed;}).length;
   var browser=round.browser&&round.browser.result;
@@ -3293,16 +3303,22 @@ function buildAnalysisFindingsPrompt(session,round,codeText){
   }
   var logs=(session.verification.runtimeLogs||[]).slice(-40).map(function(entry){return entry.text;}).join('\n');
   return [
-    'Du bist Senior-Entwickler und QA. Werte die Prüfergebnisse einer gerade umgesetzten Entwicklung aus und finde Fehler in der Implementierung.',
-    '','## Auftrag',session.request,'','## Umgesetzte Schritte',implementationSummary(session),
-    '','## Funktionstests: '+passed+' bestanden, '+failed.length+' fehlgeschlagen',
+    '## Funktionstests: '+passed+' bestanden, '+failed.length+' fehlgeschlagen',
     failed.map(function(test){
       return '### '+test.name+'\n'+test.method+' '+test.path+(test.body!==null&&test.body!==undefined?'\nBody: '+clip(typeof test.body==='string'?test.body:JSON.stringify(test.body),600):'')
         +'\nErwartet: '+JSON.stringify(test.expect)+'\nErhalten: HTTP '+(test.result.status||'–')+(test.result.error?' '+test.result.error:'')
         +'\nAntwort (Auszug): '+clip(test.result.body||'',800)+'\nAbweichungen: '+test.failures.join('; ');
     }).join('\n\n')||'Keine fehlgeschlagenen Tests.',
     browserText?'\n## Browser-Prüfung\n'+browserText:'',
-    logs?'\n## Server-Log (letzte Zeilen)\n'+clip(logs,4000):'',
+    logs?'\n## Server-Log (letzte Zeilen)\n'+clip(logs,4000):''
+  ].filter(function(line){return line!=='';}).join('\n');
+}
+
+function buildAnalysisFindingsPrompt(session,round,codeText){
+  return [
+    'Du bist Senior-Entwickler und QA. Werte die Prüfergebnisse einer gerade umgesetzten Entwicklung aus und finde Fehler in der Implementierung.',
+    '','## Auftrag',session.request,'','## Umgesetzte Schritte',implementationSummary(session),
+    '',roundResultsText(session,round),
     '','## Aktueller Code',codeText||'Nicht verfügbar.',
     '','## Ausgabeformat (strikt)',
     'ZUSAMMENFASSUNG: <ein bis zwei Sätze>',
@@ -3315,6 +3331,120 @@ function buildAnalysisFindingsPrompt(session,round,codeText){
     '- SEARCH muss exakt aus dem gezeigten Code stammen und genau einmal vorkommen; Zeilennummern gehören nicht zum Code.',
     '- Wenn es keine Fehler gibt, antworte nur: KEINE BEFUNDE'
   ].filter(function(line){return line!=='';}).join('\n');
+}
+
+/* ---------- active verification and corrections by GitHub Copilot ---------- */
+
+// Findings without a correction block can be fixed by Copilot itself; others need their edit blocks.
+function findingFixable(session,finding){return !!(finding.edits.length||usesCopilot(session));}
+
+function buildCopilotVerifyPrompt(session,round,runtime){
+  var v=session.verification,url='http://127.0.0.1:'+runtime.port,browser=!!(capabilities&&capabilities.copilotBrowser);
+  return [
+    'Du bist QA-Ingenieur und prüfst aktiv die soeben umgesetzte Entwicklung im Repository '+session.repo.owner+'/'+session.repo.repo
+      +' (aktuelles Verzeichnis = Arbeitskopie, Branch '+session.settings.workBranch+').',
+    '','## Auftrag',clip(session.request,1500),'','## Umgesetzte Schritte',implementationSummary(session),
+    '','## Geänderte Dateien',changedFiles(session).join(', ')||'–',
+    '','## Laufende Anwendung','Das gesamte Projekt läuft isoliert unter '+url+' (Start: '+v.runtime.startCommand+'; bereit unter '+(v.runtime.readyPath||'/')
+      +'). Nutze diesen Server für HTTP- und Browser-Prüfungen; starte oder beende ihn nicht.',
+    v.focus.trim()?'\n## Prüfauftrag des Nutzers (besonders prüfen)\n'+v.focus.trim():'',
+    previousRoundsSummary(session)?'\n## Bisherige Prüfrunden\n'+previousRoundsSummary(session):'',
+    '','## Ergebnisse der automatischen Prüfung',roundResultsText(session,round),
+    '','## Vorgehen',
+    '- Prüfe die umgesetzten Funktionen aktiv und gründlich: lies den geänderten Code, führe vorhandene Tests, Build und Linter aus und rufe Endpunkte mit curl gegen '+url+' auf (auch Fehlerfälle).',
+    browser?'- Prüfe die Oberfläche mit browser_check ('+url+'/…) inklusive Interaktionen; für einzelne Komponenten kannst du temporäre Vorschauseiten im Scratch-Verzeichnis bauen und öffnen.':'',
+    '- Untersuche Auffälligkeiten der automatischen Prüfung und unterscheide echte Fehler von fehlerhaften Tests.',
+    '- Ändere keine Dateien der Arbeitskopie – Korrekturen folgen nach Freigabe durch den Nutzer. Temporäres nur im Scratch-Verzeichnis; beende selbst gestartete Prozesse.',
+    '- Schreibe vor jedem Prüfschritt 1–2 kurze Sätze, was du prüfst und warum – der Nutzer verfolgt die Prüfung live.',
+    '','## Abschlussbericht (strikt, als letzte Nachricht)',
+    'ZUSAMMENFASSUNG: <ein bis zwei Sätze: was geprüft wurde und das Ergebnis>',
+    'Für jeden Befund:','BEFUND: <kurzer Titel>','SCHWERE: hoch|mittel|niedrig','BESCHREIBUNG: <was ist falsch, wo im Code und wie es zu beheben ist>',
+    'BELEG: <Befehl mit Ausgabe, Anfrage oder Beobachtung im Browser>','ENDE',
+    '- Höchstens 6 Befunde, nur echte Fehler oder klare Abweichungen vom Auftrag. Gibt es keine, schreibe nach der Zusammenfassung: KEINE BEFUNDE'
+  ].filter(function(line){return line!=='';}).join('\n');
+}
+
+// Copilot checks the running project actively (commands, HTTP, browser) without changing the working copy and
+// reports findings; returns null when no usable report came back.
+async function copilotVerifyRound(session,round,runtime){
+  var label='Prüfung · Runde '+round.n,lastTouch=Date.now(),job=null;
+  setVerifyPhase(session,round,'agent','active','Copilot prüft aktiv …');
+  var before=await api('POST','/api/dev/diff',{sessionId:session.id});
+  try{
+    job=await runCopilotTurn(session,null,label,buildCopilotVerifyPrompt(session,round,runtime),false,{mode:'verify',feedId:'verify-'+round.id,
+      onPoll:async function(snapshot,tools){
+        setVerifyPhase(session,round,'agent','active','Copilot prüft · '+tools+' Aktionen'+(snapshot.intent?' · '+snapshot.intent:''));
+        // Requests of the agent go straight to the server port; polling keeps the isolated server from idling out.
+        if(Date.now()-lastTouch>60000){lastTouch=Date.now();await pollRuntime(session).catch(function(error){if(isAbort(error))throw error;});}
+      }});
+  }finally{
+    api('POST','/api/dev/copilot/close',{sessionId:session.id}).catch(function(){});
+  }
+  var after=await api('POST','/api/dev/diff',{sessionId:session.id});
+  if(!(before.files||[]).length&&(after.files||[]).length){
+    await api('POST','/api/dev/revert',{sessionId:session.id});
+    log(session,'warn',label,'Befehle der Prüfung haben Dateien der Arbeitskopie verändert ('+after.files.map(function(file){return file.path;}).join(', ')+') – zurückgesetzt.');
+  }
+  if(job.status==='error'){setVerifyPhase(session,round,'agent','error',job.error);log(session,'error',label,'Copilot: '+job.error);return null;}
+  var parsed=parseFindings(job.lastMessage||'');
+  if(!parsed.findings.length&&!parsed.none&&!parsed.summary){
+    setVerifyPhase(session,round,'agent','error','Kein Prüfbericht');
+    log(session,'warn',label,'Copilot hat keinen Prüfbericht im vereinbarten Format geliefert.',job.lastMessage||'');
+    return null;
+  }
+  parsed.findings.forEach(function(finding){finding.agent=true;});
+  setVerifyPhase(session,round,'agent','done',parsed.findings.length?parsed.findings.length+' Befund(e)':'Keine Befunde');
+  return parsed;
+}
+
+function buildCopilotFixPrompt(session,round,findings){
+  var shell=agentShell(session);
+  return [
+    'Behebe in der Arbeitskopie die folgenden Befunde aus Prüfrunde '+round.n+' der Entwicklung „'+(session.plan&&session.plan.title||session.title)+'“. Der Nutzer hat sie zur Korrektur freigegeben.',
+    '','## Auftrag der Entwicklung',clip(session.request,1200),
+    '','## Befunde',findings.map(function(finding,index){
+      return '### '+(index+1)+'. '+finding.title+' (Schwere: '+finding.severity+')'+(finding.description?'\n'+finding.description:'')+(finding.evidence?'\nBeleg: '+finding.evidence:'');
+    }).join('\n\n'),
+    '','## Regeln',
+    '- Behebe genau diese Befunde mit vollständigem, lauffähigem Code im Stil des Projekts; keine unbeteiligten Änderungen.',
+    '- Keine Git-Befehle: Commit und Push übernimmt das Dashboard. Geheimnis-Dateien (.env, Schlüssel) weder lesen noch ändern.',
+    '- Schreibe vor jedem Arbeitsschritt 1–2 kurze Sätze, was du vorhast und warum.',
+    shell?'- Prüfe die Korrektur aktiv (Tests, Build, Anfragen an die laufende Anwendung'+(capabilities&&capabilities.copilotBrowser?', browser_check':'')+'), bevor du fertig bist.':'',
+    '- Beende mit "ZUSAMMENFASSUNG: <ein Satz>".'
+  ].filter(function(line){return line!=='';}).join('\n');
+}
+
+// Copilot fixes approved findings in the working copy; the dashboard validates syntax and sends follow-ups on errors.
+async function fixFindingsWithCopilot(session,round,findings){
+  var label='Korrektur · Runde '+round.n,maxRepair=Math.max(0,Number(session.settings.maxRepairAttempts)||0),attempt=0,followUp=false;
+  var prompt=buildCopilotFixPrompt(session,round,findings);
+  try{
+    for(;;){
+      checkAbort(session);
+      var job=await runCopilotTurn(session,null,label+(attempt?' · Nachbesserung '+attempt:''),prompt,followUp,{feedId:'fix-'+round.id});
+      followUp=true;
+      if(job.status==='error'){
+        if(attempt>=maxRepair)throw new Error('Copilot: '+job.error);
+        attempt++;
+        prompt='Dein letzter Lauf wurde mit einem Fehler beendet ('+job.error+'). Setze die Korrektur fort.';
+        continue;
+      }
+      var syntax=await api('POST','/api/dev/syntax',{sessionId:session.id});
+      var diff=await api('POST','/api/dev/diff',{sessionId:session.id});
+      if(!(diff.files||[]).length)throw new Error('Copilot hat keine Änderungen vorgenommen'+(job.lastMessage?': '+clip(job.lastMessage,300):'.'));
+      if((syntax.syntax||[]).length){
+        syntax.syntax.forEach(function(item){log(session,'error',label,'Syntaxfehler in '+item.path+(item.line?':'+item.line:'')+' – '+item.message,item.excerpt);});
+        if(attempt>=maxRepair)throw new Error('Syntaxfehler nach der Korrektur: '+syntax.syntax.map(function(item){return item.path+(item.line?':'+item.line:'');}).join(', '));
+        attempt++;
+        prompt='Nach deinen Änderungen enthält der Code Syntaxfehler:\n'+syntaxProblemText(syntax.syntax)+'\nBehebe sie.';
+        continue;
+      }
+      log(session,'git',label,'Änderungen von Copilot: +'+(diff.added||0)+' / −'+(diff.removed||0)+' Zeilen in '+diff.files.length+' Dateien ('+diff.files.map(function(file){return file.path;}).join(', ')+').',diff.patch);
+      return diff.files.map(function(file){return file.path;});
+    }
+  }finally{
+    api('POST','/api/dev/copilot/close',{sessionId:session.id}).catch(function(){});
+  }
 }
 
 function setVerifyPhase(session,round,id,status,detail){
@@ -3583,8 +3713,24 @@ async function runVerificationRound(session){
         (round.browser.result.steps.length-failedSteps)+'/'+round.browser.result.steps.length+' Schritte');
     }else setVerifyPhase(session,round,'browser','skipped',!capabilities.browserAvailable?'Playwright nicht verfügbar':(v.options.browser?'Kein Szenario':'Deaktiviert'));
 
+    var agentReport=null;
+    if(agentShell(session)){
+      try{agentReport=await copilotVerifyRound(session,round,runtime);}
+      catch(agentError){
+        if(isAbort(agentError))throw agentError;
+        setVerifyPhase(session,round,'agent','error',agentError.message);
+        log(session,'warn','Prüfung','Aktive Prüfung durch Copilot fehlgeschlagen: '+agentError.message+' – die KI-Auswertung übernimmt.');
+      }
+      if(!agentReport)log(session,'info','Prüfung','Ohne Copilot-Bericht wertet die Dashboard-KI die automatischen Prüfungen aus.');
+    }else setVerifyPhase(session,round,'agent','skipped',usesCopilot(session)?'Befehle für Copilot nicht freigegeben':'Nur mit GitHub Copilot');
+
     var problems=roundProblems(round);
-    if(!problems.total&&!v.focus.trim()){
+    if(agentReport){
+      setVerifyPhase(session,round,'analysis','skipped','Von Copilot ausgewertet');
+      round.summary=agentReport.summary||(agentReport.findings.length?'':'Keine Befunde.');
+      round.findings=agentReport.findings;
+      adoptFindings(session,round);
+    }else if(!problems.total&&!v.focus.trim()){
       setVerifyPhase(session,round,'analysis','skipped','Keine Auffälligkeiten');
       round.summary='Alle Prüfungen bestanden.';
     }else{
@@ -3605,10 +3751,7 @@ async function runVerificationRound(session){
       }
       round.summary=parsed.summary||(parsed.findings.length?'':'Keine Befunde.');
       round.findings=parsed.findings;
-      round.findings.forEach(function(finding){
-        if(finding.severity==='hoch'&&finding.edits.length)finding.decision='accepted';
-        log(session,finding.edits.length?'warn':'info','Befund','['+SEVERITY_LABELS[finding.severity]+'] '+finding.title+(finding.edits.length?' – Korrektur für '+finding.edits.map(function(edit){return edit.path;}).join(', '):' – ohne Korrektur'),finding.description);
-      });
+      adoptFindings(session,round);
       setVerifyPhase(session,round,'analysis','done',round.findings.length+' Befund(e)');
     }
     round.status='done';
@@ -3635,17 +3778,42 @@ async function runVerificationRound(session){
   }
 }
 
+// Severe fixable findings are preselected; every finding is logged with how it would be corrected.
+function adoptFindings(session,round){
+  round.findings.forEach(function(finding){
+    if(finding.severity==='hoch'&&findingFixable(session,finding))finding.decision='accepted';
+    log(session,findingFixable(session,finding)?'warn':'info','Befund','['+SEVERITY_LABELS[finding.severity]+'] '+finding.title
+      +(finding.edits.length?' – Korrektur für '+finding.edits.map(function(edit){return edit.path;}).join(', '):findingFixable(session,finding)?' – Copilot kann ihn beheben':' – ohne Korrektur'),
+      [finding.description,finding.evidence?'Beleg: '+finding.evidence:''].filter(Boolean).join('\n'));
+  });
+}
+
 async function applyFindings(session){
   var round=currentRound(session);
   if(!round||isRunning(session))return;
-  var accepted=round.findings.filter(function(finding){return finding.decision==='accepted'&&finding.edits.length&&!finding.applied;});
-  if(!accepted.length){toast('Bitte mindestens einen Befund mit Korrektur zum Übernehmen markieren.',true);return;}
+  var accepted=round.findings.filter(function(finding){return finding.decision==='accepted'&&findingFixable(session,finding)&&!finding.applied;});
+  if(!accepted.length){toast('Bitte mindestens einen Befund zum Korrigieren markieren.',true);return;}
   startRunner(session,'verify');
   render();
   var applied=[],files=[];
+  var direct=accepted.filter(function(finding){return finding.edits.length;}),byAgent=accepted.filter(function(finding){return !finding.edits.length;});
   try{
-    for(var index=0;index<accepted.length;index++){
-      var finding=accepted[index];
+    // Copilot works first on a clean working copy, so a failed run can be reset without losing the direct corrections.
+    if(byAgent.length){
+      try{
+        var changed=await fixFindingsWithCopilot(session,round,byAgent);
+        byAgent.forEach(function(finding){finding.applied=true;finding.applyError='';applied.push(finding);});
+        changed.forEach(function(path){if(files.indexOf(path)===-1)files.push(path);});
+        log(session,'success','Korrektur','Copilot hat '+byAgent.length+' Befund(e) behoben.');
+      }catch(agentError){
+        if(isAbort(agentError))throw agentError;
+        byAgent.forEach(function(finding){finding.applyError=agentError.message;});
+        log(session,'error','Korrektur','Copilot konnte die Befunde nicht beheben: '+agentError.message);
+        await api('POST','/api/dev/revert',{sessionId:session.id}).catch(function(){});
+      }
+    }
+    for(var index=0;index<direct.length;index++){
+      var finding=direct[index];
       var edits=finding.edits.map(function(edit){
         var copy={op:edit.op,path:edit.path};
         if(edit.op==='replace'){copy.search=edit.search;copy.replace=edit.replace;}
@@ -4255,7 +4423,7 @@ function computeProgress(session){
     var parts=round.phases||[],partsDone=parts.filter(function(phase){return phase.status!=='pending'&&phase.status!=='active';}).length;
     var activePhase=parts.find(function(phase){return phase.status==='active';});
     if(round.status!=='running'){
-      var open=round.findings.filter(function(finding){return finding.decision!=='rejected'&&!finding.applied&&finding.edits.length;}).length;
+      var open=round.findings.filter(function(finding){return finding.decision!=='rejected'&&!finding.applied&&findingFixable(session,finding);}).length;
       return {percent:100,label:'Runde '+round.n+': '+(open?open+' Befund(e) zur Freigabe':(round.summary||'abgeschlossen'))};
     }
     return {percent:parts.length?Math.round((partsDone+(activePhase?0.5:0))/parts.length*100):0,
@@ -4567,7 +4735,7 @@ function renderEngineCard(session,locked){
     +'<option value="dashboard"'+(copilot?'':' selected')+'>Dashboard-KI ('+esc(providerLabel())+') – Änderungsblöcke</option>'
     +'<option value="copilot"'+(copilot?' selected':'')+'>GitHub Copilot – Agent bearbeitet die Arbeitskopie</option></select></label>'
     +(copilot?'<label class="ds-field"><span>Copilot-Modell</span><select data-ds-field="setting-copilotModel"><option value="">Standard (auto)</option>'+models+'</select></label>'
-      +'<label class="ds-check"><input type="checkbox" data-ds-field="setting-copilotShell"'+(s.copilotShell&&shellAllowed?' checked':'')+(shellAllowed?'':' disabled')+'><span>Copilot darf Tests/Build ausführen'+(shellAllowed?'':' (erfordert PROJECT_DASHBOARD_DEV_CHECKS=1)')+'</span></label>':'')
+      +'<label class="ds-check"><input type="checkbox" data-ds-field="setting-agentShell"'+(s.agentShell&&shellAllowed?' checked':'')+(shellAllowed?'':' disabled')+'><span>Copilot darf auf dem Server Befehle ausführen und aktiv prüfen (Tests, Build, lokale Server, Vorschauseiten'+(capabilities&&capabilities.copilotBrowser?', Browser':'')+') – in Umsetzung und Prüfung'+(shellAllowed?'':' (erfordert PROJECT_DASHBOARD_DEV_CHECKS=1)')+'</span></label>':'')
     +'</div>'+(copilot?'<p class="ds-engine-status">'+state+(status&&!copilotStatusLoading?' <button type="button" class="btn btn-secondary btn-sm" data-ds-action="copilot-recheck">'+icon('refresh')+'Erneut prüfen</button>':'')+'</p>'
       +'<p class="ds-hint">'+icon('info')+'Planung, Prüfung und Abschluss laufen weiter mit der Dashboard-KI. Copilot liest und bearbeitet nur Dateien der Arbeitskopie (keine .env/Schlüssel, kein Git, kein Web); Commit und Push übernimmt das Dashboard.</p>':'')
     +'</section>';
@@ -4889,7 +5057,7 @@ function renderFindings(session,round){
   var busy=isRunning(session);
   var counts={accepted:0,rejected:0,pending:0,applied:0};
   round.findings.forEach(function(finding){if(finding.applied)counts.applied++;else counts[finding.decision]++;});
-  var acceptable=round.findings.filter(function(finding){return finding.decision==='accepted'&&finding.edits.length&&!finding.applied;}).length;
+  var acceptable=round.findings.filter(function(finding){return finding.decision==='accepted'&&findingFixable(session,finding)&&!finding.applied;}).length;
   return '<section class="ds-card ds-findings"><h4>'+icon('bug_report')+'Befunde & Korrekturvorschläge <span class="ds-count">'+round.findings.length+'</span></h4>'
     +(round.summary?'<p class="ds-kp-summary">'+esc(round.summary)+'</p>':'')
     +'<ol class="ds-kp-list">'+round.findings.map(function(finding){
@@ -4898,7 +5066,7 @@ function renderFindings(session,round){
       return '<li class="ds-kp-item ds-finding is-'+state+'"><div class="ds-kp-head"><span class="ds-sev is-'+finding.severity+'">'+esc(SEVERITY_LABELS[finding.severity])+'</span>'
         +'<span class="ds-kp-target">'+esc(finding.title)+'</span><span class="ds-kp-decide">'
         +(finding.applied?'<span class="ds-applied">'+icon('task_alt')+'Korrigiert</span>'
-          :finding.edits.length?'<button type="button" class="ds-kp-btn is-accept'+(finding.decision==='accepted'?' is-active':'')+'" data-ds-action="finding-accept"'+attr+(busy?' disabled':'')+'>'+icon('check')+'Korrigieren</button>'
+          :findingFixable(session,finding)?'<button type="button" class="ds-kp-btn is-accept'+(finding.decision==='accepted'?' is-active':'')+'" data-ds-action="finding-accept"'+attr+(busy?' disabled':'')+'>'+icon(finding.edits.length?'check':'smart_toy')+(finding.edits.length?'Korrigieren':'Von Copilot beheben')+'</button>'
             +'<button type="button" class="ds-kp-btn is-reject'+(finding.decision==='rejected'?' is-active':'')+'" data-ds-action="finding-reject"'+attr+(busy?' disabled':'')+'>'+icon('close')+'Ablehnen</button>'
           :'<span class="ds-hint">ohne Korrektur</span>')
         +'</span></div>'

@@ -13,16 +13,19 @@ session has at most one job whose events are buffered for polling by the browser
 """
 
 import asyncio
+import base64
 import os
 import re
 import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
 
 import repo_search
 
 MAX_EVENTS = 2000
+MAX_EVENT_IMAGES = 8
 MAX_TEXT = 4000
 JOB_TIMEOUT_SECONDS = 45 * 60
 JOB_IDLE_CLOSE_SECONDS = 30 * 60
@@ -80,23 +83,43 @@ def _inside(workspace, path):
     return True, os.path.relpath(full, root).replace(os.sep, '/')
 
 
-def _path_policy(workspace, path, write):
+def _path_policy(workspace, path, write, mode='implement', scratch=''):
+    # Relative paths belong to the working copy (the agent's cwd); only absolute paths can point into the scratch dir.
+    if scratch and path and os.path.isabs(str(path)) and _inside(scratch, path)[0]:
+        rel = _inside(scratch, path)[1]
+        return True, ('Schreiben' if write else 'Lesen') + ' (Scratch): ' + rel
     inside, rel = _inside(workspace, path)
     if not inside:
-        return False, 'Zugriff ausserhalb der Arbeitskopie ist nicht erlaubt.'
+        return False, 'Zugriff ausserhalb der Arbeitskopie' + (' und des Scratch-Verzeichnisses' if scratch else '') + ' ist nicht erlaubt.'
     if rel == '.git' or rel.startswith('.git/'):
         return False, 'Das Git-Verzeichnis wird vom Dashboard verwaltet.'
     if rel != '.' and repo_search._SECRET_FILE.search(rel) and not repo_search._SECRET_FILE_ALLOWED.search(rel):
         return False, 'Geheimnis-Dateien (.env, Schluessel) sind gesperrt.'
+    if write and mode == 'verify':
+        return False, ('In der Pruefung wird die Arbeitskopie nicht veraendert. Lege temporaere Dateien (Vorschauseiten, '
+                       'Testskripte) im Scratch-Verzeichnis an' + (': ' + scratch if scratch else '') + '; Korrekturen folgen nach Freigabe.')
     return True, ('Schreiben' if write else 'Lesen') + ': ' + rel
 
 
-def decide_permission(kind, request, workspace, allow_shell):
+def _local_url(url, blocked_ports=()):
+    """Local servers the agent started itself (127.0.0.1/localhost), except the dashboard's own port. Commands often
+    name the port as a shell variable (``http://127.0.0.1:$PORT/``); such URLs are local as well."""
+    parsed = urllib.parse.urlparse(str(url or ''))
+    if parsed.scheme not in ('http', 'https') or (parsed.hostname or '') not in ('127.0.0.1', 'localhost', '::1'):
+        return False
+    try:
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+    except ValueError:
+        return bool(re.search(r':\$\{?[A-Za-z_]\w*\}?$', parsed.netloc))
+    return port not in blocked_ports
+
+
+def decide_permission(kind, request, workspace, allow_shell, mode='implement', scratch='', blocked_ports=()):
     """Returns (allowed, reason) for a Copilot permission request."""
     if kind == 'read':
-        return _path_policy(workspace, getattr(request, 'path', ''), False)
+        return _path_policy(workspace, getattr(request, 'path', ''), False, mode, scratch)
     if kind == 'write':
-        return _path_policy(workspace, getattr(request, 'file_name', '') or getattr(request, 'path', ''), True)
+        return _path_policy(workspace, getattr(request, 'file_name', '') or getattr(request, 'path', ''), True, mode, scratch)
     if kind == 'shell':
         command = str(getattr(request, 'full_command_text', '') or '')
         if not allow_shell:
@@ -107,12 +130,19 @@ def decide_permission(kind, request, workspace, allow_shell):
         if _PRIVILEGED.search(command):
             return False, 'Privilegierte Befehle sind gesperrt.'
         for path in getattr(request, 'possible_paths', None) or []:
-            if os.path.isabs(str(path)) and not _inside(workspace, str(path))[0] and not str(path).startswith(('/dev/', '/tmp/')):
+            path = str(path)
+            if (os.path.isabs(path) and not _inside(workspace, path)[0] and not (scratch and _inside(scratch, path)[0])
+                    and not path.startswith(('/dev/', '/tmp/'))):
                 return False, 'Der Befehl greift auf Pfade ausserhalb der Arbeitskopie zu.'
         return True, 'Befehl: ' + command[:300]
     if kind in ('custom-tool', 'hook'):
         return True, kind
+    if kind == 'url' and allow_shell and _local_url(getattr(request, 'url', ''), blocked_ports):
+        return True, 'Lokaler Server: ' + str(getattr(request, 'url', ''))[:300]
     labels = {'url': 'Webzugriffe', 'mcp': 'MCP-Server', 'memory': 'Copilot-Gedaechtnis'}
+    if kind == 'url':
+        return False, ('Webzugriff auf ' + str(getattr(request, 'url', ''))[:200] + ' ist nicht freigegeben – erlaubt sind nur lokal '
+                       'gestartete Server (127.0.0.1/localhost, nicht der Dashboard-Port)' + ('' if allow_shell else ' bei freigegebenen Befehlen') + '.')
     return False, (labels.get(kind) or 'Diese Aktion') + ' ist in der KI-Entwicklung nicht freigegeben.'
 
 
@@ -136,6 +166,7 @@ _TOOL_ACTIONS = (
     ('edit', {'edit', 'str_replace', 'insert', 'apply_patch', 'multi_edit', 'replace', 'write'}),
     ('shell', {'bash', 'shell', 'powershell', 'run_command', 'read_bash', 'write_bash', 'stop_bash', 'list_bash'}),
     ('todo', {'update_todo', 'todo', 'todo_write', 'manage_todo_list'}),
+    ('browser', {'browser_check'}),
 )
 
 
@@ -150,32 +181,37 @@ def _tool_action(name, arguments=None):
     return 'other'
 
 
-def _tool_target(arguments, workspace=''):
+def _tool_target(arguments, workspace='', scratch=''):
     """Main argument of a tool call (path, command, pattern …); absolute workspace paths become relative."""
     args = arguments if isinstance(arguments, dict) else {}
     for key in ('path', 'file_path', 'filePath', 'command', 'pattern', 'query', 'url'):
         if args.get(key):
-            value = str(args[key])
+            value = _relative_text(str(args[key]), workspace, scratch)
             if workspace:
-                for root in {os.path.realpath(workspace), os.path.abspath(workspace)}:
-                    value = value.replace(root + os.sep, '').replace('cd ' + root + ' && ', '').replace(root, '.')
+                value = value.replace('cd . && ', '')
             return _short(value, 240)
     return ''
 
 
-def _tool_title(name, arguments, workspace=''):
+def _tool_title(name, arguments, workspace='', scratch=''):
     """Readable tool line; absolute workspace paths are shown relative to the working copy."""
-    target = _tool_target(arguments, workspace)
+    target = _tool_target(arguments, workspace, scratch)
     return str(name) + (': ' + target if target else '')
 
 
-def _relative_text(text, workspace):
-    """Shows absolute working-copy paths in tool output and diffs (``a/<root>/x`` too) relative to the working copy."""
+def _relative_text(text, workspace, scratch=''):
+    """Shows absolute working-copy paths in tool output and diffs (``a/<root>/x`` too) relative to the working copy;
+    paths in the run's scratch directory become ``scratch/…``."""
     text = str(text or '')
-    if not workspace or not text:
+    if not text:
         return text
-    for root in sorted({os.path.realpath(workspace), os.path.abspath(workspace)}, key=len, reverse=True):
-        text = text.replace('a' + root + os.sep, 'a/').replace('b' + root + os.sep, 'b/').replace(root + os.sep, '')
+    if scratch:
+        for root in sorted({os.path.realpath(scratch), os.path.abspath(scratch)}, key=len, reverse=True):
+            text = text.replace('file://' + root, 'scratch').replace(root, 'scratch')
+    if workspace:
+        for root in sorted({os.path.realpath(workspace), os.path.abspath(workspace)}, key=len, reverse=True):
+            text = (text.replace('a' + root + os.sep, 'a/').replace('b' + root + os.sep, 'b/').replace(root + os.sep, '')
+                    .replace(root, '.'))
     return text
 
 
@@ -192,11 +228,16 @@ def _edit_preview(action, arguments):
 
 
 class Job:
-    def __init__(self, session_id, workspace, model, allow_shell):
+    def __init__(self, session_id, workspace, model, allow_shell, mode='implement', scratch='', browser=False, blocked_ports=()):
         self.session_id = session_id
         self.workspace = workspace
         self.model = model
         self.allow_shell = allow_shell
+        self.mode = mode
+        self.scratch = scratch
+        self.browser = browser
+        self.blocked_ports = tuple(blocked_ports or ())
+        self.images = {}
         self.status = 'starting'
         self.events = []
         self.seq = 0
@@ -214,6 +255,7 @@ class Job:
         self.closed = False
         self.tools = {}
         self.reasoning = ''
+        self.last_thought = ''
         self.intent = ''
 
     def add(self, kind, title, detail='', ok=None, **extra):
@@ -225,13 +267,24 @@ class Job:
             self.events.append(event)
             if len(self.events) > MAX_EVENTS:
                 del self.events[:len(self.events) - MAX_EVENTS]
+            if event.get('image'):
+                # Screenshots are large: only the most recent ones stay in the event buffer.
+                with_images = [item for item in self.events if item.get('image')]
+                for item in with_images[:-MAX_EVENT_IMAGES]:
+                    item.pop('image', None)
             self.last_activity = time.time()
 
     def flush_reasoning(self):
         """Turns streamed thoughts into a reasoning event (models without a final reasoning event)."""
         text, self.reasoning = self.reasoning.strip(), ''
-        if text:
-            self.add('reasoning', text.split('\n')[0], _short(text, 8000))
+        self.thought(text)
+
+    def thought(self, text, **extra):
+        # Chunked assistant messages repeat the same reasoning; every thought is shown once.
+        text = str(text or '').strip()
+        if text and text != self.last_thought:
+            self.last_thought = text
+            self.add('reasoning', text.split('\n')[0], _short(text, 8000), **extra)
 
     def snapshot(self, since):
         with self.lock:
@@ -242,7 +295,8 @@ class Job:
                     'live': _tail(self.live, 3000), 'reasoning': _tail(self.reasoning, 4000), 'intent': self.intent,
                     'running': running, 'usage': dict(self.usage), 'turns': self.turns,
                     'edited': list(self.edited), 'lastMessage': self.messages[-1] if self.messages else '',
-                    'elapsedSeconds': int(time.time() - self.started), 'shell': self.allow_shell}
+                    'elapsedSeconds': int(time.time() - self.started), 'shell': self.allow_shell, 'mode': self.mode,
+                    'browser': self.browser}
 
 
 class _Host:
@@ -365,7 +419,7 @@ def _event_handler(job):
             job.live = ''
             if content and getattr(data, 'tool_requests', None):
                 # Text that accompanies tool calls is the agent explaining its next move: shown as a thought.
-                job.add('reasoning', content.split('\n')[0], _short(content, 8000), preamble=True)
+                job.thought(content, preamble=True)
             elif content:
                 job.messages.append(_short(content, 8000))
                 job.add('message', _short(content.split('\n')[0], 300), content)
@@ -377,10 +431,10 @@ def _event_handler(job):
             arguments = getattr(data, 'arguments', None)
             action = _tool_action(name, arguments)
             call_id = str(getattr(data, 'tool_call_id', '') or '')
-            title = _tool_title(name, arguments, job.workspace)
+            title = _tool_title(name, arguments, job.workspace, job.scratch)
             job.tools[call_id] = {'title': title, 'action': action, 'preview': _edit_preview(action, arguments)}
             if action != 'intent':
-                job.add('tool', title, id=call_id, tool=name, action=action, target=_tool_target(arguments, job.workspace))
+                job.add('tool', title, id=call_id, tool=name, action=action, target=_tool_target(arguments, job.workspace, job.scratch))
         elif kind == T.TOOL_SHELL_OUTPUT or kind == T.TOOL_EXECUTION_PROGRESS:
             tool = job.tools.get(str(getattr(data, 'tool_call_id', '') or ''))
             if tool is not None:
@@ -410,12 +464,13 @@ def _event_handler(job):
             diff = ''
             if tool['action'] in ('edit', 'create', 'delete') or edits:
                 diff = str(getattr(result, 'detailed_content', '') or '') if result is not None else ''
-                diff = _short(_relative_text(diff, job.workspace).strip('\n'), 6000) if diff.strip() else tool.get('preview', '')
+                diff = _short(_relative_text(diff, job.workspace, job.scratch).strip('\n'), 6000) if diff.strip() else tool.get('preview', '')
             shell = getattr(data, 'shell_execution', None)
             exit_code = getattr(shell, 'exit_code', None) if shell is not None else None
             job.add('tool-result', ('Fertig: ' if success else 'Fehlgeschlagen: ') + tool['title'],
-                    _short(_relative_text(detail, job.workspace), 1500), ok=success, id=call_id, action=tool['action'], diff=diff,
-                    edits=edits, output=_tail(_relative_text(tool.get('output', ''), job.workspace), 3000), exitCode=exit_code)
+                    _short(_relative_text(detail, job.workspace, job.scratch), 1500), ok=success, id=call_id, action=tool['action'], diff=diff,
+                    edits=edits, output=_tail(_relative_text(tool.get('output', ''), job.workspace, job.scratch), 3000), exitCode=exit_code,
+                    image=job.images.pop(call_id, ''))
         elif kind == T.ASSISTANT_USAGE:
             job.usage['input'] += int(getattr(data, 'input_tokens', 0) or 0)
             job.usage['output'] += int(getattr(data, 'output_tokens', 0) or 0)
@@ -440,15 +495,98 @@ def _permission_handler(job):
 
     def on_request(request, _invocation=None):
         kind = str(getattr(request, 'kind', '') or '')
-        allowed, reason = decide_permission(kind, request, job.workspace, job.allow_shell)
+        allowed, reason = decide_permission(kind, request, job.workspace, job.allow_shell, job.mode, job.scratch, job.blocked_ports)
         if kind != 'read' or not allowed:
-            job.add('permission', ('Erlaubt – ' if allowed else 'Abgelehnt – ') + reason, '', ok=allowed)
+            job.add('permission', ('Erlaubt – ' if allowed else 'Abgelehnt – ') + _relative_text(reason, job.workspace, job.scratch), '', ok=allowed)
         if kind == 'write' and allowed:
             inside, rel = _inside(job.workspace, getattr(request, 'file_name', '') or getattr(request, 'path', ''))
             if inside and rel not in job.edited:
                 job.edited.append(rel)
         return PermissionDecisionApproveOnce() if allowed else PermissionDecisionReject(feedback=reason)
     return on_request
+
+
+def _browser_report_text(report):
+    lines = ['Seite: ' + report.get('finalUrl', report.get('url', '')) + (' (HTTP ' + str(report['status']) + ')' if report.get('status') else ''),
+             'Titel: ' + report.get('title', '')]
+    for step in report.get('steps', []):
+        lines.append('Schritt ' + str(step['index'] + 1) + ' ' + step['action'] + ' ' + step.get('target', '') + ': ' + step['status']
+                     + (' – ' + step['error'] if step.get('error') else ''))
+    if report.get('pageErrors'):
+        lines.append('JavaScript-Fehler:\n- ' + '\n- '.join(report['pageErrors'][:10]))
+    if report.get('console'):
+        lines.append('Konsole:\n- ' + '\n- '.join(item['type'] + ': ' + item['text'] for item in report['console'][:15]))
+    if report.get('network'):
+        lines.append('Fehlgeschlagene Anfragen:\n- ' + '\n- '.join(
+            item['method'] + ' ' + item['url'] + ' -> ' + str(item.get('status') or item.get('error')) for item in report['network'][:15]))
+    if not (report.get('pageErrors') or report.get('console') or report.get('network')):
+        lines.append('Keine Konsolen-, JavaScript- oder Netzwerkfehler.')
+    lines.append('Sichtbarer Text (Auszug):\n' + report.get('text', ''))
+    return '\n'.join(lines)
+
+
+def _browser_tool(job):
+    """Custom Copilot tool: opens a local page headless (Playwright) and returns screenshot, text and errors."""
+    from typing import List, Optional
+
+    from pydantic import BaseModel, Field
+
+    from copilot.tools import ToolBinaryResult, ToolResult, define_tool
+
+    import dev_browser
+
+    class BrowserStep(BaseModel):
+        action: str = Field(description='Eine von: ' + ', '.join(dev_browser.ACTIONS))
+        selector: Optional[str] = Field(default=None, description='CSS-/Playwright-Selektor fuer click, fill, press, select, check, waitFor, expectVisible, expectHidden, expectText')
+        value: Optional[str] = Field(default=None, description='Wert fuer fill/select, erwarteter Text oder Wartezeit in ms')
+        text: Optional[str] = Field(default=None, description='Erwarteter Text fuer expectText/expectUrl')
+        key: Optional[str] = Field(default=None, description='Taste fuer press, z. B. Enter')
+        path: Optional[str] = Field(default=None, description='Pfad fuer goto, z. B. /settings (nur bei http-Seiten)')
+
+    class BrowserCheckParams(BaseModel):
+        url: str = Field(description='http://127.0.0.1:<port>/pfad eines lokal gestarteten Servers oder Pfad einer HTML-Datei '
+                                     'in der Arbeitskopie bzw. im Scratch-Verzeichnis')
+        steps: List[BrowserStep] = Field(default_factory=list, description='Optionale Interaktionen nach dem Laden')
+        full_page: bool = Field(default=False, description='Ganze Seite statt nur des sichtbaren Bereichs aufnehmen')
+
+    roots = [root for root in (job.workspace, job.scratch) if root]
+
+    async def handler(params, invocation):
+        steps = [step.model_dump(exclude_none=True) for step in params.steps]
+        try:
+            report = await asyncio.to_thread(dev_browser.inspect_page, params.url, steps, roots, params.full_page, job.blocked_ports)
+        except dev_browser.BrowserError as exc:
+            return ToolResult(text_result_for_llm=str(exc), result_type='failure', error=str(exc))
+        image = base64.b64encode(report.pop('screenshot', b'')).decode('ascii')
+        if image:
+            job.images[str(invocation.tool_call_id or '')] = 'data:image/jpeg;base64,' + image
+        failed = report.get('pageErrors') or any(step['status'] == 'failed' for step in report.get('steps', []))
+        return ToolResult(text_result_for_llm=_browser_report_text(report), result_type='success',
+                          binary_results_for_llm=[ToolBinaryResult(data=image, mime_type='image/jpeg', type='image',
+                                                                   description='Screenshot von ' + report.get('finalUrl', ''))] if image else None,
+                          session_log=('Fehler auf der Seite' if failed else 'Seite geprueft'))
+
+    return define_tool('browser_check', handler=handler, params_type=BrowserCheckParams, skip_permission=True,
+                       description=('Oeffnet eine lokale Webseite in einem Headless-Chromium auf dem Server, fuehrt optionale '
+                                    'Schritte aus und liefert Screenshot, Titel, sichtbaren Text sowie Konsolen-, JavaScript- '
+                                    'und Netzwerkfehler. Fuer die Pruefung von Oberflaechen, Vorschauseiten und gestarteten Servern.'))
+
+
+def _environment_notes(job):
+    """Facts about this server the prompt from the browser cannot know: scratch directory, shell and browser."""
+    notes = ['## Umgebung (Dashboard-Server)']
+    if job.scratch:
+        notes.append('- Scratch-Verzeichnis fuer temporaere Dateien (Vorschauseiten, Testskripte, Logs): ' + job.scratch
+                     + ' – wird danach geloescht und nie committet. Lege dort alles Temporaere an, nicht in der Arbeitskopie.')
+    if job.allow_shell:
+        notes.append('- Shell-Befehle sind erlaubt (Tests, Build, Linter, Skripte, lokale Server). Starte Server nur auf 127.0.0.1 mit '
+                     'einem freien Port im Hintergrund und beende alles, was du gestartet hast, bevor du fertig bist.')
+    if job.browser:
+        notes.append('- Werkzeug browser_check: oeffnet http://127.0.0.1:<port>/… oder eine HTML-Datei der Arbeitskopie/des '
+                     'Scratch-Verzeichnisses und liefert Screenshot, sichtbaren Text und Fehler. Pruefe Oberflaechen damit aktiv.')
+    if job.mode == 'verify':
+        notes.append('- Pruefmodus: Dateien der Arbeitskopie werden nicht geaendert (Schreiben dort ist gesperrt).')
+    return '\n'.join(notes) if len(notes) > 1 else ''
 
 
 async def _run_turn(job, prompt):
@@ -462,6 +600,8 @@ async def _run_turn(job, prompt):
                            events={'streaming': True})
             if job.model and job.model != 'auto':
                 options['model'] = job.model
+            if job.browser:
+                options['tools'] = {'definitions': [_browser_tool(job)]}
             try:
                 # Reasoning summaries feed the "thoughts" of the live view; older runtimes/models may reject the option.
                 job.session = await client.create_session(inference={'reasoning_summary': 'detailed'}, **options)
@@ -510,6 +650,8 @@ async def _close_session(job):
         except Exception:  # noqa: BLE001
             pass
         job.session = None
+    if job.scratch:
+        shutil.rmtree(job.scratch, ignore_errors=True)
 
 
 def _reap_idle_jobs():
@@ -521,29 +663,45 @@ def _reap_idle_jobs():
         _HOST.submit(_close_session(job))
 
 
-def run(session_id, workspace, prompt, model='', allow_shell=False, follow_up=False):
-    """Starts Copilot on the workspace, or continues the existing Copilot session with ``follow_up``."""
+def run(session_id, workspace, prompt, model='', allow_shell=False, follow_up=False, mode='implement', scratch_root='',
+        browser=False, blocked_ports=()):
+    """Starts Copilot on the workspace, or continues the existing Copilot session with ``follow_up``.
+
+    ``mode='verify'`` keeps the working copy read-only for an active check; ``scratch_root`` gets a per-job directory for
+    temporary files (preview pages, test scripts); ``browser`` registers the browser_check tool (needs ``allow_shell``,
+    because the page runs project code)."""
     if not sdk_available():
         raise CopilotError('Copilot SDK nicht installiert: pip install microsoft-copilot-sdk', status=503)
     prompt = str(prompt or '').strip()
     if not prompt or len(prompt) > 200000:
         raise CopilotError('Auftrag fuer Copilot fehlt oder ist zu gross.')
+    mode = 'verify' if mode == 'verify' else 'implement'
+    browser = bool(browser and allow_shell)
     _reap_idle_jobs()
     with _JOBS_LOCK:
         job = _JOBS.get(session_id)
         if job and job.status in ('starting', 'running'):
             raise CopilotError('Copilot arbeitet fuer diese Sitzung bereits.', status=409)
-        if not (follow_up and job and job.session is not None and job.workspace == workspace):
+        fresh = not (follow_up and job and job.session is not None and job.workspace == workspace and job.mode == mode)
+        if fresh:
             if job:
                 _HOST.submit(_close_session(job))
-            job = Job(session_id, workspace, str(model or '').strip(), bool(allow_shell))
+            scratch = ''
+            if scratch_root:
+                scratch = os.path.join(scratch_root, session_id + '-' + format(int(time.time() * 1000), 'x'))
+                os.makedirs(scratch, exist_ok=True)
+            job = Job(session_id, workspace, str(model or '').strip(), bool(allow_shell), mode, scratch, browser, blocked_ports)
             _JOBS[session_id] = job
         job.status = 'starting'
         job.edited = []
         job.live, job.reasoning, job.intent = '', '', ''
-    job.add('prompt', 'Auftrag an Copilot' + (' (Folgeauftrag)' if follow_up else ''), prompt)
+    if fresh:
+        notes = _environment_notes(job)
+        if notes:
+            prompt = prompt + '\n\n' + notes
+    job.add('prompt', 'Auftrag an Copilot' + (' (Folgeauftrag)' if follow_up and not fresh else ''), prompt)
     job.task = _HOST.submit(_run_turn(job, prompt))
-    return {'ok': True, 'status': job.status, 'seq': job.seq}
+    return {'ok': True, 'status': job.status, 'seq': job.seq, 'mode': job.mode, 'shell': job.allow_shell, 'browser': job.browser}
 
 
 def poll(session_id, since=0):
