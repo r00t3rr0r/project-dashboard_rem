@@ -449,7 +449,11 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    SQL-Dump, JSON `{"tabelle": [zeilen]}`, CSV) oder von der KI ein Generator erstellen, der Schema, Beispielzeilen und
    Datenmodell-Code kennt und vor dem Speichern auf einer Kopie erprobt wird. Eine vollständige Datenbank wird komplett
    übernommen (Seeds der Vorbereitung entfallen, nur Test-Logins werden ergänzt, eine Vollständigkeitskontrolle meldet
-   veränderte oder fehlende Daten). Die Daten werden bei der Vorbereitung in
+   veränderte oder fehlende Daten). Aus einer JSON-Datei entsteht auf Wunsch (Modus „Vollständige Datenbank“ oder
+   Datenbank-Symbol am Datensatz) eine komplette SQLite-Datenbank: Basis ist die Datenbank des Projekts; passende
+   Schlüssel füllen gleichnamige Tabellen bzw. Einträge der Schlüssel-Wert-Tabelle (z. B. `projects` → `pd_projects`
+   in `kv_store`), alles Übrige wird zu neuen Tabellen mit Spaltentypen, Primärschlüsseln, Untertabellen für
+   verschachtelte Listen und Fremdschlüsseln; die erzeugte Datei lässt sich herunterladen. Die Daten werden bei der Vorbereitung in
    die Testdatenbank der Prüfinstanz eingespielt (Pfad der SQLite-Datei bzw. Import-Befehl für andere Datenbanken),
    die Karte zeigt Tabellen und Zeilen und exportiert die Testdatenbank; sie wird nie committet. Ob der Prüfserver
    wirklich die Testdatenbank nutzt, weist eine Datenbank-Sonde in der Anwendung nach (geöffnete Dateien bzw.

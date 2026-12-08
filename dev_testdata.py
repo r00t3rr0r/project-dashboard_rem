@@ -712,6 +712,312 @@ def apply(workspace, testdata, phase, env, log, run_command, exclude):
     return {'engine': 'sqlite', 'target': target, 'protection': protection, 'counts': counts}
 
 
+# ----- JSON → complete database -----
+
+JSON_WRAPPERS = ('data', 'tables', 'payload', 'database', 'db', 'records')
+MAX_JSON_DEPTH = 3
+_KV_KEY_COLUMNS = ('key', 'name', 'k', 'id')
+_KV_VALUE_COLUMNS = ('value', 'data', 'json', 'v', 'content')
+
+
+def _snake(name):
+    return re.sub(r'(?<=[a-z0-9])([A-Z])', r'_\1', str(name)).lower()
+
+
+def _ident(name, taken=()):
+    base = re.sub(r'\W+', '_', str(name)).strip('_')[:60] or 'tabelle'
+    if base[0].isdigit():
+        base = 't_' + base
+    result, index = base, 2
+    while result.lower() in taken:
+        result, index = base + '_' + str(index), index + 1
+    return result
+
+
+def _singular(name):
+    return name[:-3] + 'y' if name.endswith('ies') else name[:-1] if name.endswith('s') and not name.endswith('ss') else name
+
+
+def _unwrap_json(value, fallback):
+    """Top-level JSON as {name: value}; export envelopes like {"exportedAt": …, "data": {…}} are unpacked."""
+    notes = []
+    if isinstance(value, list):
+        return {fallback: value}, notes
+    if not isinstance(value, dict) or not value:
+        raise TestDataError('Die JSON-Datei braucht ein Objekt {"tabelle": [zeilen], …} oder eine Liste von Zeilen.')
+    nested = [key for key, item in value.items() if isinstance(item, dict)]
+    scalars = [key for key, item in value.items() if not isinstance(item, (dict, list))]
+    if len(nested) == 1 and len(nested) + len(scalars) == len(value) and (nested[0].lower() in JSON_WRAPPERS or scalars):
+        notes.append('Hülle „' + nested[0] + '“ entpackt' + (' (' + ', '.join(scalars) + ' ignoriert)' if scalars else ''))
+        return value[nested[0]], notes
+    return value, notes
+
+
+def _sql_type(values):
+    present = [value for value in values if value is not None]
+    if not present:
+        return 'TEXT'
+    if all(isinstance(value, (bool, int)) for value in present):
+        return 'INTEGER'
+    if all(isinstance(value, (bool, int, float)) for value in present):
+        return 'REAL'
+    return 'TEXT'
+
+
+def _cell(value):
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return int(value) if isinstance(value, bool) else value
+
+
+def _plan_table(plans, name, rows, taken, depth=0, parent=None):
+    """Relational plan for a list of JSON objects: typed columns, primary key, child tables for lists of objects."""
+    table = _ident(name, taken)
+    taken.add(table.lower())
+    rows = [row if isinstance(row, dict) else {'value': row} for row in rows]
+    columns = []
+    for row in rows:
+        for key in row:
+            if key not in columns:
+                columns.append(key)
+    children = [key for key in columns if depth < MAX_JSON_DEPTH and any(
+        isinstance(row.get(key), list) and row.get(key) and all(isinstance(item, dict) for item in row[key]) for row in rows)]
+    plan = {'table': table, 'columns': [], 'rows': [], 'pk': None, 'parent': parent, 'source': name}
+    plans.append(plan)
+    names = {}
+    for key in columns:
+        if key in children:
+            continue
+        names[key] = _ident(key, {item.lower() for item in names.values()})
+    ids = [row.get('id') for row in rows]
+    if 'id' in names and all(isinstance(value, (int, str)) and not isinstance(value, bool) for value in ids) and len(set(ids)) == len(ids):
+        plan['pk'] = 'id'
+    elif children:
+        plan['pk'] = _ident('_id', {item.lower() for item in names.values()})
+    if parent:
+        parent['column'] = _ident(_singular(parent['table']) + '_id', {item.lower() for item in names.values()})
+    for key, column in names.items():
+        plan['columns'].append((column, _sql_type([row.get(key) for row in rows]), key))
+    child_rows = {key: [] for key in children}
+    for index, row in enumerate(rows):
+        values = {column: _cell(row.get(key)) for column, _type, key in plan['columns']}
+        if plan['pk'] and plan['pk'] != 'id':
+            values[plan['pk']] = index + 1
+        if parent:
+            values[parent['column']] = parent['value'][index]
+        plan['rows'].append(values)
+        for key in children:
+            for item in row.get(key) or []:
+                if isinstance(item, dict):
+                    child_rows[key].append((values[plan['pk']], item))
+    for key in children:
+        items = child_rows[key]
+        link = {'table': table, 'pk': plan['pk'], 'value': [item[0] for item in items]}
+        _plan_table(plans, table + '_' + _ident(_snake(key)), [item[1] for item in items], taken, depth + 1, link)
+    return plan
+
+
+def _create_planned(connection, plans, known_pks):
+    """Creates the planned tables; columns like projectId/project_id reference a table with that id."""
+    for plan in plans:
+        definitions, references = [], []
+        if plan['pk'] and plan['pk'] not in [column for column, _kind, _key in plan['columns']]:
+            definitions.append(_quote(plan['pk']) + ' INTEGER PRIMARY KEY')
+        for column, kind, _key in plan['columns']:
+            definitions.append(_quote(column) + ' ' + kind + (' PRIMARY KEY' if column == plan['pk'] else ''))
+            match = re.match(r'^(.+?)(?:_id|Id|ID)$', column)
+            if match and column.lower() != 'id':
+                stem = _snake(match.group(1)).strip('_')
+                for candidate in (stem, stem + 's', stem + 'es', stem[:-1] + 'ies' if stem.endswith('y') else stem):
+                    if known_pks.get(candidate.lower()) == 'id' and candidate.lower() != plan['table'].lower():
+                        references.append((column, next(name for name in known_pks if name.lower() == candidate.lower())))
+                        break
+        parent = plan['parent']
+        if parent:
+            definitions.append(_quote(parent['column']) + ' ' + _sql_type(parent['value']))
+            references.append((parent['column'], parent['table'], parent['pk']))
+        for reference in references:
+            target_pk = reference[2] if len(reference) > 2 else 'id'
+            definitions.append('FOREIGN KEY (' + _quote(reference[0]) + ') REFERENCES ' + _quote(reference[1]) + ' (' + _quote(target_pk) + ')'
+                               + (' ON DELETE CASCADE' if len(reference) > 2 else ''))
+        connection.execute('CREATE TABLE ' + _quote(plan['table']) + ' (' + ', '.join(definitions) + ')')
+        for reference in references:
+            connection.execute('CREATE INDEX ' + _quote(_ident('idx_' + plan['table'] + '_' + reference[0])) + ' ON ' + _quote(plan['table'])
+                               + ' (' + _quote(reference[0]) + ')')
+        plan['references'] = [{'column': item[0], 'table': item[1]} for item in references]
+        if plan['rows']:
+            keys = list(plan['rows'][0].keys())
+            connection.executemany('INSERT INTO ' + _quote(plan['table']) + ' (' + ', '.join(_quote(key) for key in keys) + ') VALUES ('
+                                   + ', '.join('?' * len(keys)) + ')', [[row.get(key) for key in keys] for row in plan['rows']])
+
+
+def _kv_table(connection):
+    """Key-value table of the application (e.g. kv_store(key, value, updatedAt)): (table, key column, value column)."""
+    for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall():
+        info = list(connection.execute('PRAGMA table_info("' + name.replace('"', '""') + '")'))
+        lower = {row[1].lower(): row for row in info}
+        key = next((lower[item] for item in _KV_KEY_COLUMNS if item in lower and lower[item][5]), None)
+        value = next((lower[item] for item in _KV_VALUE_COLUMNS if item in lower), None)
+        if key and value and len(info) <= 5:
+            return name, key[1], value[1], [row for row in info if row[1] not in (key[1], value[1])]
+    return None
+
+
+def _kv_resolver(existing):
+    prefixes = {}
+    for key in existing:
+        match = re.match(r'^([A-Za-z]{1,8}_)', key)
+        if match:
+            prefixes[match.group(1)] = prefixes.get(match.group(1), 0) + 1
+    prefix = max(prefixes, key=prefixes.get) if prefixes and max(prefixes.values()) >= 2 else ''
+    lookup = {key.lower(): key for key in existing}
+
+    def resolve(name):
+        candidates = [name, _snake(name)]
+        candidates += [prefix + item for item in candidates] if prefix else []
+        for candidate in candidates:
+            if candidate.lower() in lookup:
+                return lookup[candidate.lower()], True
+        return (name if '_' in name or not prefix else prefix + _snake(name)), False
+    return resolve
+
+
+def build_from_json(content, name, reference=''):
+    """Complete SQLite database from a JSON file. With a reference database (the project's own) its whole schema and
+    data are the base: top-level keys that match a table fill it, keys of the application's key-value table
+    (e.g. projects → pd_projects in kv_store) replace their value; everything else becomes new relational tables with
+    typed columns, primary keys, child tables (foreign keys) for nested lists and references for *Id columns."""
+    try:
+        value = json.loads(content.decode('utf-8-sig') if isinstance(content, bytes) else content)
+    except ValueError as exc:
+        raise TestDataError('JSON ungültig: ' + str(exc))
+    fallback = re.sub(r'\W+', '_', os.path.splitext(name)[0]).strip('_') or 'daten'
+    data, notes = _unwrap_json(value, fallback)
+    folder = tempfile.mkdtemp(prefix='pd-json-db-')
+    path = os.path.join(folder, 'database.sqlite')
+    report = {'reference': '', 'tables': [], 'kv': None, 'kept': [], 'notes': notes, 'strategy': 'generic'}
+    try:
+        connection = sqlite3.connect(path)
+        if reference and os.path.isfile(reference):
+            source = sqlite3.connect('file:' + reference + '?mode=ro', uri=True, timeout=10)
+            try:
+                source.backup(connection)
+            finally:
+                source.close()
+            report['reference'] = reference
+        existing = {row[0].lower(): row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()}
+        kv = _kv_table(connection) if existing else None
+        kv_keys = [row[0] for row in connection.execute('SELECT ' + _quote(kv[1]) + ' FROM ' + _quote(kv[0]))] if kv else []
+        resolve = _kv_resolver(kv_keys) if kv else None
+        tables, kv_items, generic = {}, [], []
+        for key, item in data.items():
+            table = existing.get(str(key).lower()) or existing.get(_snake(key))
+            if table and isinstance(item, list) and table != (kv and kv[0]):
+                tables[table] = (key, item)
+            elif kv:
+                kv_items.append((key, item) + resolve(str(key)))
+            else:
+                generic.append((key, item))
+        # Keys the key-value table does not know become new tables; only an empty key-value table takes everything.
+        if kv and kv_keys:
+            generic += [item[:2] for item in kv_items if not item[3]]
+            kv_items = [item for item in kv_items if item[3]]
+        for table, (key, rows) in tables.items():
+            info = {row[1]: row for row in connection.execute('PRAGMA table_info(' + _quote(table) + ')')}
+            connection.execute('DELETE FROM ' + _quote(table))
+            dicts = [row for row in rows if isinstance(row, dict)]
+            added = []
+            for row in dicts:
+                for column in row:
+                    if column not in info and column not in added and _IDENT.match(str(column)):
+                        added.append(column)
+            for column in added:
+                connection.execute('ALTER TABLE ' + _quote(table) + ' ADD COLUMN ' + _quote(column) + ' ' + _sql_type([row.get(column) for row in dicts]))
+            usable = [column for column in list(info) + added if any(column in row for row in dicts)]
+            try:
+                connection.executemany('INSERT OR REPLACE INTO ' + _quote(table) + ' (' + ', '.join(_quote(column) for column in usable) + ') VALUES ('
+                                       + ', '.join('?' * len(usable)) + ')', [[_cell(row.get(column)) for column in usable] for row in dicts])
+            except sqlite3.Error as exc:
+                raise TestDataError('„' + str(key) + '“ passt nicht in die Tabelle ' + table + ': ' + str(exc)[:300])
+            report['tables'].append({'name': table, 'rows': len(dicts), 'source': key, 'origin': 'app', 'addedColumns': added})
+        if kv_items:
+            now = time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime())
+            entries = []
+            for key, item, target_key, known in kv_items:
+                extra = {row[1]: now if re.search(r'(at|time|date)$', row[1], re.IGNORECASE) else '' for row in kv[3]
+                         if re.search(r'(at|time|date)$', row[1], re.IGNORECASE) or (row[3] and row[4] is None)}
+                columns = [kv[1], kv[2]] + list(extra)
+                connection.execute('INSERT OR REPLACE INTO ' + _quote(kv[0]) + ' (' + ', '.join(_quote(column) for column in columns) + ') VALUES ('
+                                   + ', '.join('?' * len(columns)) + ')',
+                                   [target_key, item if isinstance(item, str) else json.dumps(item, ensure_ascii=False, separators=(',', ':'))] + list(extra.values()))
+                entries.append({'source': key, 'key': target_key, 'status': 'ersetzt' if known else 'neu',
+                                'items': len(item) if isinstance(item, (list, dict)) else None})
+            report['kv'] = {'table': kv[0], 'entries': entries,
+                            'kept': [key for key in kv_keys if key not in {entry['key'] for entry in entries}]}
+        if generic:
+            plans, taken = [], set(existing)
+            loose = [{'key': key, 'value': item} for key, item in generic if not isinstance(item, (list, dict))]
+            for key, item in generic:
+                if isinstance(item, (list, dict)):
+                    _plan_table(plans, key, item if isinstance(item, list) else [item], taken)
+            if loose:
+                _plan_table(plans, 'key_value', loose, taken)
+                plans[-1]['pk'] = 'key'
+            known_pks = {plan['table']: plan['pk'] for plan in plans}
+            for table in existing.values():
+                pk = [row[1] for row in connection.execute('PRAGMA table_info(' + _quote(table) + ')') if row[5]]
+                known_pks.setdefault(table, pk[0] if len(pk) == 1 else None)
+            _create_planned(connection, plans, known_pks)
+            for plan in plans:
+                report['tables'].append({'name': plan['table'], 'rows': len(plan['rows']), 'source': plan['source'], 'origin': 'new',
+                                         'columns': [{'name': column, 'type': kind} for column, kind, _key in plan['columns']],
+                                         'primaryKey': plan['pk'], 'references': plan['references']})
+        filled = {item['name'] for item in report['tables']} | ({kv[0]} if report['kv'] else set())
+        report['kept'] = sorted(table for table in existing.values() if table not in filled)
+        apps = bool(tables) or bool(report['kv'] and any(entry['status'] == 'ersetzt' for entry in report['kv']['entries']))
+        report['strategy'] = 'mixed' if apps and generic else 'app' if apps else 'generic'
+        connection.commit()
+        connection.execute('VACUUM')
+        connection.close()
+        report['summary'] = table_counts(path)
+        with open(path, 'rb') as handle:
+            return handle.read(), report
+    except sqlite3.Error as exc:
+        raise TestDataError('Datenbank konnte nicht aus der JSON-Datei erstellt werden: ' + str(exc)[:400])
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def convert_json(root_dir, session_id, dataset_id, workspace=''):
+    """Turns an uploaded JSON dataset into a complete SQLite database (mode replace) and replaces the JSON entry."""
+    item, content = read_dataset(root_dir, session_id, dataset_id)
+    if item['kind'] != 'json':
+        raise TestDataError('Nur JSON-Dateien lassen sich in eine Datenbank umwandeln.')
+    config = load(root_dir, session_id)['config']
+    target = config.get('target') or ''
+    if not target and workspace:
+        target = (detect_targets(workspace) or [''])[0]
+    reference = os.path.join(workspace, _validate_target(target)) if workspace and target else ''
+    database, report = build_from_json(content, item['name'], reference)
+    report['reference'] = target if report['reference'] else ''
+    base = re.sub(r'^td-[0-9a-f]+-', '', os.path.splitext(item['name'])[0])
+    entry = {'name': _clean_name(base + '.sqlite', 'testdaten.sqlite'), 'kind': 'sqlite', 'mode': 'replace', 'from': item['name'],
+             'description': 'Aus ' + item['name'] + ' erstellt: ' + str(len(report['summary'])) + ' Tabellen, '
+                            + str(sum(report['summary'].values())) + ' Zeilen.', 'report': report}
+    data = load(root_dir, session_id)
+    data['datasets'] = [other for other in data['datasets'] if other['id'] != dataset_id]
+    _save(root_dir, session_id, data)
+    try:
+        os.unlink(os.path.join(_session_dir(root_dir, session_id), item['file']))
+    except OSError:
+        pass
+    entry = _add(root_dir, session_id, entry, database)
+    if not config.get('target'):
+        configure(root_dir, session_id, target=target or 'data/testdata.sqlite')
+    return dict(listing(root_dir, session_id), dataset=entry, report=report)
+
+
 def try_script(workspace, target, content, language, env, timeout=180):
     """Runs a generator against a temporary copy of the test database (or an empty one) and reports output and the
     resulting tables, so broken scripts are fixed before they reach the instance."""

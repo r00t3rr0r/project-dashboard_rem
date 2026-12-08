@@ -213,6 +213,41 @@ class TestDataTest(unittest.TestCase):
         self.assertTrue(any('hat Daten der importierten Datenbank entfernt' in entry['text'] for entry in state['logs']))
 
 
+    def test_a_json_file_becomes_a_complete_database_in_the_project_schema_or_as_new_tables(self):
+        store, sid = self.store, 'session-td01'
+        with open(os.path.join(self.work, 'data', 'app.sqlite'), 'wb') as handle:
+            handle.write(sqlite_bytes(
+                'CREATE TABLE kv_store (key TEXT PRIMARY KEY, value TEXT NOT NULL, updatedAt TEXT NOT NULL);'
+                'CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);'
+                "INSERT INTO kv_store VALUES ('pd_projects', '[]', 'x'), ('pd_calendar_events', '[]', 'x'), ('pd_theme', 'light', 'x');"
+                "INSERT INTO users VALUES (1, 'alt');"))
+        payload = {'projects': [{'id': 'p1'}, {'id': 'p2'}], 'calendarEvents': [{'id': 'c1'}], 'users': [{'id': 7, 'name': 'Neu', 'email': 'n@x.de'}],
+                   'orders': [{'id': 1, 'userId': 7, 'total': 9.5, 'items': [{'sku': 'A', 'qty': 2}, {'sku': 'B', 'qty': 1}]}]}
+        upload = dev_testdata.add_upload(store, sid, 'project-data.json', json.dumps(payload).encode())
+        result = dev_testdata.convert_json(store, sid, upload['id'], self.work)
+        report = result['report']
+        self.assertEqual((report['strategy'], report['reference']), ('mixed', 'data/app.sqlite'))
+        self.assertEqual([(entry['key'], entry['status']) for entry in report['kv']['entries']], [('pd_projects', 'ersetzt'), ('pd_calendar_events', 'ersetzt')])
+        self.assertEqual(report['kv']['kept'], ['pd_theme'])
+        self.assertEqual([item['kind'] for item in result['datasets']], ['sqlite'])
+        self.assertEqual((result['dataset']['mode'], result['config']['target']), ('replace', 'data/app.sqlite'))
+
+        state = self.boot()
+        self.assertEqual(state['state'], 'running', state.get('error'))
+        self.assertEqual(self.rows("SELECT key, value FROM kv_store ORDER BY key"),
+                         [('pd_calendar_events', '[{"id":"c1"}]'), ('pd_projects', '[{"id":"p1"},{"id":"p2"}]'), ('pd_theme', 'light')])
+        self.assertEqual(self.rows('SELECT id, name, email FROM users'), [(7, 'Neu', 'n@x.de')])
+        self.assertEqual(self.rows('SELECT id, userId, total FROM orders'), [(1, 7, 9.5)])
+        self.assertEqual(self.rows('SELECT sku, qty, order_id FROM orders_items ORDER BY sku'), [('A', 2, 1), ('B', 1, 1)])
+        foreign = {(row[3], row[2]) for table in ('orders', 'orders_items') for row in self.rows("SELECT * FROM pragma_foreign_key_list('" + table + "')")}
+        self.assertEqual(foreign, {('userId', 'users'), ('order_id', 'orders')})
+
+        _database, report = dev_testdata.build_from_json(json.dumps({'exportedAt': 'heute', 'data': {'teams': [{'id': 'a', 'size': 3}], 'theme': 'dark'}}), 'x.json')
+        self.assertEqual((report['strategy'], report['summary']), ('generic', {'teams': 1, 'key_value': 1}))
+        self.assertIn('Hülle „data“ entpackt', report['notes'][0])
+        with self.assertRaises(dev_testdata.TestDataError):
+            dev_testdata.build_from_json(b'{kaputt', 'x.json')
+
     def test_the_running_app_is_checked_against_the_test_database_even_for_short_connections(self):
         app = (
             'import http.server, os, sqlite3\n'

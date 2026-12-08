@@ -3581,11 +3581,56 @@ async function uploadTestData(session,file){
     var data={};try{data=await response.json();}catch(_err){}
     if(!response.ok)throw new Error(data.error||'HTTP '+response.status);
     var item=data.dataset;
+    if(item.kind==='json'&&state.mode==='replace'){
+      log(session,'success','Testdatenbank',item.name+' hochgeladen ('+formatBytes(item.size)+') – daraus wird eine vollständige Datenbank erstellt.');
+      if(await convertTestData(session,item.id,true))await importTestDataSoon(session);
+      return;
+    }
     log(session,'success','Testdatenbank',item.name+' hochgeladen ('+TESTDATA_KINDS[item.kind][1]+(item.kind==='sqlite'||item.kind==='sql'?', '+(item.mode==='replace'?'vollständige Datenbank – wird komplett übernommen':'wird zusammengeführt'):'')+', '+formatBytes(item.size)+').');
     await loadTestData(session);
     await importTestDataSoon(session);
   }catch(error){log(session,'error','Testdatenbank','Upload von '+file.name+' fehlgeschlagen: '+error.message);toast('Upload: '+error.message,true);}
   finally{state.busy='';render();}
+}
+
+// JSON → complete SQLite database: mapped into the project's schema where it fits, otherwise new relational tables.
+async function convertTestData(session,id,quiet){
+  var state=testdataState(session);
+  state.busy='Datenbank wird aus der JSON-Datei erstellt …';render();
+  try{
+    var result=await api('POST','/api/dev/testdata/convert',{sessionId:session.id,id:id});
+    log(session,'success','Testdatenbank','Datenbank „'+result.dataset.name+'“ erstellt – '+conversionText(result.report)+'.');
+    await loadTestData(session);
+    if(!quiet)await importTestDataSoon(session);
+    return result;
+  }catch(error){log(session,'error','Testdatenbank','Umwandlung in eine Datenbank fehlgeschlagen: '+error.message);toast('JSON → Datenbank: '+error.message,true);return null;}
+  finally{state.busy='';render();}
+}
+
+var CONVERSION_STRATEGIES={app:'ins Schema des Projekts übernommen',generic:'neue Tabellen angelegt',mixed:'teils ins Projektschema übernommen, teils neue Tabellen'};
+
+function conversionText(report){
+  if(!report)return '';
+  var summary=report.summary||{},names=Object.keys(summary);
+  var parts=[CONVERSION_STRATEGIES[report.strategy]||report.strategy,names.length+' Tabellen, '+names.reduce(function(sum,name){return sum+summary[name];},0).toLocaleString('de-DE')+' Zeilen'];
+  if(report.reference)parts.push('Basis: '+report.reference);
+  return parts.join(' · ');
+}
+
+function conversionHtml(report){
+  if(!report)return '';
+  var rows=(report.tables||[]).map(function(table){
+    return '<li><code>'+esc(table.source)+'</code> → '+(table.origin==='app'?'Tabelle':'neue Tabelle')+' <code>'+esc(table.name)+'</code> ('+table.rows+(table.rows===1?' Zeile':' Zeilen')
+      +(table.primaryKey?', PK '+esc(table.primaryKey):'')+((table.references||[]).length?', FK '+esc(table.references.map(function(ref){return ref.column+'→'+ref.table;}).join(', ')):'')
+      +((table.addedColumns||[]).length?', neue Spalten '+esc(table.addedColumns.join(', ')):'')+')</li>';
+  });
+  if(report.kv)report.kv.entries.forEach(function(entry){
+    rows.push('<li><code>'+esc(entry.source)+'</code> → '+esc(report.kv.table)+' <code>'+esc(entry.key)+'</code> ('+esc(entry.status)+(entry.items!==null&&entry.items!==undefined?', '+entry.items+' Einträge':'')+')</li>');
+  });
+  var kept=(report.kept||[]).concat(report.kv&&report.kv.kept.length?[report.kv.table+': '+report.kv.kept.join(', ')]:[]);
+  return '<details class="ds-testdb-report"><summary>'+icon('account_tree')+esc(conversionText(report))+'</summary><ul>'+rows.join('')+'</ul>'
+    +(kept.length?'<small>Unverändert aus der Projekt-Datenbank übernommen: '+esc(kept.join(' · '))+'</small>':'')
+    +((report.notes||[]).length?'<small>'+esc(report.notes.join('; '))+'</small>':'')+'</details>';
 }
 
 function formatBytes(bytes){
@@ -3800,8 +3845,8 @@ function renderTestDataCard(session,caps){
     +'<div class="ds-dropzone" data-ds-drop="testdata"><span class="ds-dropzone-head">'+icon('upload_file')+'<strong>Datei hochladen</strong></span>'
     +'<small>SQLite (.sqlite/.db), SQL-Dump, JSON {"tabelle":[…]} oder CSV – hierher ziehen oder auswählen (max. 50 MB)</small>'
     +'<span class="ds-dropzone-row"><label class="btn btn-secondary ds-file-btn">'+icon('folder_open')+'Datei wählen<input type="file" data-ds-file="testdata" accept=".sqlite,.sqlite3,.db,.db3,.sql,.json,.csv" hidden'+locked+'></label>'
-    +'<select data-ds-field="testdata-mode" title="Für SQLite-Dateien und SQL-Dumps"'+locked+'><option value="replace"'+(state.mode==='replace'?' selected':'')+'>Vollständige Datenbank übernehmen</option><option value="merge"'+(state.mode==='merge'?' selected':'')+'>Nur ergänzen (zusammenführen)</option></select></span>'
-    +'<small>'+(state.mode==='replace'?'Die komplette Datenbank (alle Tabellen, Daten, Indizes) wird übernommen; Seeds der Vorbereitung entfallen, nur Test-Logins werden ergänzt.':'Tabellen und Zeilen werden in die bestehende Testdatenbank eingefügt bzw. ersetzt.')+'</small></div>'
+    +'<select data-ds-field="testdata-mode" title="Für SQLite-Dateien, SQL-Dumps und JSON"'+locked+'><option value="replace"'+(state.mode==='replace'?' selected':'')+'>Vollständige Datenbank übernehmen</option><option value="merge"'+(state.mode==='merge'?' selected':'')+'>Nur ergänzen (zusammenführen)</option></select></span>'
+    +'<small>'+(state.mode==='replace'?'Die komplette Datenbank (alle Tabellen, Daten, Indizes) wird übernommen; Seeds der Vorbereitung entfallen, nur Test-Logins werden ergänzt. Aus JSON wird dabei eine vollständige Datenbank erstellt.':'Tabellen und Zeilen werden in die bestehende Testdatenbank eingefügt bzw. ersetzt.')+'</small></div>'
     +'<div class="ds-testdb-ai"><span class="ds-dropzone-head">'+icon('auto_awesome')+'<strong>Mit KI erzeugen</strong></span>'
     +'<textarea rows="3" data-ds-field="testdata-prompt" placeholder="z. B. 30 Projekte in allen Status mit je 10–40 Aufgaben, 8 Mitarbeiter mit Auslastung, Sprints der letzten 3 Monate"'+locked+'>'+esc(state.prompt)+'</textarea>'
     +'<span class="ds-dropzone-row"><select data-ds-field="testdata-size" title="'+esc(TESTDATA_SIZES[state.size][1])+'"'+locked+'>'+Object.keys(TESTDATA_SIZES).map(function(key){return '<option value="'+key+'" title="'+esc(TESTDATA_SIZES[key][1])+'"'+(state.size===key?' selected':'')+'>Umfang: '+TESTDATA_SIZES[key][0]+'</option>';}).join('')+'</select>'
@@ -3814,8 +3859,11 @@ function renderTestDataCard(session,caps){
       return '<li><span class="ds-testdb-kind">'+icon(meta[0])+'</span><span class="ds-testdb-main"><strong>'+esc(item.name)+'</strong>'
         +'<small>'+esc(meta[1])+(item.kind==='sqlite'||item.kind==='sql'?' · '+(item.mode==='replace'?'vollständige Datenbank':'wird zusammengeführt'):'')+(item.table?' → Tabelle '+esc(item.table):'')+' · '+formatBytes(item.size)+' · '+esc(order)+'</small>'
         +(item.description?'<small>'+esc(item.description)+'</small>':'')
+        +conversionHtml(item.report)
         +(state.view[item.id]!==undefined?'<pre class="ds-raw ds-testdb-view">'+esc(clip(state.view[item.id],40000))+'</pre>':'')+'</span>'
-        +'<span class="ds-testdb-actions">'+(item.kind!=='sqlite'?'<button type="button" class="ds-icon-btn" data-ds-action="testdata-view" data-id="'+esc(item.id)+'" title="Inhalt anzeigen" aria-label="Inhalt anzeigen">'+icon(state.view[item.id]!==undefined?'visibility_off':'visibility')+'</button>':'')
+        +'<span class="ds-testdb-actions">'+(item.kind==='json'?'<button type="button" class="ds-icon-btn" data-ds-action="testdata-convert" data-id="'+esc(item.id)+'" title="Als vollständige Datenbank erstellen" aria-label="Als vollständige Datenbank erstellen"'+locked+'>'+icon('database')+'</button>':'')
+        +'<a class="ds-icon-btn" href="/api/dev/testdata/download?sessionId='+encodeURIComponent(session.id)+'&amp;id='+encodeURIComponent(item.id)+'" download title="Herunterladen" aria-label="Herunterladen">'+icon('download')+'</a>'
+        +(item.kind!=='sqlite'?'<button type="button" class="ds-icon-btn" data-ds-action="testdata-view" data-id="'+esc(item.id)+'" title="Inhalt anzeigen" aria-label="Inhalt anzeigen">'+icon(state.view[item.id]!==undefined?'visibility_off':'visibility')+'</button>':'')
         +'<button type="button" class="ds-icon-btn" data-ds-action="testdata-remove" data-id="'+esc(item.id)+'" title="Entfernen" aria-label="Entfernen"'+locked+'>'+icon('delete')+'</button></span></li>';
     }).join('')+'</ol>':'<p class="ds-empty-note">'+icon('info')+'Noch keine Testdaten – Datei hochladen oder Generator erstellen.</p>')
     +(schema.exists&&schema.tables.length?'<details class="ds-diff-wrap" data-ds-keep="testdb-schema"><summary>'+icon('schema')+'Aktueller Inhalt der Testdatenbank ('+schema.tables.length+' Tabellen, '+formatBytes(schema.size||0)+(schema.checkedAt?', Stand '+esc(formatTime(schema.checkedAt)):'')+')</summary>'
@@ -6928,6 +6976,7 @@ function handleAction(action,target){
       return;
     case 'testdata-generate':generateTestData(session);return;
     case 'testdata-import':if(!isRunning(session))importTestDataSoon(session);return;
+    case 'testdata-convert':if(!isRunning(session))convertTestData(session,target.getAttribute('data-id'));return;
     case 'testdata-view':viewTestData(session,target.getAttribute('data-id'));return;
     case 'testdata-remove':
       if(isRunning(session))return;
@@ -7241,7 +7290,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,copilotFeed:copilotFeed,editStreamFeed:editStreamFeed,liveFeedItems:liveFeedItems,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderRoundPanel:renderRoundPanel,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,liveCheckSteps:liveCheckSteps,testDbContext:testDbContext,generateTestData:generateTestData,buildGeneratorPrompt:buildGeneratorPrompt,renderTestDataCard:renderTestDataCard,testdataState:testdataState,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,copilotFeed:copilotFeed,editStreamFeed:editStreamFeed,liveFeedItems:liveFeedItems,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderRoundPanel:renderRoundPanel,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,liveCheckSteps:liveCheckSteps,testDbContext:testDbContext,generateTestData:generateTestData,buildGeneratorPrompt:buildGeneratorPrompt,renderTestDataCard:renderTestDataCard,convertTestData:convertTestData,uploadTestData:uploadTestData,testdataState:testdataState,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

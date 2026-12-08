@@ -3178,6 +3178,11 @@ class StorageHandler(BaseHTTPRequestHandler):
                 if item['kind'] == 'sqlite' or len(content) > 400000:
                     raise dev_testdata.TestDataError('Dieser Datensatz kann nicht als Text angezeigt werden.')
                 result = {'ok': True, 'dataset': item, 'content': content.decode('utf-8', errors='replace')}
+            elif parsed.path == '/api/dev/testdata/download':
+                session_id = dev_workspace.validate_session_id(param('sessionId'))
+                item, content = dev_testdata.read_dataset(DEV_TESTDATA_DIR, session_id, param('id'))
+                self._send_file_download(content, item['name'])
+                return
             elif parsed.path == '/api/dev/testdata/export':
                 session_id = dev_workspace.validate_session_id(param('sessionId'))
                 workspace = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)[0]
@@ -3227,7 +3232,7 @@ class StorageHandler(BaseHTTPRequestHandler):
 
     def _send_file_download(self, content, name):
         self.send_response(200)
-        self.send_header('Content-Type', 'application/vnd.sqlite3')
+        self.send_header('Content-Type', 'application/vnd.sqlite3' if name.lower().endswith(dev_testdata.SQLITE_SUFFIXES) else 'application/octet-stream')
         self.send_header('Content-Length', str(len(content)))
         self.send_header('Content-Disposition', 'attachment; filename="' + re.sub(r'[^\w.-]+', '_', name) + '"')
         self.send_header('Cache-Control', 'no-store')
@@ -3302,6 +3307,12 @@ class StorageHandler(BaseHTTPRequestHandler):
             elif path == '/api/dev/testdata/config':
                 dev_workspace.validate_session_id(session_id)
                 result = dev_testdata.configure(DEV_TESTDATA_DIR, session_id, payload.get('target'), payload.get('engine'), payload.get('command'))
+            elif path == '/api/dev/testdata/convert':
+                try:
+                    workspace = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)[0]
+                except dev_workspace.DevWorkspaceError:
+                    workspace = ''
+                result = dev_testdata.convert_json(DEV_TESTDATA_DIR, dev_workspace.validate_session_id(session_id), str(payload.get('id') or ''), workspace)
             elif path == '/api/dev/testdata/remove':
                 dev_workspace.validate_session_id(session_id)
                 result = dev_testdata.remove(DEV_TESTDATA_DIR, session_id, str(payload.get('id') or ''))

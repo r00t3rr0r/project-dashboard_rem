@@ -1406,6 +1406,37 @@ test('the AI test data generator sees schema and samples, is tried on a copy, re
   assert.ok(session.log.some(entry=>/Generator „projekte“ erstellt und erprobt/.test(entry.msg)));
 });
 
+test('a JSON upload in "complete database" mode is turned into a database, its mapping is shown and it is imported',async()=>{
+  const calls=[];
+  const report={strategy:'mixed',reference:'data/app.sqlite',summary:{kv_store:3,orders:1,orders_items:2},notes:[],kept:['users'],
+    tables:[{name:'orders',rows:1,source:'orders',origin:'new',primaryKey:'id',references:[{column:'userId',table:'users'}]}],
+    kv:{table:'kv_store',entries:[{source:'projects',key:'pd_projects',status:'ersetzt',items:2}],kept:['pd_theme']}};
+  const dataset={id:'td-2',name:'project-data.sqlite',kind:'sqlite',mode:'replace',size:8192,report};
+  const fetch=async(url,init)=>{
+    calls.push({url,body:init&&typeof init.body==='string'?JSON.parse(init.body):null});
+    const reply=data=>({ok:true,status:200,json:async()=>data});
+    if(url.startsWith('/api/dev/testdata/upload'))return reply({ok:true,dataset:{id:'td-1',name:'project-data.json',kind:'json',mode:'merge',size:300}});
+    if(url==='/api/dev/testdata/convert')return reply({ok:true,dataset,report,datasets:[dataset],config:{target:'data/app.sqlite'}});
+    if(url.startsWith('/api/dev/testdata?'))return reply({ok:true,config:{target:'data/app.sqlite',engine:'sqlite',command:''},datasets:[dataset],targets:[],schema:{exists:false,tables:[]}});
+    return reply({ok:true});
+  };
+  const {api}=load({fetch});
+  const session=api.createSession({id:'p1',title:'Dashboard',github:{owner:'acme',repo:'dash'}});
+  api.sessions[session.id]=session;
+  api.ensureVerification(session);
+  api.testdataState(session).mode='replace';
+  await api.uploadTestData(session,{name:'project-data.json',size:300});
+  const convert=calls.find(call=>call.url==='/api/dev/testdata/convert');
+  assert.equal(convert.body.id,'td-1');
+  assert.equal(session.verification.testEnv.resetNext,true,'imported with the next preparation');
+  assert.ok(session.log.some(entry=>/Datenbank „project-data\.sqlite“ erstellt – teils ins Projektschema übernommen, teils neue Tabellen · 3 Tabellen, 6 Zeilen · Basis: data\/app\.sqlite/.test(entry.msg)));
+  const html=api.renderTestDataCard(session,{runtimeEnabled:true});
+  assert.match(html,/<code>projects<\/code> → kv_store <code>pd_projects<\/code> \(ersetzt, 2 Einträge\)/);
+  assert.match(html,/neue Tabelle <code>orders<\/code> \(1 Zeile, PK id, FK userId→users\)/);
+  assert.match(html,/Unverändert aus der Projekt-Datenbank übernommen: users · kv_store: pd_theme/);
+  assert.ok(html.includes('/api/dev/testdata/download?sessionId='+session.id+'&amp;id=td-2'));
+});
+
 test('the check step tells whether the instance uses the test database and the test plan sees its current tables',async()=>{
   const {api}=load();
   const check=(db,extra={})=>Object.fromEntries(api.liveCheckSteps(Object.assign({runtime:{startCommand:'npm start'},rt:{state:'running',phase:'running',port:4700,db},check:{},live:null,testEnv:{accounts:[]}},extra)).map(step=>[step.id,step.state+': '+step.detail])).db;
