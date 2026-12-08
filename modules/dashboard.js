@@ -1305,6 +1305,19 @@
           + '<div class="dashboard-knowledge-track" role="progressbar" aria-label="' + (run.percentBasis === 'sections' ? 'Abschnittsfortschritt' : 'Prozessfortschritt') + ' ' + escapeHtml(name) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><span style="width:' + percent + '%"></span></div>'
           + (run.percentBasis === 'sections' ? '<p class="dashboard-knowledge-status">Fortschritt der KI-Abschnitte</p>' : '')
           + '<p class="dashboard-knowledge-status">' + escapeHtml(message) + ' · Laufzeit ' + escapeHtml(elapsedLabel) + '</p>';
+        var interactions = isBuildout && Array.isArray(run.interactions) ? run.interactions.filter(function(item) {
+          return item && typeof item.question === 'string';
+        }) : [];
+        if (interactions.length) {
+          html += '<section class="dashboard-knowledge-interactions" aria-label="Rückfragen und Antworten"><h5><span class="material-symbols-rounded" aria-hidden="true">forum</span>Rückfragen der KI</h5><ul>';
+          interactions.forEach(function(item) {
+            var answered = item.status === 'answered' && typeof item.answer === 'string';
+            html += '<li><div><strong>Frage</strong><p>' + escapeHtml(item.question) + '</p></div>'
+              + (answered ? '<div><strong>Gegebene Antwort</strong><p>' + escapeHtml(item.answer || 'Keine Angabe') + '</p></div>'
+                : '<span class="dashboard-knowledge-interaction-open">Noch offen – wartet auf eine Antwort</span>') + '</li>';
+          });
+          html += '</ul></section>';
+        }
         [['logs', 'Ablaufprotokoll', 'Noch keine Meldungen.'], ['preview', isBuildout ? 'KI-Antwort / Bereichsdokument (Live-Vorschau)' : 'Erzeugte Wissensdatei (Live-Vorschau)', 'Noch keine Vorschau.']].forEach(function(part) {
           var key = JSON.stringify([runKey, part[0]]);
           var content = typeof run[part[0]] === 'string' ? (run[part[0]] || part[2]) : 'Wird geladen …';

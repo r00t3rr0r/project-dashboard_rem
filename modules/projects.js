@@ -8368,8 +8368,23 @@ function openProjectKnowledgeEditor(projectId,options){
       slowHint:'Der Server antwortet langsam. Die Anfrage läuft weiter.'},
     {id:'progress',icon:'flag',label:'Fortschritt speichern',slowAfter:15000,slowHint:SLOW_SAVE_HINT}
   ];
+  function buildoutDashboardInteractions(item,questions){
+    var interactions=[];
+    (Array.isArray(item.answers)?item.answers.slice(-8):[]).forEach(function(entry){
+      if(!entry||typeof entry.question!=='string'||!entry.question.trim())return;
+      interactions.push({status:'answered',question:Array.from(entry.question).slice(0,500).join(''),
+        answer:Array.from(String(entry.answer||'')).slice(0,4000).join('')});
+    });
+    (Array.isArray(questions)?questions.slice(-8):[]).forEach(function(entry){
+      if(!entry||typeof entry.question!=='string'||!entry.question.trim())return;
+      interactions.push({status:'open',question:Array.from(entry.question).slice(0,500).join(''),answer:''});
+    });
+    return interactions;
+  }
   function startBuildoutProcess(step){
+    var item=state.buildout.steps[step.id]||{};
     state.buildoutProcess={stepId:step.id,stepTitle:step.title,startedAt:Date.now(),finishedAt:0,result:'',preview:'',
+      interactions:buildoutDashboardInteractions(item,item.questions),
       statusId:'buildout-'+Date.now()+'-'+Math.random().toString(36).slice(2),
       phases:BUILDOUT_PHASES.map(function(phase){return {id:phase.id,status:'pending',detail:'',startedAt:0,endedAt:0,log:[],streaming:false};})};
     var lastDashboardUpdate=Date.now();
@@ -8409,6 +8424,7 @@ function openProjectKnowledgeEditor(projectId,options){
         +'/'+KNOWLEDGE_BUILDOUT_STEPS.length+' · '+process.stepTitle;
       payload.message=String(activeMeta?(activeMeta.label+(active.detail?' · '+active.detail:'')):'Bereich wird vorbereitet').slice(0,500);
       payload.elapsedSeconds=Math.max(0,Math.floor((Date.now()-process.startedAt)/1000));
+      payload.interactions=process.interactions||[];
       payload.steps=process.phases.map(function(phase,index){
         var now=Date.now();
         var step={title:BUILDOUT_PHASES[index].label,status:phase.status,icon:BUILDOUT_PHASES[index].icon,
@@ -8860,6 +8876,9 @@ function openProjectKnowledgeEditor(projectId,options){
         result.summary=item.summary;
         result.questions=item.questions;
       }
+      state.buildoutProcess.interactions=buildoutDashboardInteractions(item,
+        keepQuestions?item.questions.concat(result.questions):result.questions);
+      publishBuildoutRun(false);
       state.buildoutProcess.preview=finalDocument;
       setBuildoutPhase('parse','done',formatBytes(knowledgeBytes(finalDocument))+' Dokument'+mergeNote+' · '
         +(result.salvaged?'Antwort konnte nicht vollständig fortgesetzt werden: nur vollständige Abschnitte übernommen, der Rest folgt beim nächsten Durchlauf':

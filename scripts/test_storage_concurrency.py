@@ -549,14 +549,28 @@ class StorageConcurrencyTest(unittest.TestCase):
             buildout['steps'][0].update(icon='cloud_download', detail='Nicht lesbar', elapsedSeconds=73,
                                         hint='Bitte warten', logCount=2,
                                         log=[{'elapsedSeconds': 1, 'text': 'Beginn'}, {'elapsedSeconds': 2, 'text': 'Fehler'}])
+            buildout['interactions'] = [
+                {'status': 'open', 'question': 'Welche URL?', 'answer': ''},
+                {'status': 'answered', 'question': 'Wer ist zuständig?', 'answer': 'Das Team.'}
+            ]
             self.request_json('POST', '/api/project-knowledge/runs', buildout)
             runs = self.request_json('GET', '/api/project-knowledge/runs', cookie=employee_cookie)[1]['runs']
             visible = next(run for run in runs if run['runId'] == 'buildout-visible')
             self.assertEqual(visible['kind'], 'buildout')
             self.assertEqual(visible['steps'][0], buildout['steps'][0])
+            self.assertEqual(visible['interactions'], buildout['interactions'])
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 self.request_json('POST', '/api/project-knowledge/runs', {**buildout, 'steps': buildout['steps'][:7]})
             self.assertEqual(caught.exception.code, 400)
+            for interactions in [
+                [{'status': 'open', 'question': 'x', 'answer': ''}] * 17,
+                [{'status': 'open', 'question': '', 'answer': ''}],
+                [{'status': 'answered', 'question': 'x', 'answer': 'x' * 4001}],
+                [{'status': 'unknown', 'question': 'x', 'answer': ''}]
+            ]:
+                with self.subTest(interactions=interactions), self.assertRaises(urllib.error.HTTPError) as caught:
+                    self.request_json('POST', '/api/project-knowledge/runs', {**buildout, 'interactions': interactions})
+                self.assertEqual(caught.exception.code, 400)
             for field, value in [('icon', '<script>'), ('detail', 'x' * 501), ('hint', 'x' * 501),
                                  ('elapsedSeconds', True), ('elapsedSeconds', -1), ('logCount', -1),
                                  ('log', [{'elapsedSeconds': 1, 'text': 'x'}] * 9),

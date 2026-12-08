@@ -1452,6 +1452,11 @@ class StorageHandler(BaseHTTPRequestHandler):
         elapsed = payload.get('elapsedSeconds', 0)
         preview_truncated = payload.get('previewTruncated', False)
         logs_truncated = payload.get('logsTruncated', False)
+        interactions = payload.get('interactions', [])
+        def valid_interaction(item):
+            return (isinstance(item, dict) and item.get('status') in ('open', 'answered')
+                    and isinstance(item.get('question'), str) and 0 < len(item['question']) <= 500
+                    and isinstance(item.get('answer'), str) and len(item['answer']) <= 4000)
         try:
             valid_text = (isinstance(preview, str) and len(preview.encode('utf-8')) <= 10 * 1024 * 1024
                           and isinstance(logs, str) and len(logs.encode('utf-8')) <= 256 * 1024)
@@ -1460,7 +1465,10 @@ class StorageHandler(BaseHTTPRequestHandler):
         if (not valid_text or not isinstance(progress_label, str) or len(progress_label) > 200
                 or percent_basis not in ('steps', 'sections')
                 or not isinstance(elapsed, int) or isinstance(elapsed, bool) or not 0 <= elapsed <= 2**53 - 1
-                or not isinstance(preview_truncated, bool) or not isinstance(logs_truncated, bool)):
+                or not isinstance(preview_truncated, bool) or not isinstance(logs_truncated, bool)
+                or not isinstance(interactions, list) or len(interactions) > 16
+                or any(not valid_interaction(item) for item in interactions)
+                or (kind != 'buildout' and interactions)):
             self._send_json({'error': 'Ungueltige Prozessdetails.'}, status=400)
             return
         display_id = hashlib.sha256((str(self._verified_session[0]) + '\0' + run_id).encode('utf-8')).hexdigest()
@@ -1471,6 +1479,9 @@ class StorageHandler(BaseHTTPRequestHandler):
                                 if key == 'log' else step[key])
                           for key in ('title', 'status', 'icon', 'detail', 'hint', 'elapsedSeconds', 'logCount', 'log') if key in step}
                          for step in steps]}
+        if kind == 'buildout':
+            run['interactions'] = [{'status': item['status'], 'question': item['question'], 'answer': item['answer']}
+                                   for item in interactions]
         with KNOWLEDGE_RUN_LOCK:
             KNOWLEDGE_RUNS[key] = {'run': run, 'seen': time.monotonic()}
         self._send_json({'ok': True})

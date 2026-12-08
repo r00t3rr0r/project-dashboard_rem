@@ -96,7 +96,10 @@ test('generation and buildout runs are distinguished and show buildout phase err
         {title:'Quellen',status:'done',logCount:10,log:[{elapsedSeconds:1,text:'Quelle <1>'},{elapsedSeconds:2,text:'Quelle 2'}]},
         {title:'Lücken',status:'skipped'},
         {title:'KI',status:'active',icon:'smart_toy',hint:'Bitte <warten>',logCount:2,
-          log:[{elapsedSeconds:3,text:'Auftrag gesendet'},{elapsedSeconds:65,text:'Ausgabe <Live>'}]}
+            log:[{elapsedSeconds:3,text:'Auftrag gesendet'},{elapsedSeconds:65,text:'Ausgabe <Live>'}]}
+        ],interactions:[
+          {status:'open',question:'Welche <URL> soll gelten?',answer:''},
+          {status:'answered',question:'Wer ist zuständig?',answer:'Das <Team> in Berlin.'}
       ]}
   ];
   const html=h.api.renderDashboardKnowledgeProgress([h.project]);
@@ -113,6 +116,8 @@ test('generation and buildout runs are distinguished and show buildout phase err
   assert.match(html,/\+1 min 5 s.*?Ausgabe &lt;Live&gt;/);
   assert.match(html,/<details class="kw-phase-log-details".*?Ablaufdetails \(10\).*?Quelle &lt;1&gt;/);
   assert.match(html,/KI-Antwort \/ Bereichsdokument \(Live-Vorschau\)/);
+  assert.match(html,/Rückfragen der KI.*?Welche &lt;URL&gt; soll gelten\?.*?Noch offen – wartet auf eine Antwort/);
+  assert.match(html,/Wer ist zuständig\?.*?Gegebene Antwort.*?Das &lt;Team&gt; in Berlin\./);
   assert.match(html,/&lt;Antwort&gt;/);
   assert.match(html,/&lt;Protokoll&gt;/);
 });

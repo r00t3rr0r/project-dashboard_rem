@@ -8477,6 +8477,15 @@ body.light-mode .resolution-dialog::backdrop {
   .dashboard-knowledge-track { height: .25rem; overflow: hidden; border-radius: 999px; background: var(--border-color); }
   .dashboard-knowledge-track > span { display: block; height: 100%; background: color-mix(in srgb, var(--knowledge-color) 70%, var(--text-muted)); border-radius: inherit; }
   .dashboard-knowledge-status { font-size: .66rem; color: var(--text-muted); overflow-wrap: anywhere; }
+  .dashboard-knowledge-interactions { display: grid; gap: .35rem; min-width: 0; padding: .45rem; border: 1px solid color-mix(in srgb, var(--accent-purple) 24%, var(--border-color)); border-radius: .45rem; background: var(--bg-card); }
+  .dashboard-knowledge-interactions h5 { display: flex; align-items: center; gap: .3rem; margin: 0; color: var(--text-secondary); font-size: .68rem; }
+  .dashboard-knowledge-interactions h5 .material-symbols-rounded { color: var(--accent-purple); font-size: .85rem; }
+  .dashboard-knowledge-interactions ul { display: grid; gap: .4rem; margin: 0; padding: 0; list-style: none; }
+  .dashboard-knowledge-interactions li { display: grid; gap: .3rem; min-width: 0; padding-top: .35rem; border-top: 1px solid var(--border-color); }
+  .dashboard-knowledge-interactions li > div { display: grid; gap: .1rem; }
+  .dashboard-knowledge-interactions li strong { color: var(--text-secondary); font-size: .65rem; }
+  .dashboard-knowledge-interactions li p { margin: 0; color: var(--text-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .dashboard-knowledge-interaction-open { color: var(--accent-yellow); font-size: .64rem; }
   .dashboard-knowledge-stream { min-width: 0; font-size: .67rem; }
   .dashboard-knowledge-stream > summary { cursor: pointer; color: var(--text-secondary); padding: .2rem 0; }
   .dashboard-knowledge-stream > summary:focus-visible { outline: 2px solid var(--accent-blue); }
