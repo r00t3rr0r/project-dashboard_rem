@@ -4,7 +4,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const {test} = require('node:test');
 
-function harness(projects, tasks, events = []) {
+function harness(projects, tasks, events = [], employees = [], auth = null, calendar = null) {
   const list = {
     html: '',
     details: [],
@@ -38,14 +38,15 @@ function harness(projects, tasks, events = []) {
   const window = {
     location: {origin: 'http://localhost'},
     localStorage: {getItem() { return null; }},
-    CalendarModule: {getTimelineEventMeta: () => ({color: 'var(--accent-blue)'})},
+    CalendarModule: calendar || {getTimelineEventMeta: () => ({color: 'var(--accent-blue)'})},
     DataLayer: {
       getProjects: () => projects, getTasks: () => tasks, getEvents: () => [],
       getCalendarEvents: () => events,
-      getReleases: () => [], getEmployees: () => [],
+      getReleases: () => [], getEmployees: () => employees,
       isTaskLinkedToProject: (task, id) => task.projectId === id
     }
   };
+  if (auth) window.AuthManager = auth;
   const source = fs.readFileSync(path.join(__dirname, '../modules/projects.js'), 'utf8')
     .replace('var projectPageWasActive=false;', 'window.renderProjectListTest=renderProjectList;\nvar projectPageWasActive=false;');
   vm.runInNewContext(source, {window, document, console, URL, Date});
@@ -66,6 +67,76 @@ test('project center keeps one selected detail and falls back when the selection
   projects.pop();
   h.render();
   assert.equal(h.list.selectedId, 'one');
+});
+
+test('project selection colors follow the calendar mapping even when the display order changes', () => {
+  const projects = [{id:'one', title:'Alpha'}, {id:'two', title:'Beta'}, {id:'three', title:'Gamma'}];
+  const tasks = [];
+  const colors = {one:'var(--accent-blue)', two:'var(--accent-red)', three:'var(--accent-green)'};
+  const calendar = {getProjectColor: id => colors[id], getTimelineEventMeta: () => ({color:'var(--accent-blue)'})};
+  const h = harness(projects, tasks, [], [], null, calendar);
+  const renderedColors = () => Object.fromEntries([...h.list.html.split('</nav>')[0]
+    .matchAll(/data-project-select="([^"]+)" aria-pressed="(?:true|false)" style="--project-center-color:([^"]+)"/g)]
+    .map(match => [match[1], match[2]]));
+  h.render();
+  assert.deepEqual(renderedColors(), colors);
+  tasks.push({id:'task', projectId:'two', status:'in-progress'});
+  h.list.selectedId = 'three';
+  h.render();
+  assert.match(h.list.html, /data-project-select="three" aria-pressed="true"/);
+  assert.deepEqual(renderedColors(), colors);
+});
+
+test('every project selection shows its own hosting overview before it is selected', () => {
+  const h = harness([
+    {id:'one', title:'Alpha', hosting:{url:'https://alpha.example/'}},
+    {id:'two', title:'Beta', hosting:{url:'https://beta.example/'}}
+  ], []);
+  h.render();
+  const [nav, detail] = h.list.html.split('</nav>');
+  const options = nav.split('<button type="button" class="project-center-option').slice(1);
+  assert.equal(options.length, 2);
+  for (const [index, id, host] of [[0,'one','alpha.example'], [1,'two','beta.example']]) {
+    assert.match(options[index], new RegExp('data-project-hosting-overview="' + id + '"'));
+    assert.ok(options[index].includes(host));
+    for (const label of ['Live-Status', 'Domain', 'DNS', 'SSL / TLS']) {
+      assert.ok(options[index].includes(label), id + ': ' + label);
+    }
+  }
+  assert.doesNotMatch(detail, /data-project-hosting-overview=/);
+});
+
+test('every project selection shows its own contact and progress, including unselected projects', () => {
+  const h = harness([
+    {id:'one', title:'Alpha', progress:25, contactEmployeeId:'alice'},
+    {id:'two', title:'Beta', progress:80},
+    {id:'three', title:'Gamma', progress:0}
+  ], [
+    {id:'task', projectId:'two', status:'in-progress', assigneeId:'bob'}
+  ], [], [
+    {id:'alice', name:'Alice Beispiel', github:{avatarUrl:'https://example.test/alice.png'}},
+    {id:'bob', name:'Bob Beispiel'}
+  ], {isEmployeeDashboardOnline: employee => employee.id === 'alice'});
+  h.render();
+  const nav = h.list.html.split('</nav>')[0];
+  const options = nav.split('<button type="button" class="project-center-option').slice(1);
+  assert.equal(options.length, 3);
+  const byId = Object.fromEntries(options.map(option => [option.match(/data-project-select="([^"]+)"/)[1], option]));
+  assert.match(byId.one, /aria-pressed="false"/);
+  assert.match(byId.one, /Alice Beispiel/);
+  assert.match(byId.one, /project-head-contact-avatar-image[^>]*alice\.png/);
+  assert.match(byId.one, /is-online[\s\S]*Online/);
+  assert.match(byId.one, /project-head-progress-value">25%/);
+  assert.match(byId.two, /Bob Beispiel/);
+  assert.match(byId.two, /project-head-contact-avatar" aria-hidden="true">BB/);
+  assert.match(byId.two, /project-head-progress is-strong is-running/);
+  assert.match(byId.two, /project-head-progress-value">80%/);
+  assert.match(byId.two, /In Arbeit/);
+  assert.match(byId.three, /Nicht zugewiesen/);
+  assert.match(byId.three, /project-head-progress-value">0%/);
+  for (const option of options) {
+    assert.doesNotMatch(option, /<div\b/);
+  }
 });
 
 test('switching a center updates only its selection and visible detail, including dashboard rows', () => {

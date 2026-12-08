@@ -2163,15 +2163,16 @@ function renderProjectHeadTaskRow(label, task, kind, emptyText){
     +'</li>';
 }
 
-function renderProjectHeadContact(summary){
+function renderProjectHeadContact(summary,inline){
+  var tag=inline?'span':'div';
   var employee=summary&&summary.contactEmployee?summary.contactEmployee:null;
   if(!employee){
-    return '<div class="project-head-contact">'
+    return '<'+tag+' class="project-head-contact">'
       +'<span class="project-head-contact-label">Ansprechpartner</span>'
-      +'<div class="project-head-contact-user">'
+      +'<'+tag+' class="project-head-contact-user">'
       +'<span class="project-head-contact-avatar">NA</span>'
       +'<span class="project-head-contact-name">Nicht zugewiesen</span>'
-      +'</div></div>';
+      +'</'+tag+'></'+tag+'>';
   }
 
   var name=employee.name||'Unbekannt';
@@ -2185,12 +2186,12 @@ function renderProjectHeadContact(summary){
     avatarHtml='<span class="'+avatarClass+' project-head-contact-avatar-image" style="background-image:url(\''+escapeHtml(safeUrl)+'\')" aria-hidden="true"></span>';
   }
 
-  return '<div class="project-head-contact">'
+  return '<'+tag+' class="project-head-contact">'
     +'<span class="project-head-contact-label">Ansprechpartner</span>'
-    +'<div class="project-head-contact-user">'
+    +'<'+tag+' class="project-head-contact-user">'
     +avatarHtml
     +'<span class="project-head-contact-name">'+escapeHtml(name)+(isOnline?'<span class="employee-presence" title="Online im Dashboard"><span class="profile-presence-dot" aria-hidden="true"></span><span>Online</span></span>':'')+'</span>'
-    +'</div></div>';
+    +'</'+tag+'></'+tag+'>';
 }
 
 function progressToneClass(progress){
@@ -2488,7 +2489,8 @@ function ensureProjectBranches(project,force){
   return state.promise;
 }
 
-function renderProjectHeadProgress(project, summary){
+function renderProjectHeadProgress(project, summary,inline){
+  var tag=inline?'span':'div';
   var flow=calculateProjectFlowMetrics(project);
   var progress=getProjectProgressValue(project,flow);
   var toneClass=progressToneClass(progress);
@@ -2498,16 +2500,16 @@ function renderProjectHeadProgress(project, summary){
     ?'<span class="project-head-progress-live-dot" aria-label="Aktive Bearbeitung"></span><span class="project-head-progress-live-text">In Arbeit</span>'
     :'';
 
-  return '<div class="project-head-progress '+toneClass+' '+stateClass+'">'
+  return '<'+tag+' class="project-head-progress '+toneClass+' '+stateClass+'">'
     +'<span class="project-head-progress-label">Aktueller Fortschritt</span>'
-    +'<div class="project-head-progress-track" aria-hidden="true">'
+    +'<'+tag+' class="project-head-progress-track" aria-hidden="true">'
     +'<span class="project-head-progress-fill" style="--project-progress:'+progress+'%;"></span>'
-    +'</div>'
-    +'<div class="project-head-progress-meta">'
+    +'</'+tag+'>'
+    +'<'+tag+' class="project-head-progress-meta">'
     +'<span class="project-head-progress-value">'+progress+'%</span>'
     +liveHtml
-    +'</div>'
-    +'</div>';
+    +'</'+tag+'>'
+    +'</'+tag+'>';
 }
 
 function renderProjectCardHeadSummary(project){
@@ -2525,9 +2527,6 @@ function renderProjectCardHeadSummary(project){
     +renderProjectHeadContact(summary)
     +renderProjectHeadProgress(project,summary)
     +'</div>'
-    +'<section class="project-head-hosting" aria-label="Hosting und Live-Status" data-project-hosting-overview="'+escapeHtml(project.id)+'">'
-    +renderProjectHostingOverview(project)
-    +'</section>'
     +'</div>';
 }
 
@@ -4400,18 +4399,17 @@ function renderProjectHostingOverview(project){
       detail:check&&check.certificate?'Zertifikatsablauf unbekannt':'Kein geprüftes Zertifikat'};
   }
   var items=[
-    {label:'Live-Überwachung',icon:'monitor_heart',cls:live.cls,text:live.text,detail:live.detail},
+    {label:'Live-Status',icon:'monitor_heart',cls:live.cls,text:live.text,detail:live.detail},
     {label:'Domain',icon:'language',cls:domain?'info':'unknown',text:domain||'Nicht hinterlegt',detail:domainDetail||'Keine Domain-Angabe'},
     {label:'DNS',icon:'dns',cls:dns.cls,text:dns.text,detail:dns.detail},
     {label:'SSL / TLS',icon:'verified_user',cls:ssl.cls,text:ssl.text,detail:ssl.detail}
   ];
-  return '<div class="project-head-hosting-title"><span class="material-symbols-rounded" aria-hidden="true">cloud</span><strong>Hosting &amp; Live-Status</strong></div>'
-    +'<div class="project-head-hosting-grid">'+items.map(function(item){
-      return '<div class="project-head-hosting-item is-'+item.cls+'">'
-        +'<span class="project-head-hosting-icon material-symbols-rounded" aria-hidden="true">'+item.icon+'</span>'
-        +'<div class="project-head-hosting-content"><span class="project-head-hosting-label">'+item.label+'</span>'
-        +'<strong>'+escapeHtml(item.text)+'</strong><span class="project-head-hosting-detail">'+escapeHtml(item.detail)+'</span></div></div>';
-    }).join('')+'</div>';
+  return items.map(function(item){
+    return '<span class="project-center-hosting-item is-'+item.cls+'" title="'+infohubAttr(item.detail)+'">'
+      +'<span class="project-center-hosting-icon material-symbols-rounded" aria-hidden="true">'+item.icon+'</span>'
+      +'<span class="project-center-hosting-content"><span class="project-center-hosting-label">'+item.label+'</span>'
+      +'<strong>'+escapeHtml(item.text)+'</strong><span class="project-center-hosting-detail">'+escapeHtml(item.detail)+'</span></span></span>';
+  }).join('');
 }
 
 function hostingDeadlines(hosting){
@@ -4733,10 +4731,17 @@ function renderProjectList(){
     var project=entry.project;
     var selected=String(project.id)===selectedId;
     var status=project.blocked?'blocked':String(project.status||'planning').toLowerCase();
-    html+='<button type="button" class="project-center-option" data-project-select="'+escapeHtml(project.id)+'" aria-pressed="'+selected+'">'
+    var summary=buildProjectHeadTaskSummary(project);
+    var color=window.CalendarModule&&typeof window.CalendarModule.getProjectColor==='function'
+      ?window.CalendarModule.getProjectColor(project.id):'var(--accent-blue)';
+    html+='<button type="button" class="project-center-option" data-project-select="'+escapeHtml(project.id)+'" aria-pressed="'+selected+'" style="--project-center-color:'+escapeHtml(color)+'">'
       +'<span class="project-center-option-title">'+escapeHtml(getProjectTitle(project))+'</span>'
       +'<span class="project-center-option-meta">'+escapeHtml(statusLabels[status]||status)+'</span>'
-      +'<span class="project-center-selected"'+(selected?'':' hidden')+'>Ausgewählt</span></button>';
+      +'<span class="project-center-selected"'+(selected?'':' hidden')+'>Ausgewählt</span>'
+      +'<span class="project-head-side project-center-head-side">'
+      +renderProjectHeadContact(summary,true)+renderProjectHeadProgress(project,summary,true)+'</span>'
+      +'<span class="project-center-hosting" data-project-hosting-overview="'+escapeHtml(project.id)+'">'
+      +renderProjectHostingOverview(project)+'</span></button>';
   });
   html+='</div></nav><div class="project-center-detail" role="region" aria-label="Projektzentrale">';
   projectsWithMeta.forEach(function(entry){

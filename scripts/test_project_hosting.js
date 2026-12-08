@@ -119,7 +119,7 @@ test('hosting overview displays live, domain, DNS and TLS information without tr
     dns:{addresses:['8.8.8.8']}, certificate:{notAfter:new Date(Date.now()+60*86400000).toISOString()}
   }]});
   let html = api.renderProjectHostingOverview(project);
-  assert.match(html, /Live-Überwachung<\/span><strong>Erreichbar/);
+  assert.match(html, /Live-Status<\/span><strong>Erreichbar/);
   assert.match(html, /Domain<\/span><strong>demo\.example<\/strong><span[^>]*>Live-Host/);
   assert.match(html, /DNS<\/span><strong>Aufgelöst<\/strong><span[^>]*>8\.8\.8\.8/);
   assert.match(html, /SSL \/ TLS<\/span><strong>60 Tage/);
