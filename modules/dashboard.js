@@ -1300,13 +1300,15 @@
         var elapsed = Math.max(0, Math.floor(Number(run.elapsedSeconds) || 0));
         var elapsedLabel = elapsed < 60 ? elapsed + ' s' : Math.floor(elapsed / 60) + ' min ' + String(elapsed % 60).padStart(2, '0') + ' s';
         var processTitle = isBuildout && run.progressLabel ? String(run.progressLabel).replace(/^Bereich \d+\/\d+ · /, '') : '';
+        var workerHtml = run.employeeName ? '<p class="dashboard-knowledge-worker"><span class="material-symbols-rounded" aria-hidden="true">person</span>'
+          + (isWorkspace ? 'Bearbeitet von ' : 'Gestartet von ') + '<strong>' + escapeHtml(run.employeeName) + '</strong></p>' : '';
         if (isWorkspace) {
-          html += '<div class="dashboard-knowledge-run"><p class="dashboard-knowledge-run-kind">Arbeit am Projektwissen</p>'
+          html += '<div class="dashboard-knowledge-run"><p class="dashboard-knowledge-run-kind">Arbeit am Projektwissen</p>' + workerHtml
             + '<div class="dashboard-knowledge-run-meta"><span>' + escapeHtml(run.progressLabel || '') + '</span><strong>' + percent + ' %</strong></div>'
             + '<div class="dashboard-knowledge-track" role="progressbar" aria-label="Fortschritt der Wissensbereiche ' + escapeHtml(name) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><span style="width:' + percent + '%"></span></div>'
             + '<p class="dashboard-knowledge-status">' + escapeHtml(run.message || 'Projektwissen geöffnet') + ' · Geöffnet seit ' + escapeHtml(elapsedLabel) + '</p>';
         } else {
-        html += '<div class="dashboard-knowledge-run"><p class="dashboard-knowledge-run-kind">' + (isBuildout ? 'Wissensaufbau' : 'Projektwissen erzeugen') + '</p>'
+        html += '<div class="dashboard-knowledge-run"><p class="dashboard-knowledge-run-kind">' + (isBuildout ? 'Wissensaufbau' : 'Projektwissen erzeugen') + '</p>' + workerHtml
           + '<div class="dashboard-knowledge-process"><div class="kw-process-head dashboard-knowledge-process-head"><h4><span class="material-symbols-rounded" aria-hidden="true">account_tree</span>Ablauf'
           + (processTitle ? ': ' + escapeHtml(processTitle) : '') + '</h4><span class="ai-health-pill unknown">Läuft · ' + escapeHtml(elapsedLabel) + '</span></div>'
           + '<ol class="kw-process dashboard-knowledge-steps" aria-label="Prozessschritte">';

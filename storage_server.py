@@ -1555,6 +1555,7 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         display_id = hashlib.sha256((str(self._verified_session[0]) + '\0' + run_id).encode('utf-8')).hexdigest()
         run = {'runId': run_id, 'displayId': display_id, 'projectId': project_id, 'kind': kind, 'percent': percent, 'message': message,
+               'employeeId': str(self._verified_session[0]), 'employeeName': self._session_employee_name(),
                'progressLabel': progress_label, 'percentBasis': percent_basis, 'elapsedSeconds': elapsed,
                'preview': preview, 'logs': logs, 'previewTruncated': preview_truncated, 'logsTruncated': logs_truncated,
                'steps': [{key: ([{'elapsedSeconds': item['elapsedSeconds'], 'text': item['text']} for item in step[key]]
@@ -3865,6 +3866,17 @@ class StorageHandler(BaseHTTPRequestHandler):
                     if str(employee.get('id')) == row[0] and login.get('enabled') and hmac.compare_digest(tag, row[2]):
                         return row
         return None
+
+    def _session_employee_name(self):
+        session = getattr(self, '_verified_session', None)
+        if not session:
+            return ''
+        with self._auth_connection() as connection:
+            for employee in self._auth_employees(connection):
+                if str(employee.get('id')) == session[0]:
+                    login = employee.get('auth', {}).get('login', {})
+                    return str(employee.get('name') or login.get('username') or '')[:120]
+        return ''
 
     def _require_admin(self):
         session = getattr(self, '_verified_session', None)

@@ -88,11 +88,12 @@ test('knowledge activity remains visible when there are no active tasks',()=>{
 
 test('manual knowledge work shows area progress and draft answers independently of AI runs',()=>{
   const h=harness('employee',{});
-  h.api.dashboardKnowledge.runs=[{projectId:'p1',kind:'workspace',percent:30,percentBasis:'areas',
+  h.api.dashboardKnowledge.runs=[{projectId:'p1',kind:'workspace',percent:30,percentBasis:'areas',employeeName:'Max <Admin>',
     progressLabel:'Bereich 2/10 · Architektur',message:'1 von 2 Rückfragen ausgefüllt',elapsedSeconds:15,
     steps:[],interactions:[{status:'draft',question:'Welche <URL>?',answer:''},{status:'open',question:'Wer?',answer:''}]}];
   h.dashboard.renderProjectProgress();
   assert.match(h.container.innerHTML,/Arbeit am Projektwissen/);
+  assert.match(h.container.innerHTML,/Bearbeitet von <strong>Max &lt;Admin&gt;<\/strong>/);
   assert.match(h.container.innerHTML,/Fortschritt der Wissensbereiche &lt;Projekt&gt;/);
   assert.match(h.container.innerHTML,/1 von 2 Rückfragen ausgefüllt/);
   assert.match(h.container.innerHTML,/Welche &lt;URL&gt;\?.*Antwort ausgefüllt – noch nicht gesendet/);
@@ -104,7 +105,7 @@ test('generation and buildout runs are distinguished and show buildout phase err
   const h=harness('employee',{});
   h.api.dashboardKnowledge.runs=[
     {projectId:'p1',displayId:'generation',percent:2,steps:[]},
-    {projectId:'p1',displayId:'buildout',kind:'buildout',percent:40,progressLabel:'Bereich 1/10 · Projektziel <Umfang>',elapsedSeconds:73,
+    {projectId:'p1',displayId:'buildout',kind:'buildout',employeeName:'Erika',percent:40,progressLabel:'Bereich 1/10 · Projektziel <Umfang>',elapsedSeconds:73,
       message:'KI-Antwort abwarten',preview:'<Antwort>',logs:'<Protokoll>',steps:[
         {title:'Repository',status:'error',icon:'cloud_download',detail:'<Fehler>',elapsedSeconds:73},
         {title:'Quellen',status:'done',logCount:10,log:[{elapsedSeconds:1,text:'Quelle <1>'},{elapsedSeconds:2,text:'Quelle 2'}]},
@@ -120,6 +121,7 @@ test('generation and buildout runs are distinguished and show buildout phase err
   assert.match(html,/2 aktiv/);
   assert.match(html,/Projektwissen erzeugen/);
   assert.match(html,/Wissensaufbau/);
+  assert.match(html,/Gestartet von <strong>Erika<\/strong>/);
   assert.match(html,/Ablauf: Projektziel &lt;Umfang&gt;/);
   assert.match(html,/Läuft · 1 min 13 s/);
   assert.match(html,/kw-process dashboard-knowledge-steps/);

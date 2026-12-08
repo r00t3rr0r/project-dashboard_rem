@@ -269,9 +269,12 @@ class StorageConcurrencyTest(unittest.TestCase):
         payload = {'runId': 'workspace-test', 'projectId': 'p1', 'kind': 'workspace',
                    'percent': 20, 'percentBasis': 'areas', 'message': '1 von 2 Rückfragen ausgefüllt',
                    'steps': [], 'interactions': [{'status': 'draft', 'question': 'Welche URL?', 'answer': ''}]}
-        self.request_json('POST', '/api/project-knowledge/runs', payload)
+        self.request_json('POST', '/api/project-knowledge/runs', {**payload, 'employeeName': 'Gefälscht'})
         runs = self.request_json('GET', '/api/project-knowledge/runs')[1]['runs']
         run = next(run for run in runs if run['runId'] == 'workspace-test')
+        self.assertEqual(run['employeeId'], 'test-admin')
+        self.assertNotEqual(run['employeeName'], 'Gefälscht')
+        self.assertTrue(run['employeeName'])
         self.assertEqual(run['interactions'], payload['interactions'])
         self.assertEqual(run['percentBasis'], 'areas')
         for invalid in ({**payload, 'steps': [{'title': 'x', 'status': 'active'}]},
