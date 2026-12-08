@@ -100,6 +100,24 @@ test('employee status saves without invitations and appears across month boundar
   assert.match(h.api.buildEventDetailsHtml(event), /Alice/);
 });
 
+test('generated task event details explain task deletion and respect task permissions', () => {
+  const h = harness();
+  const task = {id:'t1', title:'Beispiel'};
+  h.window.DataLayer.getTasks = () => [task];
+  h.window.AuthManager.canEditTask = () => true;
+  const event = {id:'task-t1-asap', source:'task', taskId:'t1', type:'task', title:'Sofort: Beispiel', date:'2026-02-01'};
+  const details = h.api.buildEventDetailsHtml(event);
+  assert.match(details, /gesamte Aufgabe entfernt/);
+  assert.match(details, /id="calendar-modal-delete-task">Aufgabe löschen/);
+  assert.doesNotMatch(details, /calendar-modal-edit/);
+  h.window.AuthManager.canEditTask = () => false;
+  assert.match(h.api.buildEventDetailsHtml(event), /id="calendar-modal-delete-task" disabled/);
+  assert.match(h.api.buildEventDetailsHtml(event), /Keine Berechtigung/);
+  h.window.DataLayer.getTasks = () => [];
+  assert.match(h.api.buildEventDetailsHtml(event), /Aufgabe wurde nicht gefunden/);
+  assert.match(h.api.buildEventDetailsHtml({...event, id:'manual', source:'manual'}), /calendar-modal-edit/);
+});
+
 test('validates dates, all-day ranges and employee assignment before saving', () => {
   const h = harness();
   h.form({'evt-date': ''});

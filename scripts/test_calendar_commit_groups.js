@@ -132,6 +132,70 @@ test('appointment view and export hide commit documentation but retain scheduled
   assert.match(downloads[0],/SUMMARY:Termin deadline/);
 });
 
+test('scheduled task cards delete the task only after confirmation, without opening event details',()=>{
+  const tasks=[{id:'one',title:'Aufgabe eins'},{id:'two',title:'Aufgabe zwei'}];
+  const events=[
+    {id:'task-one-range-start',source:'task',taskId:'one',type:'task',date:'2020-01-02',title:'Start: Aufgabe eins'},
+    {id:'task-one-range-end',source:'task',taskId:'one',type:'task',date:'2020-01-03',title:'Ende: Aufgabe eins'},
+    {id:'task-two-deadline',source:'task',taskId:'two',type:'task',date:'2020-01-03',title:'Deadline: Aufgabe zwei'},
+    {id:'manual',type:'task',date:'2020-01-03',title:'Manueller Termin'}
+  ];
+  const {api,list,window}=harness(events,tasks);
+  let confirmed=false, message='';
+  window.confirm=text=>{message=text;return confirmed;};
+  window.DataLayer.deleteTask=id=>{
+    tasks.splice(tasks.findIndex(task=>task.id===id),1);
+    for(let i=events.length-1;i>=0;i--) if(events[i].taskId===id) events.splice(i,1);
+    return true;
+  };
+  api.renderEventList(new Date(2020,0,1),events);
+  const cards=list.children.filter(child=>child.className==='calendar-event-card');
+  const card=cards.find(child=>child.innerHTML.includes('Start: Aufgabe eins'));
+  const button=card.children.find(child=>child.className.includes('calendar-task-delete'));
+  assert.equal(button.textContent,'Aufgabe löschen');
+  assert.equal(button.disabled,false);
+  assert.equal(cards.find(child=>child.innerHTML.includes('Manueller Termin')).children.length,0);
+  let stopped=false;
+  button.handlers.click({stopPropagation(){stopped=true;}});
+  assert(stopped);
+  assert.match(message,/Aufgabe eins[\s\S]*Aufgabe und alle zugehörigen Kalendereinträge/);
+  assert.equal(tasks.length,2);
+  assert.equal(window.opened.length,0);
+  confirmed=true;
+  button.handlers.click({stopPropagation(){}});
+  assert.deepEqual(tasks.map(task=>task.id),['two']);
+  assert.deepEqual(events.map(event=>event.id),['task-two-deadline','manual']);
+});
+
+test('task card deletion respects permissions, missing tasks and deletion errors',()=>{
+  const tasks=[{id:'one',title:'Aufgabe eins'}];
+  const events=[
+    {id:'task-one-asap',source:'task',taskId:'one',type:'task',date:'2020-01-02',title:'Sofort: Aufgabe eins'},
+    {id:'task-missing-asap',source:'task',taskId:'missing',type:'task',date:'2020-01-02',title:'Sofort: Verwaist'}
+  ];
+  const {api,list,window}=harness(events,tasks);
+  window.AuthManager={canEditTask:()=>false};
+  window.confirm=()=>true;
+  api.renderEventList(new Date(2020,0,1),events);
+  const cards=list.children.filter(child=>child.className==='calendar-event-card');
+  const button=cards.find(card=>card.innerHTML.includes('Aufgabe eins')).children[0];
+  const orphan=cards.find(card=>card.innerHTML.includes('Verwaist')).children[0];
+  assert.equal(button.disabled,true);
+  assert.match(button.title,/Berechtigung/);
+  assert.equal(orphan.disabled,true);
+  assert.match(orphan.title,/nicht gefunden/);
+  button.handlers.click({stopPropagation(){}});
+  assert.match(window.alerts.pop(),/darf nicht/);
+  window.AuthManager.canEditTask=()=>true;
+  window.DataLayer.deleteTask=()=>false;
+  button.handlers.click({stopPropagation(){}});
+  assert.match(window.alerts.pop(),/konnte nicht/);
+  assert.equal(tasks.length,1);
+  tasks.length=0;
+  button.handlers.click({stopPropagation(){}});
+  assert.match(window.alerts.pop(),/nicht gefunden/);
+});
+
 test('multi-day employee status appears on each day and in the next month with employee filtering',()=>{
   const event={id:'leave',type:'holiday',employeeStatus:true,date:'2020-01-30',endDate:'2020-02-02',allDay:true,title:'Urlaub',attendeeIds:['alice']};
   const {api,grid,list,legend}=harness([event],[]);

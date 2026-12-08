@@ -299,6 +299,8 @@ Die letzte erfolgreich gespeicherte Übersicht erscheint für angemeldete Mitarb
 
 Über „Eintrag anlegen“ oder einen Doppelklick auf einen Kalendertag lassen sich Termine sowie Urlaub, Krankmeldungen und Homeoffice für ausgewählte Mitarbeiter erfassen. Ein optionales Enddatum ist einschließlich; mehrtägige Einträge sind ganztägig. Mitarbeiterstatus benötigen keine Teilnahmebestätigung und erscheinen an jedem Tag des Zeitraums sowie im iCal-Export. Bestehende Urlaubstermine ohne Statuskennzeichnung behalten ihre Einladungen.
 
+Aus Aufgabenplanungen erzeugte Kalenderkarten bieten „Aufgabe löschen“ an. Nach Bestätigung wird die gesamte Aufgabe mit allen zugehörigen Kalendereinträgen gelöscht; hierfür ist die Berechtigung zum Bearbeiten der Aufgabe erforderlich.
+
 Krankmeldungen sind für alle angemeldeten Nutzer in den gemeinsamen Kalenderdaten sichtbar; eine serverseitige Einschränkung auf einzelne Personen besteht nicht. Keine Diagnosen oder medizinischen Details erfassen. Der Kalender ersetzt keinen vertraulichen Melde- oder Genehmigungsprozess.
 
 ## Feature-Uebersicht (18 Bereiche)

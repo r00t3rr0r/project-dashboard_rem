@@ -129,6 +129,41 @@
     return [];
   }
 
+  function getCalendarTask(event) {
+    if (!event || event.source !== 'task' || !event.taskId) return null;
+    return getTasks().find(function (task) { return task && String(task.id) === String(event.taskId); }) || null;
+  }
+
+  function canDeleteCalendarTask(task) {
+    var auth = getAuthManager();
+    return !!task && (!auth || typeof auth.canEditTask !== 'function' || auth.canEditTask(task));
+  }
+
+  function deleteCalendarTask(event) {
+    var task = getCalendarTask(event);
+    if (!task) {
+      alert('Die zugehoerige Aufgabe wurde nicht gefunden.');
+      return false;
+    }
+    if (!canDeleteCalendarTask(task)) {
+      alert('Diese Aufgabe darf nicht geloescht werden.');
+      return false;
+    }
+    if (!window.confirm('Aufgabe "' + (task.title || 'Aufgabe') + '" wirklich löschen? Die Aufgabe und alle zugehörigen Kalendereinträge werden entfernt.')) return false;
+    try {
+      if (!window.DataLayer || typeof window.DataLayer.deleteTask !== 'function' || !window.DataLayer.deleteTask(task.id)) {
+        alert('Die Aufgabe konnte nicht geloescht werden.');
+        return false;
+      }
+      renderCalendar(currentViewDate);
+      return true;
+    } catch (err) {
+      console.error('[Calendar] Aufgabe konnte nicht geloescht werden:', err);
+      alert('Die Aufgabe konnte nicht geloescht werden.');
+      return false;
+    }
+  }
+
   function sortEvents(a, b) {
     var aDate = String(a.date || a.startDate || '').trim();
     var bDate = String(b.date || b.startDate || '').trim();
@@ -1065,7 +1100,9 @@
 
   function buildEventDetailsHtml(evt) {
     var auth = getAuthManager();
-    var canEdit = evt.source !== 'github-commit' && (!auth || typeof auth.canEditCalendarEvent !== 'function' || auth.canEditCalendarEvent(evt));
+    var isTaskEvent = evt.source === 'task';
+    var task = isTaskEvent ? getCalendarTask(evt) : null;
+    var canEdit = !isTaskEvent && evt.source !== 'github-commit' && (!auth || typeof auth.canEditCalendarEvent !== 'function' || auth.canEditCalendarEvent(evt));
     var meta = getEventTypeMeta(normalizeEventType(evt.type || 'meeting'));
     var projectLabel = getProjectLabel(evt.projectId);
     var responses = getEventResponses(evt);
@@ -1168,9 +1205,13 @@
       participantsBlock +
       rsvpActionsBlock +
       descriptionBlock +
+      (isTaskEvent ? '<p class="text-muted">Dieser Eintrag wird aus der Aufgabenplanung erzeugt. Beim Löschen wird die gesamte Aufgabe entfernt.</p>' : '') +
+      (isTaskEvent && !task ? '<p class="text-muted">Die zugehörige Aufgabe wurde nicht gefunden.</p>' : '') +
+      (isTaskEvent && task && !canDeleteCalendarTask(task) ? '<p class="text-muted">Keine Berechtigung zum Löschen dieser Aufgabe.</p>' : '') +
       '<div class="modal-actions">' +
       reminderButton +
       '<button type="button" class="btn btn-secondary" id="calendar-modal-close">Schliessen</button>' +
+      (isTaskEvent ? '<button type="button" class="btn btn-danger" id="calendar-modal-delete-task"' + (canDeleteCalendarTask(task) ? '' : ' disabled') + '>Aufgabe löschen</button>' : '') +
       (canEdit ? '<button type="button" class="btn btn-primary" id="calendar-modal-edit">Bearbeiten</button>' : '') +
       '</div>' +
       '</div>';
@@ -1272,6 +1313,13 @@
       });
     }
 
+    var deleteTaskBtn = document.getElementById('calendar-modal-delete-task');
+    if (deleteTaskBtn) {
+      deleteTaskBtn.addEventListener('click', function () {
+        if (deleteCalendarTask(event)) closeModal();
+      });
+    }
+
     var remindBtn = document.getElementById('calendar-modal-remind');
     if (remindBtn) {
       remindBtn.addEventListener('click', function () {
@@ -1297,6 +1345,10 @@
 
     var auth = getAuthManager();
     var event = eventId ? getCalendarEvents().find(function (evt) { return evt.id === eventId; }) : null;
+    if (event && event.source === 'task') {
+      alert('Dieser Eintrag wird aus der Aufgabenplanung erzeugt. Bitte die Aufgabe bearbeiten oder loeschen.');
+      return;
+    }
     if (event && event.source === 'github-commit') {
       alert('GitHub-Commit-Eintraege werden aus der Aufgabe erzeugt und koennen hier nicht bearbeitet werden.');
       return;
@@ -2063,6 +2115,21 @@
       card.addEventListener('click', function () {
         openEventDetailsModal(evt.id);
       });
+
+      if (evt.source === 'task') {
+        var task = getCalendarTask(evt);
+        var deleteBtn = document.createElement('button');
+        deleteBtn.type = 'button';
+        deleteBtn.className = 'btn btn-danger calendar-task-delete';
+        deleteBtn.textContent = 'Aufgabe löschen';
+        deleteBtn.disabled = !canDeleteCalendarTask(task);
+        deleteBtn.title = !task ? 'Zugehoerige Aufgabe nicht gefunden' : (deleteBtn.disabled ? 'Keine Berechtigung zum Löschen dieser Aufgabe' : 'Aufgabe und zugehörige Kalendereinträge löschen');
+        deleteBtn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          deleteCalendarTask(evt);
+        });
+        card.appendChild(deleteBtn);
+      }
 
       listEl.appendChild(card);
     });

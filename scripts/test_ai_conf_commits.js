@@ -635,6 +635,17 @@ test('legacy imports and existing scheduled task events retain their behavior',(
   assert.equal(events[0].title,'Deadline: Aktualisiert');
 });
 
+test('deleting a scheduled task removes all its calendar entries permanently',()=>{
+  const data=makeDataLayer();
+  data.createTask({id:'one',title:'Zeitraum',schedule:{mode:'range',rangeStart:'2026-11-18',rangeEnd:'2026-11-19'}});
+  data.createTask({id:'two',title:'Deadline',schedule:{mode:'deadline',deadline:'2026-11-20'}});
+  assert.equal(data.getCalendarEvents().length,3);
+  assert.equal(data.deleteTask('one'),true);
+  data.rehydrate();
+  assert.equal(data.getTaskById('one'),null);
+  assert.deepEqual(Array.from(data.getCalendarEvents(), event=>event.id),['task-two-deadline']);
+});
+
 test('invalid selected commit data stops the import with a notification',()=>{
   const harness=makeHarness();
   const commit={sha:'invalid',date:'invalid',title:'Test',titleEn:'Test',descriptionDe:'Test',descriptionEn:'Test'};

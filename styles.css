@@ -1799,6 +1799,12 @@ body.kanban-touch-dragging {
   gap: 0.2rem;
 }
 
+.calendar-event-card .calendar-task-delete {
+  margin-top: 0.65rem;
+  padding: 0.35rem 0.6rem;
+  font-size: 0.75rem;
+}
+
 .calendar-commit-group {
   min-width: 0;
   padding: 0.8rem;
