@@ -265,6 +265,25 @@ class StorageConcurrencyTest(unittest.TestCase):
         self.request_json('POST', '/api/project-knowledge/runs', {'runId': 'run-1', 'projectId': 'p1', 'finished': True})
         self.assertEqual(self.request_json('GET', '/api/project-knowledge/runs')[1]['runs'], [])
 
+    def test_knowledge_workspace_status_and_draft_privacy(self):
+        payload = {'runId': 'workspace-test', 'projectId': 'p1', 'kind': 'workspace',
+                   'percent': 20, 'percentBasis': 'areas', 'message': '1 von 2 Rückfragen ausgefüllt',
+                   'steps': [], 'interactions': [{'status': 'draft', 'question': 'Welche URL?', 'answer': ''}]}
+        self.request_json('POST', '/api/project-knowledge/runs', payload)
+        runs = self.request_json('GET', '/api/project-knowledge/runs')[1]['runs']
+        run = next(run for run in runs if run['runId'] == 'workspace-test')
+        self.assertEqual(run['interactions'], payload['interactions'])
+        self.assertEqual(run['percentBasis'], 'areas')
+        for invalid in ({**payload, 'steps': [{'title': 'x', 'status': 'active'}]},
+                        {**payload, 'interactions': [{'status': 'draft', 'question': 'x', 'answer': 'Entwurf'}]}):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.request_json('POST', '/api/project-knowledge/runs', invalid)
+            self.assertEqual(caught.exception.code, 400)
+        self.request_json('POST', '/api/project-knowledge/runs',
+                          {'runId': 'workspace-test', 'projectId': 'p1', 'finished': True})
+        self.assertFalse(any(run['runId'] == 'workspace-test'
+                             for run in self.request_json('GET', '/api/project-knowledge/runs')[1]['runs']))
+
     def test_project_knowledge_link_reads_only_the_project_file(self):
         project = {'id': 'knowledge-test', 'aiKnowledge': {'filePath': 'data/project-knowledge/test.md'}}
         conn = storage.open_db_connection()
@@ -587,6 +606,17 @@ class StorageConcurrencyTest(unittest.TestCase):
                 self.request_json('GET', '/api/project-knowledge/history?dashboard=1&projectId=inactive', cookie=employee_cookie)
             self.assertEqual(caught.exception.code, 403)
             self.request_json('POST', '/api/project-knowledge/runs', {'runId': 'employee-visible', 'projectId': 'p1', 'finished': True})
+            workspace = {'runId': 'workspace-visible', 'projectId': 'p1', 'kind': 'workspace',
+                         'steps': [], 'percent': 10, 'percentBasis': 'areas', 'message': 'Editor geöffnet',
+                         'interactions': [{'status': 'draft', 'question': 'Welche URL?', 'answer': ''}]}
+            self.request_json('POST', '/api/project-knowledge/runs', workspace)
+            runs = self.request_json('GET', '/api/project-knowledge/runs', cookie=employee_cookie)[1]['runs']
+            self.assertEqual(next(run for run in runs if run['runId'] == 'workspace-visible')['interactions'],
+                             workspace['interactions'])
+            self.assertEqual(self.request_json('GET', '/api/project-knowledge/history?dashboard=1&projectId=p1',
+                                               cookie=employee_cookie)[0], 200)
+            self.request_json('POST', '/api/project-knowledge/runs',
+                              {'runId': 'workspace-visible', 'projectId': 'p1', 'finished': True})
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 self.request_json('GET', '/api/project-knowledge/history?dashboard=1&projectId=p1', cookie=employee_cookie)
             self.assertEqual(caught.exception.code, 403)

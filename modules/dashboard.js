@@ -1275,7 +1275,7 @@
     var byId = Object.create(null);
     projects.forEach(function(project) { if (project && project.id) byId[String(project.id)] = project; });
     var runs = dashboardKnowledge.runs.filter(function(run) { return !!run.projectId; });
-    var html = '<section class="dashboard-knowledge-progress" aria-label="Laufende Projektwissen-Prozesse"><div class="dashboard-knowledge-heading"><h4><span class="material-symbols-rounded" aria-hidden="true">auto_awesome</span> Projektwissen</h4>'
+    var html = '<section class="dashboard-knowledge-progress" aria-label="Aktivitäten im Projektwissen"><div class="dashboard-knowledge-heading"><h4><span class="material-symbols-rounded" aria-hidden="true">auto_awesome</span> Projektwissen</h4>'
       + (runs.length ? '<span class="dashboard-knowledge-count">' + runs.length + ' aktiv</span>' : '') + '</div>';
     if (dashboardKnowledge.runsError) html += '<p role="alert">Prozessstatus nicht verfügbar: ' + escapeHtml(dashboardKnowledge.runsError) + '</p>';
     else if (!runs.length) html += '<p class="dashboard-knowledge-hint">' +
@@ -1295,10 +1295,17 @@
       runs.filter(function(run) { return String(run.projectId) === projectId; }).forEach(function(run, runIndex) {
         var percent = Math.round(Math.max(0, Math.min(100, Number(run.percent) || 0)));
         var isBuildout = run.kind === 'buildout';
+        var isWorkspace = run.kind === 'workspace';
         var runKey = run.displayId || run.runId || JSON.stringify([projectId, runIndex]);
         var elapsed = Math.max(0, Math.floor(Number(run.elapsedSeconds) || 0));
         var elapsedLabel = elapsed < 60 ? elapsed + ' s' : Math.floor(elapsed / 60) + ' min ' + String(elapsed % 60).padStart(2, '0') + ' s';
         var processTitle = isBuildout && run.progressLabel ? String(run.progressLabel).replace(/^Bereich \d+\/\d+ · /, '') : '';
+        if (isWorkspace) {
+          html += '<div class="dashboard-knowledge-run"><p class="dashboard-knowledge-run-kind">Arbeit am Projektwissen</p>'
+            + '<div class="dashboard-knowledge-run-meta"><span>' + escapeHtml(run.progressLabel || '') + '</span><strong>' + percent + ' %</strong></div>'
+            + '<div class="dashboard-knowledge-track" role="progressbar" aria-label="Fortschritt der Wissensbereiche ' + escapeHtml(name) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><span style="width:' + percent + '%"></span></div>'
+            + '<p class="dashboard-knowledge-status">' + escapeHtml(run.message || 'Projektwissen geöffnet') + ' · Geöffnet seit ' + escapeHtml(elapsedLabel) + '</p>';
+        } else {
         html += '<div class="dashboard-knowledge-run"><p class="dashboard-knowledge-run-kind">' + (isBuildout ? 'Wissensaufbau' : 'Projektwissen erzeugen') + '</p>'
           + '<div class="dashboard-knowledge-process"><div class="kw-process-head dashboard-knowledge-process-head"><h4><span class="material-symbols-rounded" aria-hidden="true">account_tree</span>Ablauf'
           + (processTitle ? ': ' + escapeHtml(processTitle) : '') + '</h4><span class="ai-health-pill unknown">Läuft · ' + escapeHtml(elapsedLabel) + '</span></div>'
@@ -1332,7 +1339,8 @@
           + '<div class="dashboard-knowledge-track" role="progressbar" aria-label="' + (run.percentBasis === 'sections' ? 'Abschnittsfortschritt' : 'Prozessfortschritt') + ' ' + escapeHtml(name) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><span style="width:' + percent + '%"></span></div>'
           + (run.percentBasis === 'sections' ? '<p class="dashboard-knowledge-status">Fortschritt der KI-Abschnitte</p>' : '')
           + '<p class="dashboard-knowledge-status">' + escapeHtml(message) + ' · Laufzeit ' + escapeHtml(elapsedLabel) + '</p>';
-        var interactions = isBuildout && Array.isArray(run.interactions) ? run.interactions.filter(function(item) {
+        }
+        var interactions = (isBuildout || isWorkspace) && Array.isArray(run.interactions) ? run.interactions.filter(function(item) {
           return item && typeof item.question === 'string';
         }) : [];
         if (interactions.length) {
@@ -1341,11 +1349,11 @@
             var answered = item.status === 'answered' && typeof item.answer === 'string';
             html += '<li><div><strong>Frage</strong><p>' + escapeHtml(item.question) + '</p></div>'
               + (answered ? '<div><strong>Gegebene Antwort</strong><p>' + escapeHtml(item.answer || 'Keine Angabe') + '</p></div>'
-                : '<span class="dashboard-knowledge-interaction-open">Noch offen – wartet auf eine Antwort</span>') + '</li>';
+                : '<span class="dashboard-knowledge-interaction-open">' + (item.status === 'draft' ? 'Antwort ausgefüllt – noch nicht gesendet' : 'Noch offen – wartet auf eine Antwort') + '</span>') + '</li>';
           });
           html += '</ul></section>';
         }
-        [['logs', 'Ablaufprotokoll', 'Noch keine Meldungen.'], ['preview', isBuildout ? 'KI-Antwort / Bereichsdokument (Live-Vorschau)' : 'Erzeugte Wissensdatei (Live-Vorschau)', 'Noch keine Vorschau.']].forEach(function(part) {
+        if (!isWorkspace) [['logs', 'Ablaufprotokoll', 'Noch keine Meldungen.'], ['preview', isBuildout ? 'KI-Antwort / Bereichsdokument (Live-Vorschau)' : 'Erzeugte Wissensdatei (Live-Vorschau)', 'Noch keine Vorschau.']].forEach(function(part) {
           var key = JSON.stringify([runKey, part[0]]);
           var content = typeof run[part[0]] === 'string' ? (run[part[0]] || part[2]) : 'Wird geladen …';
           html += '<details class="dashboard-knowledge-stream" data-knowledge-live="' + escapeHtml(key) + '"><summary>' + part[1] + '</summary>'

@@ -1440,8 +1440,8 @@ class StorageHandler(BaseHTTPRequestHandler):
                     and all(isinstance(entry, dict) and valid_seconds(entry.get('elapsedSeconds'))
                             and isinstance(entry.get('text'), str) and len(entry['text']) <= 500 for entry in entries))
 
-        if (kind not in ('generation', 'buildout') or not isinstance(steps, list)
-                or len(steps) != (10 if kind == 'buildout' else 7)
+        if (kind not in ('generation', 'buildout', 'workspace') or not isinstance(steps, list)
+                or len(steps) != {'generation': 7, 'buildout': 10, 'workspace': 0}[kind]
                 or any(not valid_step(step) for step in steps)
                 or not isinstance(percent, (int, float)) or isinstance(percent, bool) or not 0 <= percent <= 100
                 or not isinstance(message, str) or len(message) > 500):
@@ -1456,21 +1456,23 @@ class StorageHandler(BaseHTTPRequestHandler):
         logs_truncated = payload.get('logsTruncated', False)
         interactions = payload.get('interactions', [])
         def valid_interaction(item):
-            return (isinstance(item, dict) and item.get('status') in ('open', 'answered')
+            return (isinstance(item, dict) and item.get('status') in ('open', 'draft', 'answered')
                     and isinstance(item.get('question'), str) and 0 < len(item['question']) <= 500
-                    and isinstance(item.get('answer'), str) and len(item['answer']) <= 4000)
+                    and isinstance(item.get('answer'), str) and len(item['answer']) <= 4000
+                    and (item['status'] != 'draft' or (kind == 'workspace' and not item['answer'])))
         try:
             valid_text = (isinstance(preview, str) and len(preview.encode('utf-8')) <= 10 * 1024 * 1024
                           and isinstance(logs, str) and len(logs.encode('utf-8')) <= 256 * 1024)
         except UnicodeEncodeError:
             valid_text = False
         if (not valid_text or not isinstance(progress_label, str) or len(progress_label) > 200
-                or percent_basis not in ('steps', 'sections')
+                or percent_basis not in ('steps', 'sections', 'areas')
+                or (percent_basis == 'areas' and kind != 'workspace')
                 or not isinstance(elapsed, int) or isinstance(elapsed, bool) or not 0 <= elapsed <= 2**53 - 1
                 or not isinstance(preview_truncated, bool) or not isinstance(logs_truncated, bool)
                 or not isinstance(interactions, list) or len(interactions) > 16
                 or any(not valid_interaction(item) for item in interactions)
-                or (kind != 'buildout' and interactions)):
+                or (kind not in ('buildout', 'workspace') and interactions)):
             self._send_json({'error': 'Ungueltige Prozessdetails.'}, status=400)
             return
         display_id = hashlib.sha256((str(self._verified_session[0]) + '\0' + run_id).encode('utf-8')).hexdigest()
@@ -1481,7 +1483,7 @@ class StorageHandler(BaseHTTPRequestHandler):
                                 if key == 'log' else step[key])
                           for key in ('title', 'status', 'icon', 'detail', 'hint', 'elapsedSeconds', 'logCount', 'log') if key in step}
                          for step in steps]}
-        if kind == 'buildout':
+        if kind in ('buildout', 'workspace'):
             run['interactions'] = [{'status': item['status'], 'question': item['question'], 'answer': item['answer']}
                                    for item in interactions]
         with KNOWLEDGE_RUN_LOCK:

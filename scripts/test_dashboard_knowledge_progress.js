@@ -86,6 +86,20 @@ test('knowledge activity remains visible when there are no active tasks',()=>{
   assert.match(h.container.innerHTML,/Wird bearbeitet/);
 });
 
+test('manual knowledge work shows area progress and draft answers independently of AI runs',()=>{
+  const h=harness('employee',{});
+  h.api.dashboardKnowledge.runs=[{projectId:'p1',kind:'workspace',percent:30,percentBasis:'areas',
+    progressLabel:'Bereich 2/10 · Architektur',message:'1 von 2 Rückfragen ausgefüllt',elapsedSeconds:15,
+    steps:[],interactions:[{status:'draft',question:'Welche <URL>?',answer:''},{status:'open',question:'Wer?',answer:''}]}];
+  h.dashboard.renderProjectProgress();
+  assert.match(h.container.innerHTML,/Arbeit am Projektwissen/);
+  assert.match(h.container.innerHTML,/Fortschritt der Wissensbereiche &lt;Projekt&gt;/);
+  assert.match(h.container.innerHTML,/1 von 2 Rückfragen ausgefüllt/);
+  assert.match(h.container.innerHTML,/Welche &lt;URL&gt;\?.*Antwort ausgefüllt – noch nicht gesendet/);
+  assert.match(h.container.innerHTML,/Wer\?.*Noch offen/);
+  assert.doesNotMatch(h.container.innerHTML,/Ablaufprotokoll|KI-Antwort abwarten/);
+});
+
 test('generation and buildout runs are distinguished and show buildout phase errors safely',()=>{
   const h=harness('employee',{});
   h.api.dashboardKnowledge.runs=[

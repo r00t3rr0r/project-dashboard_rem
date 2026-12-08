@@ -8421,6 +8421,9 @@ function openProjectKnowledgeEditor(projectId,options){
   state.codeSearch={};
   state.buildoutRepo=null;
   state.uiMode='editor';
+  var workspaceStatus={statusId:'workspace-'+Date.now()+'-'+Math.random().toString(36).slice(2),startedAt:Date.now()};
+  var workspaceActivity='';
+  var workspaceTimer=null;
   function findBuildoutStep(id){
     return KNOWLEDGE_BUILDOUT_STEPS.find(function(step){return step.id===id;})||KNOWLEDGE_BUILDOUT_STEPS[0];
   }
@@ -8438,6 +8441,7 @@ function openProjectKnowledgeEditor(projectId,options){
   }
   function setEditorMode(mode){
     state.uiMode=mode==='buildout'?'buildout':'editor';
+    workspaceActivity='';
     var buildout=state.uiMode==='buildout';
     buildoutEls.editorBody.hidden=buildout;
     buildoutEls.body.hidden=!buildout;
@@ -8515,7 +8519,7 @@ function openProjectKnowledgeEditor(projectId,options){
     var done=knowledgeBuildoutDoneCount(buildout);
     var total=KNOWLEDGE_BUILDOUT_STEPS.length;
     buildoutEls.tabCount.textContent=done+'/'+total;
-    if(state.uiMode!=='buildout')return;
+    if(state.uiMode!=='buildout'){publishKnowledgeWorkspace(false);return;}
     var icons={done:'check_circle',questions:'help','in-progress':'pending',open:'radio_button_unchecked'};
     var rawPending=currentRawPending();
     var rawOpen=countPendingRawKnowledge(rawPending);
@@ -8548,6 +8552,7 @@ function openProjectKnowledgeEditor(projectId,options){
     buildoutEls.current.innerHTML=renderBuildoutCurrent();
     renderBuildoutProcess();
     buildoutEls.stop.hidden=!(state.busy&&state.controller&&state.buildoutRunning);
+    publishKnowledgeWorkspace(false);
   }
   var SLOW_SAVE_HINT='Es wird das gesamte Projekt inklusive aller Anhänge übertragen; bei langsamer Verbindung dauert das. '
     +'Bleibt die Bestätigung aus, prüft das Dashboard den Serverstand und sendet automatisch erneut.';
@@ -8568,18 +8573,45 @@ function openProjectKnowledgeEditor(projectId,options){
       slowHint:'Der Server antwortet langsam. Die Anfrage läuft weiter.'},
     {id:'progress',icon:'flag',label:'Fortschritt speichern',slowAfter:15000,slowHint:SLOW_SAVE_HINT}
   ];
-  function buildoutDashboardInteractions(item,questions){
+  function buildoutDashboardInteractions(item,questions,drafts){
     var interactions=[];
     (Array.isArray(item.answers)?item.answers.slice(-8):[]).forEach(function(entry){
       if(!entry||typeof entry.question!=='string'||!entry.question.trim())return;
       interactions.push({status:'answered',question:Array.from(entry.question).slice(0,500).join(''),
         answer:Array.from(String(entry.answer||'')).slice(0,4000).join('')});
     });
-    (Array.isArray(questions)?questions.slice(-8):[]).forEach(function(entry){
+    (Array.isArray(questions)?questions:[]).slice(-8).forEach(function(entry,index,visible){
       if(!entry||typeof entry.question!=='string'||!entry.question.trim())return;
-      interactions.push({status:'open',question:Array.from(entry.question).slice(0,500).join(''),answer:''});
+      var draftIndex=questions.length-visible.length+index;
+      interactions.push({status:drafts&&String(drafts[draftIndex]||'').trim()?'draft':'open',
+        question:Array.from(entry.question).slice(0,500).join(''),answer:''});
     });
     return interactions;
+  }
+  function publishKnowledgeWorkspace(force,finished){
+    if(finished){
+      sendKnowledgeRunStatus(workspaceStatus,{runId:workspaceStatus.statusId,projectId:projectId,finished:true});
+      return;
+    }
+    if(!dialog.open)return;
+    var buildout=state.uiMode==='buildout';
+    var step=findBuildoutStep(state.buildoutStep);
+    var item=state.buildout.steps[step.id];
+    var questions=buildout?item.questions:[];
+    var drafts=state.buildoutDrafts[step.id]||{};
+    var filled=questions.filter(function(question,index){return String(drafts[index]||'').trim();}).length;
+    var done=knowledgeBuildoutDoneCount(state.buildout), total=KNOWLEDGE_BUILDOUT_STEPS.length;
+    var message=workspaceActivity?'Zuletzt: '+workspaceActivity:(buildout?'Wissensaufbau geöffnet':'Projektwissen im Editor geöffnet');
+    if(questions.length)message+=' · '+filled+' von '+questions.length+' Rückfragen ausgefüllt';
+    var payload={runId:workspaceStatus.statusId,projectId:projectId,kind:'workspace',finished:false,
+      percent:Math.round(done/total*100),percentBasis:'areas',
+      progressLabel:buildout?'Bereich '+(KNOWLEDGE_BUILDOUT_STEPS.indexOf(step)+1)+'/'+total+' · '+step.title+' · '+done+'/'+total+' erledigt':done+' von '+total+' Wissensbereichen erledigt',
+      message:message,steps:[],interactions:buildoutDashboardInteractions(buildout?item:{},questions,buildout?drafts:null)};
+    var fingerprint=JSON.stringify(payload);
+    if(!force&&workspaceStatus.fingerprint===fingerprint)return;
+    workspaceStatus.fingerprint=fingerprint;
+    payload.elapsedSeconds=Math.max(0,Math.floor((Date.now()-workspaceStatus.startedAt)/1000));
+    sendKnowledgeRunStatus(workspaceStatus,payload);
   }
   function startBuildoutProcess(step){
     var item=state.buildout.steps[step.id]||{};
@@ -9292,7 +9324,7 @@ function openProjectKnowledgeEditor(projectId,options){
     if(action==='mode'){setEditorMode(button.getAttribute('data-mode'));return true;}
     if(action==='buildout-stop'){if(state.controller)state.controller.abort();return true;}
     if(state.busy)return action.indexOf('buildout-')===0;
-    if(action==='buildout-select'){state.buildoutStep=findBuildoutStep(button.getAttribute('data-step')).id;renderBuildout();return true;}
+    if(action==='buildout-select'){workspaceActivity='';state.buildoutStep=findBuildoutStep(button.getAttribute('data-step')).id;renderBuildout();return true;}
     if(action==='buildout-run'){continueBuildout(step.id);return true;}
     if(action==='buildout-assign'){assignExistingKnowledge();return true;}
     if(action==='buildout-refine-all'){refineAllBuildout();return true;}
@@ -9392,22 +9424,39 @@ function openProjectKnowledgeEditor(projectId,options){
   });
   dialog.addEventListener('input',function(event){
     if(event.target===workbench.answer)state.answerDirty=true;
+    if(event.target===markdownField||event.target===docNameField)workspaceActivity='Wissensdokument bearbeiten';
+    else if(event.target===workbench.instruction||event.target===workbench.source||event.target===workbench.answer)workspaceActivity='KI-Werkbank bearbeiten';
+    else if(event.target===chatQuestion)workspaceActivity='Frage zum Projektwissen formulieren';
     var answerIndex=event.target&&event.target.getAttribute?event.target.getAttribute('data-buildout-answer'):null;
     if(answerIndex!==null&&answerIndex!==undefined&&answerIndex!==''){
       var drafts=state.buildoutDrafts[state.buildoutStep]=state.buildoutDrafts[state.buildoutStep]||{};
       drafts[answerIndex]=String(event.target.value||'');
-    }
+      publishKnowledgeWorkspace(false);
+    }else if(event.target===markdownField||event.target===docNameField||event.target===workbench.instruction||
+      event.target===workbench.source||event.target===workbench.answer||event.target===chatQuestion)publishKnowledgeWorkspace(false);
   });
   dialog.addEventListener('close',function(){
     if(state.controller)state.controller.abort();
     if(state.buildoutProcess&&!state.buildoutProcess.finishedAt)publishBuildoutRun(true);
     if(state.buildoutTicker){clearInterval(state.buildoutTicker);state.buildoutTicker=null;}
+    if(workspaceTimer)clearInterval(workspaceTimer);
+    publishKnowledgeWorkspace(false,true);
     dialog.remove();
   });
   dialog.addEventListener('click',function(event){
     var button=event.target&&event.target.closest?event.target.closest('[data-knowledge-editor-action]'):null;
     if(!button)return;
     var action=button.getAttribute('data-knowledge-editor-action');
+    var activityLabels={
+      'buildout-code-search':'Antwort im Code suchen','buildout-answer':'Rückfragen beantworten',
+      'buildout-run':'Wissensbereich bearbeiten','buildout-assign':'Wissen zuordnen',
+      'buildout-refine':'Wissensbereich verbessern','buildout-refine-all':'Wissensbereiche verbessern',
+      'buildout-repo':'Repository einlesen','buildout-done':'Wissensbereich abschließen',
+      'chat-send':'Projektwissen befragen','workbench-run':'KI-Arbeitsauftrag bearbeiten',
+      'save-document':'Wissensdokument speichern','save':'Projektwissen speichern',
+      'generate':'Projektwissen ergänzen','load-document':'Wissensdokument bearbeiten'
+    };
+    if(activityLabels[action]){workspaceActivity=activityLabels[action];publishKnowledgeWorkspace(false);}
     if(handleBuildoutAction(action,button))return;
     if(action==='close'){
       closeEditor();
@@ -9709,6 +9758,7 @@ function openProjectKnowledgeEditor(projectId,options){
   dialog.showModal();
   refreshDocumentBackups();
   setEditorMode(options&&options.mode==='buildout'?'buildout':'editor');
+  workspaceTimer=setInterval(function(){publishKnowledgeWorkspace(true);},15000);
   loadRaw();
   if(aiState.filePath)refreshHistory();
 }

@@ -174,6 +174,55 @@ test('Live-Status überträgt Schritt, Protokoll und UTF-8-begrenzte Vorschau',a
   assert.equal(h.runStatuses.at(-1).percent,14);
 });
 
+test('geöffneter Wissensaufbau meldet Rückfragenentwürfe und endet beim Schließen',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.aiKnowledge={buildout:{currentStep:'goal',steps:{goal:{status:'questions',
+    questions:[{question:'Welche Zielgruppe?'},{question:'Welcher Zweck?'}],answers:[]}}}};
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  const latest=()=>h.runStatuses.filter(run=>run.kind==='workspace').at(-1);
+  assert.match(latest().message,/0 von 2 Rückfragen ausgefüllt/);
+  assert.equal(latest().interactions[0].status,'open');
+  const answer=value=>dialog.listeners.input({target:{value,getAttribute:name=>name==='data-buildout-answer'?'0':null}});
+  answer('Vertraulicher Entwurf');
+  await flush();
+  assert.match(latest().message,/1 von 2 Rückfragen ausgefüllt/);
+  assert.equal(latest().interactions[0].status,'draft');
+  assert.equal(latest().interactions[0].answer,'');
+  assert.doesNotMatch(JSON.stringify(latest()),/Vertraulicher Entwurf/);
+  answer('');
+  await flush();
+  assert.equal(latest().interactions[0].status,'open');
+  const runId=latest().runId;
+  dialog.close();
+  await flush();
+  assert.ok(h.runStatuses.some(run=>run.runId===runId&&run.finished));
+});
+
+test('Wissenseditor meldet Moduswechsel und erneuert den Status ohne KI-Lauf',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await new Promise(resolve=>setImmediate(resolve));
+  const dialog=h.dialogs[0];
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'mode':name==='data-mode'?'editor':null})}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(h.runStatuses.filter(run=>run.kind==='workspace').at(-1).message,/Editor geöffnet/);
+  const field=dialog.querySelector('[data-knowledge-workbench-instruction]');
+  field.value='Nicht übertragen';
+  dialog.listeners.input({target:field});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(h.runStatuses.at(-1).message,/KI-Werkbank bearbeiten/);
+  assert.doesNotMatch(JSON.stringify(h.runStatuses.at(-1)),/Nicht übertragen/);
+  const before=h.runStatuses.length;
+  h.tick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.runStatuses.length,before+1);
+  assert.equal(h.runStatuses.at(-1).kind,'workspace');
+  dialog.close();
+});
+
 for (const provider of ['ollama','claude','openai']) {
   test(provider+': erstellt und speichert alle Strukturabschnitte', async()=>{
     const tree = {tree:Array.from({length:101},(_,i)=>({path:'src/file'+i+'.js',type:'blob'})),truncated:false};
@@ -1770,16 +1819,14 @@ test('Wissensaufbau meldet laufende Phasen und Live-Ausgabe und entfernt abgesch
   assert.match(h.runStatuses.at(-1).steps[4].hint,/Die KI schreibt noch/);
   release();
   await flush();
-  assert.equal(h.runStatuses.at(-1).finished,true);
-  assert.equal(h.runStatuses.at(-1).runId,status.runId);
+  assert.ok(h.runStatuses.some(run=>run.runId===status.runId&&run.finished));
   click('buildout-run');
   await flush();
-  const secondId=h.runStatuses.at(-1).runId;
+  const secondId=h.runStatuses.filter(run=>run.kind==='buildout').at(-1).runId;
   assert.notEqual(secondId,status.runId);
   click('buildout-stop');
   await flush();
-  assert.equal(h.runStatuses.at(-1).runId,secondId);
-  assert.equal(h.runStatuses.at(-1).finished,true);
+  assert.ok(h.runStatuses.some(run=>run.runId===secondId&&run.finished));
 });
 
 test('Wissensaufbau speichert Index und Fortschritt gemeinsam und zeigt Wiederholungsversuche beim Fortschritt',async()=>{
