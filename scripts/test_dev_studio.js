@@ -1456,7 +1456,7 @@ test('test logins and test data are grouped into labelled sections in calendar l
   assert.deepEqual(db.match(/ds-sec-title"><strong>[^<]+/g).map(item=>item.split('<strong>')[1]),['Zieldatenbank','Testdaten hinzufügen','Einspielreihenfolge','Aktueller Inhalt']);
 });
 
-test('selected test database objects require confirmation and are disabled while the server runs',async()=>{
+test('selected test database objects require confirmation and deletion is disabled while the server runs',async()=>{
   const calls=[],confirmations=[];
   let confirmed=false;
   const data={ok:true,config:{target:'data/app.sqlite',engine:'sqlite',command:''},datasets:[],targets:[],
@@ -1488,6 +1488,69 @@ test('selected test database objects require confirmation and are disabled while
   const request=calls.find(call=>call.url==='/api/dev/testdata/delete-objects');
   assert.deepEqual(request.body.objects,[{type:'table',name:'orders'},{type:'view',name:'order_view'}]);
   assert.equal(request.body.target,'data/app.sqlite');
+  assert.equal(state.selectedObjects.length,0);
+});
+
+test('schema selections remain usable while deletion is blocked and can be deleted after resolving blockers',async()=>{
+  const calls=[];
+  const data={ok:true,config:{target:'data/app.sqlite',engine:'command',command:'import'},datasets:[],targets:[],
+    schema:{exists:true,size:8192,tables:['auth_sessions','hosting_checks','kv_store'].map(name=>({name,rows:0,columns:[],foreignKeys:[]})),views:[]}};
+  const fetch=async(url,init)=>{
+    const body=init&&init.body?JSON.parse(init.body):null;
+    calls.push({url,body});
+    if(url==='/api/dev/testdata/config')data.config.engine=body.engine;
+    return {ok:true,status:200,json:async()=>url==='/api/dev/runtime/stop'?{state:'stopped',portFree:true}:url.startsWith('/api/dev/testdata?')?data:{ok:true}};
+  };
+  const {api}=load({fetch,confirm:()=>true});
+  const session=api.createSession({id:'p1',title:'Dashboard',github:{owner:'acme',repo:'dash'}});
+  api.sessions[session.id]=session;api.ui.sessionId=session.id;
+  api.ensureVerification(session).runtimeState={state:'running'};
+  const state=api.testdataState(session);
+  state.data=data;state.selectionTarget=data.config.target;
+  const listeners={};
+  const root={addEventListener:(name,fn)=>{listeners[name]=fn;},contains:()=>true};
+  api.bindRoot(root);
+  const checkbox=(field,checked,extra={})=>{
+    const attrs={'data-ds-field':field,...extra};
+    return {type:'checkbox',checked,getAttribute:name=>attrs[name]||null,hasAttribute:name=>name in attrs};
+  };
+  const click=action=>{
+    const target={disabled:false,getAttribute:name=>name==='data-ds-action'?action:null};
+    target.closest=()=>target;
+    listeners.click({target,preventDefault(){}});
+  };
+  let html=api.renderTestDataCard(session,{runtimeEnabled:true});
+  for(const name of ['auth_sessions','hosting_checks','kv_store']){
+    assert.doesNotMatch(html.match(new RegExp('<input[^>]*data-object-name="'+name+'"[^>]*>'))[0],/disabled/);
+  }
+  assert.doesNotMatch(html.match(/<input[^>]*data-ds-field="testdata-objects-all"[^>]*>/)[0],/disabled/);
+  assert.match(html,/Prüfserver zuerst stoppen/);
+  assert.match(html,/SQLite-Datei „data\/app\.sqlite“/);
+  listeners.change({target:checkbox('testdata-object',true,{'data-object-type':'table','data-object-name':'kv_store'})});
+  assert.equal(state.selectedObjects.length,1);
+  listeners.change({target:checkbox('testdata-objects-all',true)});
+  assert.equal(state.selectedObjects.length,3);
+  listeners.change({target:checkbox('testdata-object',false,{'data-object-type':'table','data-object-name':'hosting_checks'})});
+  assert.equal(state.selectedObjects.length,2);
+  state.busy='Vorgang läuft';
+  html=api.renderTestDataCard(session,{runtimeEnabled:true});
+  assert.match(html,/Testdatenbank-Vorgang abgeschlossen/);
+  assert.doesNotMatch(html.match(/<input[^>]*data-object-name="kv_store"[^>]*>/)[0],/disabled/);
+  state.busy='';
+  await api.deleteTestDataObjects(session);
+  assert.equal(calls.length,0);
+  click('testdata-use-sqlite');
+  await new Promise(setImmediate);
+  assert.equal(data.config.engine,'sqlite');
+  assert.equal(state.selectedObjects.length,2);
+  click('runtime-stop');
+  await new Promise(setImmediate);
+  assert.equal(session.verification.runtimeState.state,'stopped');
+  html=api.renderTestDataCard(session,{runtimeEnabled:true});
+  assert.doesNotMatch(html.match(/<button[^>]*data-ds-action="testdata-delete-objects"[^>]*>/)[0],/disabled/);
+  await api.deleteTestDataObjects(session);
+  assert.deepEqual(calls.find(call=>call.url==='/api/dev/testdata/delete-objects').body.objects,
+    [{type:'table',name:'auth_sessions'},{type:'table',name:'kv_store'}]);
   assert.equal(state.selectedObjects.length,0);
 });
 

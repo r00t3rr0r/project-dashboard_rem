@@ -456,7 +456,8 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    verschachtelte Listen und Fremdschlüsseln; die erzeugte Datei lässt sich herunterladen. Die Daten werden bei der Vorbereitung in
    die Testdatenbank der Prüfinstanz eingespielt (Pfad der SQLite-Datei bzw. Import-Befehl für andere Datenbanken),
    die Karte zeigt Tabellen und Zeilen und exportiert die Testdatenbank; sie wird nie committet. Unter „Aktueller Inhalt“
-   können bei gestopptem Prüfserver einzelne oder alle Tabellen und Views markiert und nach Bestätigung gelöscht werden.
+   können einzelne oder alle Tabellen und Views markiert werden. Zum Löschen nach Bestätigung muss der Prüfserver
+   gestoppt und SQLite als Zieldatenbank ausgewählt sein; entsprechende Schritte werden direkt angezeigt.
    Gespeicherte Importe und Vorbereitungsskripte bleiben erhalten und können die Daten beim nächsten Start wieder anlegen.
    Ob der Prüfserver
    wirklich die Testdatenbank nutzt, weist eine Datenbank-Sonde in der Anwendung nach (geöffnete Dateien bzw.
