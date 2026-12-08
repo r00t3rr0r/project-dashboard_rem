@@ -465,6 +465,28 @@ class StorageConcurrencyTest(unittest.TestCase):
             _, after = self.request_json('GET', '/api/project-knowledge/draft?projectId=p1&scope=provider%7Cmodel%7Crepo')
             self.assertEqual(set(after['items']), {'kept', 'new'})
 
+    def test_project_knowledge_resume_checkpoint_lifecycle(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(storage, 'KNOWLEDGE_DRAFT_DIR', directory):
+            path = '/api/project-knowledge/resume'
+            self.assertIsNone(self.request_json('GET', path + '?projectId=p1')[1]['checkpoint'])
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.request_json('POST', path, {'projectId': 'p1', 'split': 'k1'})
+            self.assertEqual(caught.exception.code, 400)
+            checkpoint = {'version': 1, 'scope': 'ollama|["m"]|repo', 'commit': 'abc', 'sections': [{'label': 'Ä'}], 'splits': []}
+            self.request_json('POST', path, {'projectId': 'p1', 'checkpoint': checkpoint})
+            self.request_json('POST', path, {'projectId': 'p1', 'split': 'k1'})
+            self.request_json('POST', path, {'projectId': 'p1', 'split': 'k1'})
+            stored = self.request_json('GET', path + '?projectId=p1')[1]['checkpoint']
+            self.assertEqual(stored, {**checkpoint, 'splits': ['k1']})
+            self.assertIsNone(self.request_json('GET', path + '?projectId=p2')[1]['checkpoint'])
+            for invalid in ({'projectId': 'p1', 'checkpoint': []}, {'projectId': 'p1', 'checkpoint': {'scope': 1}},
+                            {'projectId': '', 'checkpoint': checkpoint}, {'projectId': 'p1', 'split': ''}):
+                with self.subTest(payload=invalid), self.assertRaises(urllib.error.HTTPError) as caught:
+                    self.request_json('POST', path, invalid)
+                self.assertEqual(caught.exception.code, 400)
+            self.request_json('POST', path, {'projectId': 'p1', 'clear': True})
+            self.assertIsNone(self.request_json('GET', path + '?projectId=p1')[1]['checkpoint'])
+
     def test_project_knowledge_analysis_only_returns_markdown_without_writing(self):
         with mock.patch.object(storage.StorageHandler, '_call_ollama', return_value=('# Analyse', ['# Analyse'])) as call:
             status, result = self.request_json('POST', '/api/ai/project-knowledge', {
@@ -539,6 +561,8 @@ class StorageConcurrencyTest(unittest.TestCase):
                 ('GET', '/api/project-knowledge/history?projectId=p1', None),
                 ('GET', '/api/project-knowledge/document-history?projectId=p1', None),
                 ('POST', '/api/project-knowledge/runs', {'runId': 'r1', 'projectId': 'p1', 'finished': True}),
+                ('GET', '/api/project-knowledge/resume?projectId=p1', None),
+                ('POST', '/api/project-knowledge/resume', {'projectId': 'p1', 'clear': True}),
                 ('POST', '/api/project-knowledge/document-history', {
                     'projectId': 'p1', 'documentId': 'd1', 'name': 'Wissen.md', 'markdown': 'Wissen'
                 }),

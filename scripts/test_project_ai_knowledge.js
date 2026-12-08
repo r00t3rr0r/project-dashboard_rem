@@ -16,6 +16,8 @@ function harness(provider, tree) {
   const githubRequests = [];
   let storedKnowledge = '';
   let storedDraft = {scope:'',items:{}};
+  let storedResume = null;
+  const resumeRequests = [];
   let interval;
   let timeOffset = 0;
   class TestDate extends Date {
@@ -49,6 +51,15 @@ function harness(provider, tree) {
         ?{ok:false,status:404}:{ok:true,text:async()=>storedKnowledge},
       postBackendJson:async(url,payload)=>{
         if(url==='/api/project-knowledge/runs'){runStatuses.push(payload);return {ok:true};}
+        if(url==='/api/project-knowledge/resume'){
+          resumeRequests.push(payload);
+          if(payload.clear)storedResume=null;
+          else if(payload.split){
+            if(!storedResume)throw new Error('Kein Zwischenstand');
+            storedResume=Object.assign({},storedResume,{splits:(storedResume.splits||[]).concat([payload.split])});
+          }else storedResume=JSON.parse(JSON.stringify(payload.checkpoint));
+          return {ok:true};
+        }
         if(url==='/api/project-knowledge/document-history'){
           documentHistory.push(payload);
           return {ok:true};
@@ -112,6 +123,8 @@ function harness(provider, tree) {
         const scope=new URL(url,'http://localhost').searchParams.get('scope');
         return Promise.resolve({ok:true,json:async()=>({items:scope===storedDraft.scope?storedDraft.items:{}})});
       }
+      if(url.startsWith('/api/project-knowledge/resume'))
+        return Promise.resolve({ok:true,json:async()=>({checkpoint:storedResume?JSON.parse(JSON.stringify(storedResume)):null})});
       if(url.startsWith('/api/ai/project-knowledge?'))return window.testOverrides.readKnowledge();
       githubRequests.push({url,options});
       return window.testOverrides.githubFetch(url,options);
@@ -122,7 +135,8 @@ function harness(provider, tree) {
   window.testOverrides.backupFetch=async()=>({ok:true,json:async()=>({documents:[]})});
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../modules/ai-conf.js'),'utf8'),sandbox);
   vm.runInNewContext(source,sandbox);
-  return {window,project,saved,drafts,documentHistory,requests,githubRequests,elements,dialogs,notifications,runStatuses,
+  return {window,project,saved,drafts,documentHistory,requests,githubRequests,elements,dialogs,notifications,runStatuses,resumeRequests,
+    getResume:()=>storedResume,
     setKnowledge:value=>{storedKnowledge=value;},tick:()=>interval(),advance:ms=>{timeOffset+=ms;}};
 }
 
@@ -741,6 +755,67 @@ test('fertige Abschnitte werden bei KI-Ausfall auf dem Server zwischengespeicher
   assert.equal(h.drafts[0].scope,'ollama|'+JSON.stringify([h.project.aiKnowledge.preferredModel])+'|https://github.com/acme/demo');
   assert.equal(h.saved.length,0);
   assert.equal(h.project.aiKnowledge.lastStatus,'error');
+});
+
+test('Fortsetzen nach einer Pause lädt weder Dateibaum noch Commits erneut und setzt beim nächsten Abschnitt fort',async()=>{
+  const tree={tree:Array.from({length:101},(_,i)=>({path:'src/file'+i+'.js',type:'blob'})),truncated:false};
+  const h=harness('ollama',tree);
+  const generate=h.window.LocalOllama.generate;
+  let calls=0,pauseAt=3;
+  h.window.LocalOllama.generate=async(path,payload,options)=>{
+    if(++calls===pauseAt){
+      h.dialogs[0].querySelector('[data-run-stop]').listeners.click();
+      throw Object.assign(new Error('Abbruch'),{name:'AbortError'});
+    }
+    return generate(path,payload,options);
+  };
+  await assert.rejects(h.window.ProjectsModule.generateAiKnowledgeForProject('p1'),/abgebrochen/);
+  const checkpoint=h.getResume();
+  assert.equal(checkpoint.commit,'commit-123');
+  assert(checkpoint.sections.length>3);
+  const firstPrompts=h.requests.map(request=>request.payload.knowledgePrompt);
+  assert.equal(firstPrompts.length,2);
+  // Changed dashboard data and an unreachable GitHub must not matter for the resume.
+  h.project.description='Geänderte Beschreibung';
+  const githubBefore=h.githubRequests.length;
+  h.window.testOverrides.githubFetch=async()=>{throw new Error('GitHub darf nicht erneut abgefragt werden');};
+  h.window.testOverrides.fetchGitHubJson=async()=>{throw new Error('Dateibaum darf nicht erneut geladen werden');};
+  pauseAt=Infinity;
+  const done=await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  assert.equal(h.githubRequests.length,githubBefore);
+  const resumedPrompts=h.requests.slice(2).map(request=>request.payload.knowledgePrompt);
+  assert.equal(resumedPrompts.length,checkpoint.sections.length-2);
+  assert(resumedPrompts.every(prompt=>!firstPrompts.includes(prompt)));
+  assert(resumedPrompts.every(prompt=>!prompt.includes('Geänderte Beschreibung')));
+  assert.match(done.markdown,/Commit: commit-123/);
+  assert.match(done.markdown,/src\/file100\.js/);
+  assert.equal(h.getResume(),null);
+  assert.equal(h.project.aiKnowledge.lastStatus,'ready');
+});
+
+test('ein vor der Pause zu großer Abschnitt wird beim Fortsetzen direkt geteilt',async()=>{
+  const h=harness('ollama',{tree:[{path:'README.md',type:'blob'}],truncated:false});
+  const generate=h.window.LocalOllama.generate;
+  let truncatedPrompt='',pause=true;
+  h.window.LocalOllama.generate=async(path,payload,options)=>{
+    if(!truncatedPrompt){
+      truncatedPrompt=payload.knowledgePrompt;
+      throw Object.assign(new Error('Die KI-Antwort wurde abgeschnitten.'),{code:'AI_OUTPUT_TRUNCATED'});
+    }
+    if(pause){
+      pause=false;
+      h.dialogs[0].querySelector('[data-run-stop]').listeners.click();
+      throw Object.assign(new Error('Abbruch'),{name:'AbortError'});
+    }
+    return generate(path,payload,options);
+  };
+  await assert.rejects(h.window.ProjectsModule.generateAiKnowledgeForProject('p1'),/abgebrochen/);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.getResume().splits.length,1);
+  const before=h.requests.length;
+  await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  assert(h.requests.slice(before).every(request=>request.payload.knowledgePrompt!==truncatedPrompt));
+  assert.equal(h.getResume(),null);
 });
 
 test('Projektwissen ist in der KI-Aufbereitung auf Admins beschraenkt',()=>{

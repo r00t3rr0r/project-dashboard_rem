@@ -757,6 +757,9 @@ class StorageHandler(BaseHTTPRequestHandler):
         if parsed.path == '/api/project-knowledge/draft':
             self._handle_project_knowledge_draft_get(parsed)
             return
+        if parsed.path == '/api/project-knowledge/resume':
+            self._handle_project_knowledge_resume_get(parsed)
+            return
         if parsed.path.startswith('/api/dev/'):
             self._handle_dev_get(parsed)
             return
@@ -838,6 +841,9 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == '/api/project-knowledge/draft':
             self._handle_project_knowledge_draft_post()
+            return
+        if parsed.path == '/api/project-knowledge/resume':
+            self._handle_project_knowledge_resume_post()
             return
         if parsed.path == '/api/ai/project-context':
             self._handle_project_context_post()
@@ -1327,6 +1333,78 @@ class StorageHandler(BaseHTTPRequestHandler):
     def _knowledge_draft_path(self, project_id):
         name = hashlib.sha256(project_id.encode('utf-8')).hexdigest()[:32] + '.json'
         return os.path.join(KNOWLEDGE_DRAFT_DIR, name)
+
+    def _knowledge_resume_path(self, project_id):
+        return self._knowledge_draft_path(project_id)[:-len('.json')] + '.resume.json'
+
+    def _read_knowledge_resume(self, path):
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                stored = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        return stored if isinstance(stored, dict) else None
+
+    def _handle_project_knowledge_resume_get(self, parsed):
+        if not self._require_admin():
+            return
+        project_id = ((parse_qs(parsed.query).get('projectId') or [''])[0]).strip()
+        if not project_id:
+            self._send_json({'error': 'projectId is required.'}, status=400)
+            return
+        with STORAGE_LOCK:
+            checkpoint = self._read_knowledge_resume(self._knowledge_resume_path(project_id))
+        self._send_json({'ok': True, 'checkpoint': checkpoint})
+
+    # Prepared inputs (tree, commits, files, sections) of a paused generation, so a resume skips collecting them again.
+    def _handle_project_knowledge_resume_post(self):
+        if not self._require_admin():
+            return
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        project_id = str(payload.get('projectId') or '').strip()
+        if not project_id:
+            self._send_json({'error': 'projectId is required.'}, status=400)
+            return
+        path = self._knowledge_resume_path(project_id)
+        try:
+            with STORAGE_LOCK:
+                if payload.get('clear') is True:
+                    try:
+                        os.remove(path)
+                    except FileNotFoundError:
+                        pass
+                    self._send_json({'ok': True})
+                    return
+                split = payload.get('split')
+                if split is not None:
+                    checkpoint = self._read_knowledge_resume(path)
+                    if not isinstance(split, str) or not split or len(split) > 200 or checkpoint is None:
+                        self._send_json({'error': 'Ungueltige Teilung oder kein Zwischenstand.'}, status=400)
+                        return
+                    splits = checkpoint.get('splits') if isinstance(checkpoint.get('splits'), list) else []
+                    if split not in splits:
+                        if len(splits) >= 10000:
+                            self._send_json({'error': 'Zu viele Teilungen.'}, status=400)
+                            return
+                        splits.append(split)
+                    checkpoint['splits'] = splits
+                else:
+                    checkpoint = payload.get('checkpoint')
+                    if not isinstance(checkpoint, dict) or not isinstance(checkpoint.get('scope'), str):
+                        self._send_json({'error': 'checkpoint is required.'}, status=400)
+                        return
+                document = json.dumps(checkpoint, ensure_ascii=False)
+                if len(document.encode('utf-8')) > 32 * 1024 * 1024:
+                    self._send_json({'error': 'Zwischenstand ist groesser als 32 MB.'}, status=400)
+                    return
+                _atomic_write_text(path, document)
+        except OSError as exc:
+            self._send_json({'error': 'Zwischenstand konnte nicht gespeichert werden: ' + str(exc)}, status=500)
+            return
+        self._send_json({'ok': True})
 
     def _handle_project_knowledge_draft_get(self, parsed):
         if not self._require_admin():

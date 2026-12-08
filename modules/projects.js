@@ -10639,6 +10639,27 @@ function compactKnowledgeCache(projectId,cache,items){
   return postBackendJson('/api/project-knowledge/draft',{projectId:projectId,scope:cache.scope,items:items,replace:true});
 }
 
+// Prepared inputs of an unfinished generation: a resume continues with the AI sections instead of loading the tree,
+// all commits and the repository files again. Only a successful save removes it.
+var KNOWLEDGE_RESUME_VERSION=1;
+function loadKnowledgeResume(projectId,scope){
+  return Promise.resolve().then(function(){
+    return fetch('/api/project-knowledge/resume?projectId='+encodeURIComponent(projectId),{method:'GET',cache:'no-store'});
+  }).then(function(res){
+    if(!res.ok)throw new Error('HTTP '+res.status);
+    return res.json();
+  }).then(function(body){
+    var checkpoint=body&&body.checkpoint;
+    return checkpoint&&checkpoint.version===KNOWLEDGE_RESUME_VERSION&&checkpoint.scope===scope
+      &&Array.isArray(checkpoint.sections)&&checkpoint.sections.length&&Array.isArray(checkpoint.entries)
+      &&typeof checkpoint.commit==='string'&&checkpoint.areas&&typeof checkpoint.areas==='object'?checkpoint:null;
+  }).catch(function(){return null;});
+}
+
+function saveKnowledgeResume(projectId,payload){
+  return postBackendJson('/api/project-knowledge/resume',Object.assign({projectId:projectId},payload));
+}
+
 function checkKnowledgeAbort(run){
   if(run.controller.signal.aborted){
     var error=new Error('Projektwissen-Erstellung abgebrochen.');
@@ -10737,6 +10758,10 @@ function generateAiKnowledgeForProject(projectId){
   var existingKnowledge='';
   var existingPath=aiState.filePath;
   var repoFiles=[];
+  var scope='';
+  var checkpoint=null;
+  var resumedRun=false;
+  var commitCount=0;
   return Promise.resolve().then(function(){
     openKnowledgeProgressDialog(project,run);
     updateKnowledgeProgress(projectId,'Start · Anbieter: '+provider+' · Kontext: 8192 Tokens · Antwortbudget: 4096 Tokens · Reserve: 1024 Tokens');
@@ -10746,10 +10771,32 @@ function generateAiKnowledgeForProject(projectId){
     checkKnowledgeAbort(run);
     existingKnowledge=markdown;
     if(existingPath)updateKnowledgeProgress(projectId,'Vorhandenes Projektwissen geladen und wird erhalten.');
+    var cacheModels=provider==='ollama'?Promise.resolve([model]):window.LocalOllama.resolveModels(provider);
+    return cacheModels.then(function(models){
+      checkKnowledgeAbort(run);
+      scope=provider+'|'+JSON.stringify(models)+'|'+project.github.url.toLowerCase();
+      return loadKnowledgeResume(projectId,scope);
+    });
+  }).then(function(saved){
+    checkKnowledgeAbort(run);
     setKnowledgeRunStep(projectId,'prepare','done',existingPath?'Vorhandenes Wissen geladen':'Neue Wissensdatei');
+    if(saved){
+      checkpoint=saved;
+      resumedRun=true;
+      sourceCommit=saved.commit;
+      repoFiles=(Array.isArray(saved.repoFiles)?saved.repoFiles:[]).map(function(path){return {path:String(path)};});
+      var short=String(saved.commit).slice(0,7);
+      setKnowledgeRunStep(projectId,'tree','done',saved.entries.length+' Einträge (Branch '+saved.branch+') · aus Zwischenstand');
+      setKnowledgeRunStep(projectId,'commits','done',(saved.commitCount||0)+' Commits · aus Zwischenstand');
+      setKnowledgeRunStep(projectId,'files','done',repoFiles.length+' Dateien · aus Zwischenstand');
+      updateKnowledgeProgress(projectId,'Unterbrochene Erstellung wird fortgesetzt (Stand Commit '+short+' vom '+formatDateTime(saved.createdAt)+'): '
+        +'Dateibaum, Commits und Repository-Dateien werden nicht erneut geladen; bereits erzeugte Abschnitte werden übernommen.');
+      return {branch:saved.branch,commit:saved.commit,entries:saved.entries};
+    }
     setKnowledgeRunStep(projectId,'tree','active');
     return fetchKnowledgeTree(project.github,function(message){updateKnowledgeProgress(projectId,message);});
   }).then(function(tree){
+    if(checkpoint)return tree;
     sourceCommit=tree.commit;
     checkKnowledgeAbort(run);
     var repo=normalizeRepoUrl(project.github.url);
@@ -10760,6 +10807,7 @@ function generateAiKnowledgeForProject(projectId){
     updateKnowledgeProgress(projectId,'GitHub-Commits von main werden geladen.');
     return window.AIConfModule.fetchRecentCommits({github:{owner:repo.owner,repo:repo.repo}},'','','main').then(function(commits){
       checkKnowledgeAbort(run);
+      commitCount=commits.length;
       snapshot=buildProjectKnowledgeSnapshot(project);
       delete snapshot.generatedAt;
       snapshot.github.recentCommits=commits.sort(function(a,b){return Date.parse(b.date)-Date.parse(a.date);}).slice(0,25);
@@ -10777,17 +10825,42 @@ function generateAiKnowledgeForProject(projectId){
       return tree;
     });
   }).then(function(tree){
-    var areaBuild=buildKnowledgeAreaSections(project,tree.entries,repoFiles);
-    var areaSections=areaBuild.sections;
-    KNOWLEDGE_GENERATION_AREAS.forEach(function(id){
-      var found=areaBuild.areas[id];
-      setKnowledgeAreaProgress(run,id,{status:found.chunks?'ready':'empty',sources:found.sources,found:found.found,bytes:found.bytes,chunks:found.chunks});
-    });
-    var sections=buildKnowledgeSections(snapshot,tree.entries).concat(areaSections);
+    var sections,areaCount;
+    if(checkpoint){
+      sections=checkpoint.sections;
+      KNOWLEDGE_GENERATION_AREAS.forEach(function(id){
+        var found=checkpoint.areas[id]||{};
+        setKnowledgeAreaProgress(run,id,{status:found.chunks?'ready':'empty',sources:Array.isArray(found.sources)?found.sources:[],
+          found:Number(found.found)||0,bytes:Number(found.bytes)||0,chunks:Number(found.chunks)||0});
+      });
+      areaCount=sections.filter(function(section){return section.area;}).length;
+    }else{
+      var areaBuild=buildKnowledgeAreaSections(project,tree.entries,repoFiles);
+      KNOWLEDGE_GENERATION_AREAS.forEach(function(id){
+        var found=areaBuild.areas[id];
+        setKnowledgeAreaProgress(run,id,{status:found.chunks?'ready':'empty',sources:found.sources,found:found.found,bytes:found.bytes,chunks:found.chunks});
+      });
+      sections=buildKnowledgeSections(snapshot,tree.entries).concat(areaBuild.sections);
+      areaCount=areaBuild.sections.length;
+      var areas={};
+      KNOWLEDGE_GENERATION_AREAS.forEach(function(id){
+        var found=areaBuild.areas[id];
+        areas[id]={sources:found.sources,found:found.found,bytes:found.bytes,chunks:found.chunks};
+      });
+      checkpoint={version:KNOWLEDGE_RESUME_VERSION,scope:scope,createdAt:new Date().toISOString(),commit:tree.commit,branch:tree.branch,
+        entries:tree.entries,commitCount:commitCount,repoFiles:repoFiles.map(function(file){return file.path;}),sections:sections,areas:areas,splits:[]};
+    }
+    var splitKeys={};
+    (Array.isArray(checkpoint.splits)?checkpoint.splits:[]).forEach(function(key){splitKeys[key]=true;});
+    var resumeSaved=resumedRun?Promise.resolve(true)
+      :saveKnowledgeResume(projectId,{checkpoint:checkpoint}).then(function(){return true;},function(error){
+        updateKnowledgeProgress(projectId,'Zwischenstand für eine spätere Fortsetzung konnte nicht gespeichert werden: '+(error&&error.message||error));
+        return false;
+      });
     run.total=sections.length;
     setKnowledgeRunStep(projectId,'ai','active',sections.length+' Abschnitte');
     updateKnowledgeProgress(projectId,sections.length+' kleine Chunks vorbereitet; '+tree.entries.length+' Repository-Eintraege; '
-      +areaSections.length+' davon mit Fakten fuer den Wissensaufbau ('+KNOWLEDGE_GENERATION_AREAS.map(function(id){
+      +areaCount+' davon mit Fakten fuer den Wissensaufbau ('+KNOWLEDGE_GENERATION_AREAS.map(function(id){
         return KNOWLEDGE_BUILDOUT_STEPS.find(function(step){return step.id===id;}).title;
       }).join(', ')+').');
     var parts=[];
@@ -10820,6 +10893,11 @@ function generateAiKnowledgeForProject(projectId){
         var inputBound=knowledgeBytes(prompt);
         run.subLabel='Abschnitt '+(run.completed+1)+' von '+run.total+': '+section.label+(section.depth?' (geteilt)':'');
         if(section.area)setKnowledgeAreaProgress(run,section.area,{status:'active'});
+        // A chunk that was too large before the pause is split right away instead of being sent to the AI again.
+        if(splitKeys[cacheKey]){
+          var known=splitKnowledgeSection(section);
+          if(known)return processSplit(section,known);
+        }
         if(inputBound+4096+1024>8192)throw new Error('Chunk ueberschreitet das reservierte KI-Kontextfenster.');
         updateKnowledgeProgress(projectId,'KI erstellt Abschnitt '+(run.completed+1)+' von '+run.total+': '+section.label
           +' · Eingabe <= '+inputBound+' Tokens (konservative UTF-8-Grenze) · Teilungstiefe '+section.depth);
@@ -10847,30 +10925,36 @@ function generateAiKnowledgeForProject(projectId){
           var canSplit=error.code==='AI_OUTPUT_TRUNCATED'||error.code==='AI_CONTEXT_LIMIT'
             ||/abgeschnitten|context.{0,30}(?:length|window|limit)|maximum context|prompt.{0,20}too long/i.test(error.message||'');
           if(!canSplit||section.depth>=4)throw error;
-          var left,right;
-          if(section.data.length>1){
-            var middle=Math.ceil(section.data.length/2);
-            left=section.data.slice(0,middle);right=section.data.slice(middle);
-          }else{
-            var record=section.data[0];
-            if(record.text.length<160)throw error;
-            var characters=Array.from(record.text),half=Math.ceil(characters.length/2);
-            left=[Object.assign({},record,{text:characters.slice(0,half).join(''),fragment:'erste Haelfte'})];
-            right=[Object.assign({},record,{text:characters.slice(half).join(''),fragment:'zweite Haelfte'})];
-          }
-          run.total++;
-          if(section.area)run.areas[section.area].chunks++;
-          updateKnowledgeProgress(projectId,'Antwort-/Kontextlimit: Chunk wird halbiert und erneut verarbeitet (Tiefe '+(section.depth+1)+').');
-          return processSection(Object.assign({},section,{data:left,depth:section.depth+1})).then(function(){
-            return processSection(Object.assign({},section,{data:right,depth:section.depth+1}));
+          var halves=splitKnowledgeSection(section);
+          if(!halves)throw error;
+          splitKeys[cacheKey]=true;
+          resumeSaved.then(function(ok){
+            if(ok)saveKnowledgeResume(projectId,{split:cacheKey}).catch(function(){});
           });
+          updateKnowledgeProgress(projectId,'Antwort-/Kontextlimit: Chunk wird halbiert und erneut verarbeitet (Tiefe '+(section.depth+1)+').');
+          return processSplit(section,halves);
         });
     }
-    var cacheModels=provider==='ollama'?Promise.resolve([model]):window.LocalOllama.resolveModels(provider);
-    return cacheModels.then(function(models){
-      checkKnowledgeAbort(run);
-      return loadKnowledgeCache(projectId,provider+'|'+JSON.stringify(models)+'|'+project.github.url.toLowerCase());
-    }).then(function(loaded){
+    function splitKnowledgeSection(section){
+      if(section.depth>=4)return null;
+      if(section.data.length>1){
+        var middle=Math.ceil(section.data.length/2);
+        return [section.data.slice(0,middle),section.data.slice(middle)];
+      }
+      var record=section.data[0];
+      if(!record||String(record.text||'').length<160)return null;
+      var characters=Array.from(record.text),half=Math.ceil(characters.length/2);
+      return [[Object.assign({},record,{text:characters.slice(0,half).join(''),fragment:'erste Haelfte'})],
+        [Object.assign({},record,{text:characters.slice(half).join(''),fragment:'zweite Haelfte'})]];
+    }
+    function processSplit(section,halves){
+      run.total++;
+      if(section.area)run.areas[section.area].chunks++;
+      return processSection(Object.assign({},section,{data:halves[0],depth:section.depth+1})).then(function(){
+        return processSection(Object.assign({},section,{data:halves[1],depth:section.depth+1}));
+      });
+    }
+    return loadKnowledgeCache(projectId,scope).then(function(loaded){
       cache=loaded;
       var resumed=Object.keys(cache.items).length;
       if(resumed)updateKnowledgeProgress(projectId,'Gespeicherter Zwischenstand auf dem Server gefunden: '+resumed+' Abschnitte werden wiederverwendet.');
@@ -10905,6 +10989,8 @@ function generateAiKnowledgeForProject(projectId){
           if(!saved||!/^data\/project-knowledge\/[A-Za-z0-9._-]+\.md$/.test(saved.filePath||'')||!saved.bytes)throw new Error('Der Server hat die Wissensdatei nicht bestaetigt.');
           return compactKnowledgeCache(projectId,cache,usedCache).catch(function(error){
             notify('Projektwissen gespeichert, aber der KI-Zwischenstand konnte nicht aktualisiert werden: '+(error.message||String(error)),'error');
+          }).then(function(){
+            return resumeSaved.then(function(){return saveKnowledgeResume(projectId,{clear:true});}).catch(function(){});
           }).then(function(){
             return Object.assign(saved,{model:actualModel,generatedAt:new Date().toISOString(),markdown:markdown});
           });
@@ -10966,7 +11052,8 @@ function generateAiKnowledgeForProject(projectId){
       if(['pending','collecting','ready','active'].indexOf(run.areas[id].status)!==-1)
         setKnowledgeAreaProgress(run,id,{status:err.name==='AbortError'?'paused':'error'});
     });
-    updateKnowledgeProgress(projectId,(err.name==='AbortError'?'Pausiert: ':'Fehler: ')+(err.message||String(err))+' · Bereits gespeicherte Abschnitte koennen bei einem erneuten Start wiederverwendet werden.');
+    updateKnowledgeProgress(projectId,(err.name==='AbortError'?'Pausiert: ':'Fehler: ')+(err.message||String(err))
+      +(checkpoint?' · „Fortsetzen“ setzt beim unterbrochenen Abschnitt fort, ohne Dateibaum und Commits erneut zu laden.':' · Bereits gespeicherte Abschnitte koennen bei einem erneuten Start wiederverwendet werden.'));
     clearInterval(timer);
     publishKnowledgeRun(projectId,run,true);
     delete KNOWLEDGE_RUNS[projectId];
