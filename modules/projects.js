@@ -25,6 +25,7 @@ var lastSavedProjectPageState=null;
 var SECRET_VIEW_STATE={};
 var HOSTING_CHECKS={};
 var HOSTING_CHECKS_ERROR='';
+var HOSTING_DNS_INFO={};
 var HOSTING_SCREENSHOTS={};
 var HOSTING_SCREENSHOT_QUEUE=Promise.resolve();
 var PROJECT_BRANCH_CACHE={};
@@ -4113,6 +4114,36 @@ function renderHostingSummary(title,icon,items,note){
     +(note?'<p class="hosting-auto-note">'+escapeHtml(note)+'</p>':'')+'</section>';
 }
 
+function renderHostingDomainSummary(project){
+  var hosting=project.hosting||{};
+  var info=HOSTING_DNS_INFO[project.id];
+  if(info&&info.url!==hosting.url)info=null;
+  var manual=renderHostingSummary('Manuelle Angaben','edit',[
+    ['Domain',hosting.domain],['Registrar',hosting.registrar],['DNS-Anbieter',hosting.dnsProvider],
+    ['Nameserver',hosting.nameServers],['DNS-Hinweise',hosting.dnsRecords]]);
+  if(!info)return manual+'<p class="hosting-auto-note">'+escapeHtml(HOSTING_CHECKS_ERROR?'Automatische DNS-Ermittlung nicht verfügbar.':(hosting.url?'Automatische DNS-Ermittlung ausstehend.':'Für die automatische DNS-Ermittlung eine Live-URL hinterlegen.'))+'</p>';
+  var registration=info.registration||{};
+  var events=registration.events||{};
+  var records=info.records||{};
+  var reverse=info.reverse||{};
+  var rows=[
+    ['Geprüfter Host',info.host],['Ermittelt am',formatDateTime(info.checkedAt)],
+    ['Registrierte Domain',registration.domain],['Registrar',registration.registrar],
+    ['Registriert',events.registration],['Domain läuft ab',events.expiration],
+    ['Zuletzt geändert',events['last changed']],['Registrierungsstatus',(registration.status||[]).join(', ')],
+    ['DNS-Zone',info.zone],['DNS-Anbieter (anhand Nameserver vermutet)',info.dnsProvider],
+    ['Nameserver',(info.nameservers||[]).join(', ')]
+  ];
+  Object.keys(records).forEach(function(type){rows.push([type,(records[type]||[]).join(' · ')]);});
+  Object.keys(reverse).forEach(function(ip){rows.push(['Reverse-DNS '+ip,(reverse[ip]||[]).join(', ')]);});
+  rows.push(['Bekannte DNS-Namen',(info.dnsNames||[]).join(', ')]);
+  rows.push(['Bekannte Subdomains (Zertifikatstransparenz)',(info.subdomains||[]).join(', ')]);
+  rows.push(['RDAP-Quelle',registration.source]);
+  var note='Automatische Daten können unvollständig oder veraltet sein. Zertifikatsnamen sind nicht auf aktuelle DNS-Auflösung geprüft; DNS-Anbieter werden nur anhand bekannter Nameserver vermutet.';
+  var errors=Array.isArray(info.errors)&&info.errors.length?'<p class="hosting-expiry-warning is-warning">'+escapeHtml(info.errors.join(' · '))+'</p>':'';
+  return manual+renderHostingSummary('Automatisch ermittelt','travel_explore',rows,note)+errors;
+}
+
 function hostingYesNo(value){
   return value==='yes'?'Ja':(value==='no'?'Nein':'');
 }
@@ -4339,8 +4370,7 @@ function renderHostingHub(project,canEdit){
     +'<div class="hosting-block" data-hosting-server-summary="'+id+'">'+renderHostingServerSummary(project)+'</div>';
 
   var domain=infohubPanelHead('language','Domain &amp; DNS','Registrierung, DNS-Anbieter und Nameserver.','')
-    +'<div class="hosting-block">'+renderHostingSummary('Domain & DNS','language',[
-      ['Domain',hosting.domain],['Registrar',hosting.registrar],['DNS-Anbieter',hosting.dnsProvider],['Nameserver',hosting.nameServers],['DNS-Hinweise',hosting.dnsRecords]])+'</div>';
+    +'<div class="hosting-block" data-hosting-domain-summary="'+id+'">'+renderHostingDomainSummary(project)+'</div>';
 
   var certificate=infohubPanelHead('verified_user','SSL / TLS','Zertifikat der Live-URL (automatisch geprüft) und manuelle Angaben.',ssl?'<span class="ai-health-pill '+ssl.cls+'">'+escapeHtml(ssl.text)+'</span>':'')
     +'<div class="hosting-block" data-hosting-certificate-summary="'+id+'">'+renderHostingCertificateSummary(project)+'</div>';
@@ -4356,7 +4386,7 @@ function renderHostingHub(project,canEdit){
         +'<div class="infohub-item-body hosting-block">'+renderHostingExpiry(item.label,item.value,item.invoice)+'</div></li>';
     }).join('')+'</ul>':infohubEmpty('event_available','Keine Termine hinterlegt.'));
 
-  var edit=infohubPanelHead(canEdit?'edit':'description',canEdit?'Hosting-Daten bearbeiten':'Hosting-Daten','DNS und SSL beziehen sich auf die Live-URL. Alle übrigen Angaben werden manuell gepflegt. Keine Passwörter oder Zahlungsdaten speichern.','')
+  var edit=infohubPanelHead(canEdit?'edit':'description',canEdit?'Hosting-Daten bearbeiten':'Hosting-Daten','Automatische DNS- und SSL-Daten beziehen sich auf die Live-URL und werden getrennt von diesen manuellen Angaben angezeigt. Keine Passwörter oder Zahlungsdaten speichern.','')
     +HOSTING_FIELD_GROUPS.map(function(group){return renderHostingEditorGroup(group,hosting,canEdit);}).join('')
     +(canEdit?'<div class="infohub-form-actions"><button type="button" class="btn btn-primary" data-action="save-hosting" data-id="'+id+'">Hosting speichern</button></div>':'');
 
@@ -4437,6 +4467,7 @@ function refreshHostingChecks(){
     return response.json();
   }).then(function(data){
     HOSTING_CHECKS=data.checks||{};
+    HOSTING_DNS_INFO=data.dnsInfo||{};
     HOSTING_CHECKS_ERROR='';
   }).catch(function(err){
     HOSTING_CHECKS_ERROR=err.message||'Server nicht erreichbar';
@@ -4448,6 +4479,10 @@ function refreshHostingChecks(){
     document.querySelectorAll('[data-hosting-server-summary]').forEach(function(element){
       var project=window.DataLayer.getProjectById(element.getAttribute('data-hosting-server-summary'));
       if(project)element.innerHTML=renderHostingServerSummary(project,!!element.closest('#dashboard-projects-full'));
+    });
+    document.querySelectorAll('[data-hosting-domain-summary]').forEach(function(element){
+      var project=window.DataLayer.getProjectById(element.getAttribute('data-hosting-domain-summary'));
+      if(project)element.innerHTML=renderHostingDomainSummary(project);
     });
     document.querySelectorAll('[data-hosting-certificate-summary]').forEach(function(element){
       var project=window.DataLayer.getProjectById(element.getAttribute('data-hosting-certificate-summary'));

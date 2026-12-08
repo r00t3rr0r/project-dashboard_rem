@@ -21,7 +21,7 @@ function harness(mode='admin') {
   const context = vm.createContext({window, document, console, URL, Date, fetch:(...args)=>window.testFetch(...args)});
   const source = fs.readFileSync(path.join(__dirname, '../modules/projects.js'), 'utf8').replace(
     'function renderProjectHeadResources(project,flow,canEdit){',
-    'window.hostingTest={renderHostingStatus,renderHostingExpiry,renderProjectHeadResources,renderHostingServerSummary,renderHostingCertificateSummary,renderAutomaticCertificateExpiry,refreshHostingChecks,safeHostingUrl,saveHosting,renderHostingScreenshot,updateHostingScreenshot,ensureHostingScreenshot,screenshotQueue:function(){return HOSTING_SCREENSHOT_QUEUE;},setChecks:function(value){HOSTING_CHECKS=value;},setError:function(value){HOSTING_CHECKS_ERROR=value;},setScreenshot:function(id,value){HOSTING_SCREENSHOTS[id]=value;}};\nfunction renderProjectHeadResources(project,flow,canEdit){'
+    'window.hostingTest={renderHostingStatus,renderHostingExpiry,renderProjectHeadResources,renderHostingServerSummary,renderHostingDomainSummary,renderHostingCertificateSummary,renderAutomaticCertificateExpiry,refreshHostingChecks,safeHostingUrl,saveHosting,renderHostingScreenshot,updateHostingScreenshot,ensureHostingScreenshot,screenshotQueue:function(){return HOSTING_SCREENSHOT_QUEUE;},setChecks:function(value){HOSTING_CHECKS=value;},setDnsInfo:function(value){HOSTING_DNS_INFO=value;},setError:function(value){HOSTING_CHECKS_ERROR=value;},setScreenshot:function(id,value){HOSTING_SCREENSHOTS[id]=value;}};\nfunction renderProjectHeadResources(project,flow,canEdit){'
   ).replace(
     "notify('Hosting-Daten gespeichert. Die automatische Prüfung erfolgt innerhalb von fünf Minuten.','info');\n  render();",
     "notify('Hosting-Daten gespeichert. Die automatische Prüfung erfolgt innerhalb von fünf Minuten.','info');"
@@ -190,6 +190,21 @@ test('automatic DNS and verified TLS details are shown separately from manual in
   assert.match(api.renderHostingStatus(project), /SSL \/ TLS · geprüft<\/span><strong>Nicht verfügbar/);
 });
 
+test('domain summary shows saved automatic results separately, escapes data and ignores old URLs', () => {
+  const api = harness();
+  const project = {id:'p1', hosting:{url:'https://example.com/', registrar:'Manueller Registrar'}};
+  api.setDnsInfo({p1:{url:project.hosting.url,host:'example.com',checkedAt:'2030-01-01T00:00:00Z',
+    registration:{domain:'example.com',registrar:'Auto <registrar>',events:{expiration:'2031-01-01'}},
+    dnsProvider:'Cloudflare',nameservers:['ns.example.com'],records:{MX:['10 mail.example.com']},
+    reverse:{'8.8.8.8':['dns.google']},subdomains:['www.example.com'],errors:['RDAP teilweise'] }});
+  const html = api.renderHostingDomainSummary(project);
+  for (const value of ['Manueller Registrar','Auto &lt;registrar&gt;','Cloudflare','ns.example.com',
+    '10 mail.example.com','dns.google','www.example.com','RDAP teilweise']) assert.ok(html.includes(value), value);
+  project.hosting.url='https://other.example/';
+  assert.doesNotMatch(api.renderHostingDomainSummary(project), /Auto &lt;registrar&gt;/);
+  assert.match(api.renderHostingDomainSummary(project), /ausstehend/);
+});
+
 test('server and SSL summaries show automatic values without replacing manual data', () => {
   const api = harness();
   const project = {id:'p1', hosting:{url:'https://example.com/',server:'internal-host',certificateExpiry:'2031-02-01'}};
@@ -289,6 +304,20 @@ test('polling refreshes IP and certificate summaries without rerendering the edi
   assert.match(server.innerHTML, /8\.8\.8\.8/);
   assert.match(certificate.innerHTML, /SSL-Ablauf \(automatisch\)/);
   assert.match(certificate.innerHTML, /läuft bald ab/);
+});
+
+test('polling updates automatic domain details without rerendering the editor', async () => {
+  const api = harness();
+  const project = {id:'p1', hosting:{url:'https://example.com/',registrar:'Manuell'}};
+  const domain = {innerHTML:'',getAttribute:()=>project.id};
+  api.configureRefresh(project, {checks:{},dnsInfo:{p1:{
+    url:project.hosting.url,host:'example.com',checkedAt:new Date().toISOString(),
+    registration:{registrar:'Automatisch'},nameservers:['ns.example.com'],errors:[]
+  }}}, {'[data-hosting-domain-summary]':[domain]});
+  await api.refreshHostingChecks();
+  assert.match(domain.innerHTML, /Manuell/);
+  assert.match(domain.innerHTML, /Automatisch/);
+  assert.match(domain.innerHTML, /ns\.example\.com/);
 });
 
 test('saving hosting details preserves existing fields and rejects invalid amounts', () => {

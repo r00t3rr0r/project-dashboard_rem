@@ -22,6 +22,7 @@ import tempfile
 import time
 import urllib.request
 import hosting_monitor
+import hosting_dns
 import repo_search
 import dev_workspace
 import dev_runtime
@@ -764,9 +765,10 @@ class StorageHandler(BaseHTTPRequestHandler):
                 conn = open_db_connection()
                 try:
                     checks = hosting_monitor.read_checks(conn)
+                    dns_info = hosting_dns.read_info(conn)
                 finally:
                     conn.close()
-                self._send_json({'checks': checks})
+                self._send_json({'checks': checks, 'dnsInfo': dns_info})
             except (sqlite3.Error, ValueError, json.JSONDecodeError) as exc:
                 self._send_json({'error': 'Hosting-Prüfungen konnten nicht geladen werden: ' + str(exc)}, status=500)
             return
@@ -4163,12 +4165,22 @@ def run_hosting_monitor():
         time.sleep(hosting_monitor.INTERVAL_SECONDS)
 
 
+def run_hosting_dns():
+    while True:
+        try:
+            hosting_dns.run_discovery(open_db_connection, utc_now_iso_z)
+        except (sqlite3.Error, ValueError, OSError, TypeError) as exc:
+            print('[Hosting] DNS-Ermittlung fehlgeschlagen: ' + str(exc), flush=True)
+        time.sleep(60)
+
+
 if __name__ == '__main__':
     init_db()
     # Leftovers of runs interrupted by a crash; every Copilot run creates its own scratch directory.
     shutil.rmtree(DEV_SCRATCH_DIR, ignore_errors=True)
     httpd = DashboardHTTPServer((HOST, PORT), StorageHandler)
     threading.Thread(target=run_hosting_monitor, daemon=True, name='hosting-monitor').start()
+    threading.Thread(target=run_hosting_dns, daemon=True, name='hosting-dns').start()
     print(f'Storage server listening on http://{HOST}:{PORT}')
     # SIGTERM (e.g. systemd stop) otherwise skips atexit, which stops the isolated verification servers.
     signal.signal(signal.SIGTERM, lambda *_args: sys.exit(0))
