@@ -3853,7 +3853,7 @@ function infohubTilesHtml(tabs,projectId){
     return '<button type="button" class="infohub-tile" data-action="infohub-tab" data-id="'+id+'" data-tab="'+tab.id+'">'
       +'<span class="infohub-tile-head"><span class="material-symbols-rounded" aria-hidden="true">'+tab.icon+'</span>'+escapeHtml(tab.label)
       +(tab.status?'<span class="ai-health-pill '+tab.status.cls+'"'+(tab.pillAttr||'')+'>'+escapeHtml(tab.status.text)+'</span>':(tab.count===undefined||tab.count===null?'':'<strong>'+tab.count+'</strong>'))+'</span>'
-      +'<small>'+escapeHtml(tab.summary||'')+'</small></button>';
+      +'<small'+(tab.summaryAttr||'')+'>'+escapeHtml(tab.summary||'')+'</small></button>';
   }).join('')+'</div>';
 }
 
@@ -4144,6 +4144,39 @@ function renderHostingDomainSummary(project){
   return manual+renderHostingSummary('Automatisch ermittelt','travel_explore',rows,note)+errors;
 }
 
+function hostingDomainOverview(project){
+  var hosting=project.hosting||{};
+  var info=HOSTING_DNS_INFO[project.id];
+  if(info&&info.url!==hosting.url)info=null;
+  var check=getLatestHostingCheck(project);
+  var registration=info&&info.registration||{};
+  var parts=[];
+  if(hosting.domain)parts.push('Domain: '+hosting.domain);
+  else if(registration.domain)parts.push('Domain: '+registration.domain);
+  else if(info&&info.zone)parts.push('DNS-Zone: '+info.zone);
+  else if(info&&info.host)parts.push('Host: '+info.host);
+  else if(check&&check.dns&&check.dns.host)parts.push('Host: '+check.dns.host);
+  if(hosting.registrar||registration.registrar)parts.push('Registrar: '+(hosting.registrar||registration.registrar));
+  if(hosting.dnsProvider)parts.push('DNS-Anbieter: '+hosting.dnsProvider);
+  else if(info&&info.dnsProvider)parts.push('DNS-Anbieter (vermutet): '+info.dnsProvider);
+  var nameservers=hosting.nameServers||(info&&Array.isArray(info.nameservers)?info.nameservers.slice(0,2).join(', '):'');
+  if(nameservers)parts.push('Nameserver: '+nameservers);
+  if(info&&info.reverse){
+    var reverse=Object.keys(info.reverse).reduce(function(names,ip){
+      return names.concat(Array.isArray(info.reverse[ip])?info.reverse[ip]:[]);
+    },[]);
+    if(reverse.length)parts.push('Reverse-DNS: '+reverse.slice(0,2).join(', '));
+  }
+  if(info&&info.records){
+    var types=Object.keys(info.records).filter(function(type){return Array.isArray(info.records[type])&&info.records[type].length;});
+    if(types.length)parts.push('DNS-Einträge: '+types.join(', '));
+  }
+  if(info&&Array.isArray(info.subdomains)&&info.subdomains.length)parts.push('Zertifikatsnamen: '+info.subdomains.length);
+  if(info&&Array.isArray(info.dnsNames)&&info.dnsNames.length)parts.push('Bekannte DNS-Namen: '+info.dnsNames.length);
+  if(hosting.dnsRecords)parts.push('DNS-Hinweise: '+hosting.dnsRecords);
+  return parts.join(' · ')||'Keine Angaben';
+}
+
 function hostingYesNo(value){
   return value==='yes'?'Ja':(value==='no'?'Nein':'');
 }
@@ -4343,7 +4376,7 @@ function renderHostingHub(project,canEdit){
     {id:'overview',icon:'space_dashboard',label:'Übersicht'},
     {id:'live',icon:'monitor_heart',label:'Live-Status',status:status,pillAttr:pillAttr,summary:status.detail},
     {id:'server',icon:'dns',label:'Server',summary:[hosting.provider,hosting.plan,hosting.environment].filter(Boolean).join(' · ')||'Keine Angaben'},
-    {id:'domain',icon:'language',label:'Domain & DNS',summary:[hosting.domain,hosting.dnsProvider].filter(Boolean).join(' · ')||'Keine Angaben'},
+    {id:'domain',icon:'language',label:'Domain & DNS',summary:hostingDomainOverview(project),summaryAttr:' data-hosting-domain-overview="'+id+'"'},
     {id:'ssl',icon:'verified_user',label:'SSL / TLS',status:ssl,summary:ssl?ssl.detail:(hosting.certificateProvider||'Keine Prüfdaten')},
     {id:'billing',icon:'receipt_long',label:'Vertrag',summary:[amount,hosting.billingInterval].filter(Boolean).join(' · ')||'Keine Angaben'},
     {id:'deadlines',icon:'event',label:'Termine',count:deadlines.length,
@@ -4483,6 +4516,10 @@ function refreshHostingChecks(){
     document.querySelectorAll('[data-hosting-domain-summary]').forEach(function(element){
       var project=window.DataLayer.getProjectById(element.getAttribute('data-hosting-domain-summary'));
       if(project)element.innerHTML=renderHostingDomainSummary(project);
+    });
+    document.querySelectorAll('[data-hosting-domain-overview]').forEach(function(element){
+      var project=window.DataLayer.getProjectById(element.getAttribute('data-hosting-domain-overview'));
+      if(project)element.textContent=hostingDomainOverview(project);
     });
     document.querySelectorAll('[data-hosting-certificate-summary]').forEach(function(element){
       var project=window.DataLayer.getProjectById(element.getAttribute('data-hosting-certificate-summary'));

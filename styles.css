@@ -6619,6 +6619,7 @@ body.light-mode .team-load-done-section button.team-load-done-open:hover {
 .infohub-tile-head strong { margin-left: auto; font-size: 1.15rem; font-variant-numeric: tabular-nums; }
 .infohub-tile-head .ai-health-pill { margin-left: auto; }
 .infohub-tile small { color: var(--text-muted); font-size: 0.74rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.infohub-tile small[data-hosting-domain-overview] { white-space: normal; overflow-wrap: anywhere; }
 
 .infohub-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.4rem; }
 .infohub-item {

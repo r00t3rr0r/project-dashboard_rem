@@ -205,6 +205,37 @@ test('domain summary shows saved automatic results separately, escapes data and 
   assert.match(api.renderHostingDomainSummary(project), /ausstehend/);
 });
 
+test('domain overview displays partial DNS data when RDAP is unavailable', () => {
+  const api = harness();
+  const project = {id:'p1',hosting:{url:'https://demo.example/'}};
+  api.setDnsInfo({p1:{url:project.hosting.url,host:'demo.example',zone:'demo.example',
+    nameservers:['ns1.example','ns2.example'],dnsProvider:'Provider',
+    records:{A:['8.8.8.8'],MX:['10 mail.example']},dnsNames:['mail.example'],
+    errors:['RDAP: Keine RDAP-Registrierungsstelle für diese Endung bekannt.',
+      'Subdomains: Registrierungsdomain nicht verfügbar.']}});
+  const html = api.renderProjectHeadResources(project,flow(),true);
+  const overview = html.match(/<small data-hosting-domain-overview="p1">([^<]*)<\/small>/)[1];
+  assert.match(overview, /DNS-Zone: demo\.example/);
+  assert.match(overview, /DNS-Anbieter \(vermutet\): Provider/);
+  assert.match(overview, /Nameserver: ns1\.example, ns2\.example/);
+  assert.match(overview, /DNS-Einträge: A, MX/);
+  assert.match(overview, /Bekannte DNS-Namen: 1/);
+  assert.doesNotMatch(overview, /Keine Angaben/);
+  project.hosting.url='https://other.example/';
+  assert.match(api.renderProjectHeadResources(project,flow(),true), /data-hosting-domain-overview="p1">Keine Angaben/);
+});
+
+test('domain overview displays reverse DNS for an IP host', () => {
+  const api = harness();
+  const project = {id:'p1',hosting:{url:'http://8.8.8.8/'}};
+  api.setDnsInfo({p1:{url:project.hosting.url,host:'8.8.8.8',reverse:{'8.8.8.8':['dns.google.']},
+    errors:['Für eine IP-Adresse sind Domain-Registrierung und Subdomains nicht verfügbar.']}});
+  const html = api.renderProjectHeadResources(project,flow(),true);
+  const overview = html.match(/<small data-hosting-domain-overview="p1">([^<]*)<\/small>/)[1];
+  assert.match(overview, /Host: 8\.8\.8\.8/);
+  assert.match(overview, /Reverse-DNS: dns\.google/);
+});
+
 test('server and SSL summaries show automatic values without replacing manual data', () => {
   const api = harness();
   const project = {id:'p1', hosting:{url:'https://example.com/',server:'internal-host',certificateExpiry:'2031-02-01'}};
@@ -310,14 +341,18 @@ test('polling updates automatic domain details without rerendering the editor', 
   const api = harness();
   const project = {id:'p1', hosting:{url:'https://example.com/',registrar:'Manuell'}};
   const domain = {innerHTML:'',getAttribute:()=>project.id};
+  const overview = {textContent:'',getAttribute:()=>project.id};
   api.configureRefresh(project, {checks:{},dnsInfo:{p1:{
     url:project.hosting.url,host:'example.com',checkedAt:new Date().toISOString(),
     registration:{registrar:'Automatisch'},nameservers:['ns.example.com'],errors:[]
-  }}}, {'[data-hosting-domain-summary]':[domain]});
+  }}}, {'[data-hosting-domain-summary]':[domain], '[data-hosting-domain-overview]':[overview]});
   await api.refreshHostingChecks();
   assert.match(domain.innerHTML, /Manuell/);
   assert.match(domain.innerHTML, /Automatisch/);
   assert.match(domain.innerHTML, /ns\.example\.com/);
+  assert.match(overview.textContent, /Host: example\.com/);
+  assert.match(overview.textContent, /Registrar: Manuell/);
+  assert.match(overview.textContent, /Nameserver: ns\.example\.com/);
 });
 
 test('saving hosting details preserves existing fields and rejects invalid amounts', () => {
