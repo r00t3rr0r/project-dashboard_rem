@@ -468,6 +468,35 @@ class StorageConcurrencyTest(unittest.TestCase):
             _, after = self.request_json('GET', '/api/project-knowledge/draft?projectId=p1&scope=provider%7Cmodel%7Crepo')
             self.assertEqual(set(after['items']), {'kept', 'new'})
 
+    def test_project_knowledge_draft_migrates_legacy_and_writes_incrementally(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(storage, 'KNOWLEDGE_DRAFT_DIR', directory):
+            name = hashlib.sha256(b'p1').hexdigest()[:32] + '.json'
+            path = os.path.join(directory, name)
+            with open(path, 'w', encoding='utf-8') as output:
+                json.dump({'scope': 'legacy', 'items': {'first': {'text': 'Älter', 'model': 'old'}}}, output)
+            _, before = self.request_json('GET', '/api/project-knowledge/draft?projectId=p1&scope=legacy')
+            self.assertEqual(before['items']['first']['text'], 'Älter')
+            self.assertFalse(os.path.exists(path))
+            self.request_json('POST', '/api/project-knowledge/draft', {
+                'projectId': 'p1', 'scope': 'legacy', 'items': {'second': {'text': 'Neu', 'model': 'new'}}
+            })
+            _, after = self.request_json('GET', '/api/project-knowledge/draft?projectId=p1&scope=legacy')
+            self.assertEqual(set(after['items']), {'first', 'second'})
+            self.request_json('POST', '/api/project-knowledge/draft', {'projectId': 'p1', 'clear': True})
+            _, cleared = self.request_json('GET', '/api/project-knowledge/draft?projectId=p1&scope=legacy')
+            self.assertEqual(cleared['items'], {})
+
+    def test_project_knowledge_draft_oversize_update_rolls_back(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(storage, 'KNOWLEDGE_DRAFT_DIR', directory):
+            base = {'projectId': 'p1', 'scope': 'repo'}
+            self.request_json('POST', '/api/project-knowledge/draft', {**base, 'items': {'old': {'text': 'Alt'}}})
+            with self.assertRaises(urllib.error.HTTPError):
+                self.request_json('POST', '/api/project-knowledge/draft', {
+                    **base, 'replace': True, 'items': {'large': {'text': 'x' * (21 * 1024 * 1024)}}
+                })
+            _, after = self.request_json('GET', '/api/project-knowledge/draft?projectId=p1&scope=repo')
+            self.assertEqual(after['items']['old']['text'], 'Alt')
+
     def test_project_knowledge_resume_checkpoint_lifecycle(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(storage, 'KNOWLEDGE_DRAFT_DIR', directory):
             path = '/api/project-knowledge/resume'

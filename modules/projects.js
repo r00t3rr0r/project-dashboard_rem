@@ -3822,7 +3822,7 @@ function renderInfoHubAiPanel(project,flow,aiState,run){
 
     +'<details class="infohub-disclosure" data-project-state-key="infohub-ai-context-'+id+'"><summary><span class="material-symbols-rounded" aria-hidden="true">shield</span>Übergebener Kontext &amp; Datenschutz</summary>'
     +'<p class="infohub-hint">'+(hasGithubLink
-      ?'Projektkontext, die 25 neuesten GitHub-Commits aus main und der Repository-Dateibaum werden an die gewählte KI gesendet. Vorhandenes Wissen bleibt erhalten; der automatisch erzeugte Bereich wird aktualisiert. Dateiinhalte werden bei der Erzeugung nicht analysiert; für KI-Ergänzungen wird ein Auszug der Wissensdatei übertragen.'
+      ?'Projektkontext, die 25 neuesten GitHub-Commits aus main, der Repository-Dateibaum und ausgewählte Wissens- und Konfigurationsdateien werden abschnittsweise an die gewählte KI gesendet. Vorhandenes Wissen bleibt erhalten; der automatisch erzeugte Bereich wird aktualisiert. Für KI-Ergänzungen wird ein Auszug der Wissensdatei übertragen.'
       :'Für die KI-Aufbereitung werden Projektkontext, Commits und Dateibaum des hinterlegten GitHub-Repositorys verwendet.')
     +' Claude und ChatGPT sind externe Dienste. Secret- und .env-Werte werden nicht übertragen; Notizen, Links, Commit-Nachrichten und Dateinamen bitte selbst auf sensible Inhalte prüfen.</p>'
     +renderAiProjectContext(project,flow)
@@ -10233,7 +10233,7 @@ function publishKnowledgeRun(projectId,run,finished){
   if(!finished){
     var preview=knowledgeLiveTail(run.preview||'',10*1024*1024);
     var logs=knowledgeLiveTail(run.logs.join('\n'),256*1024);
-    payload.previewTruncated=preview.truncated;
+    payload.previewTruncated=!!run.previewTruncated||preview.truncated;
     payload.logsTruncated=!!run.logsDropped||logs.truncated;
     payload.preview=preview.text;
     payload.logs=logs.text;
@@ -10276,7 +10276,8 @@ function knowledgeRunCallout(run){
       +KNOWLEDGE_BUILDOUT_STEPS.length+' Phasen erkannt, '+run.scan.pending+' Abschnitt(e) neu oder geändert':'')
       +'. Nächster Schritt: „Wissensaufbau öffnen“ – dort werden '+(run.scan&&run.scan.pending?'die neuen Inhalte':'die Inhalte')+' in die Phasen eingearbeitet.'};
   if(run.finished&&run.aborted)return {kind:'action',icon:'pause_circle',title:'Pausiert',
-    text:'Bereits erzeugte Abschnitte sind auf dem Server zwischengespeichert. „Fortsetzen“ macht dort weiter.'};
+    text:run.checkpointSaved?'Gespeicherte Abschnitte und Eingaben liegen auf dem Server. „Fortsetzen“ funktioniert auch auf einem anderen Gerät oder mit einem anderen Modell.'
+      :'Es wurde noch kein Fortsetzungsstand gespeichert. „Fortsetzen“ beginnt die Vorbereitung erneut.'};
   if(run.finished)return {kind:'error',icon:'error',title:'Fehler',
     text:(run.error||'Die Erstellung ist fehlgeschlagen.')+' „Erneut versuchen“ übernimmt bereits erzeugte Abschnitte; die bisherige Wissensdatei bleibt unverändert.'};
   if(run.saving)return {kind:'wait',icon:'progress_activity',title:'Bitte warten',text:'Die Wissensdatei wird gespeichert. Bitte den Dialog geöffnet lassen.'};
@@ -10395,7 +10396,8 @@ function openKnowledgeProgressDialog(project,run){
     +'<div class="commit-ai-callout is-wait" data-run-callout aria-live="polite"></div></div>'
     +'<div class="knowledge-generation-body">'
     +'<p class="commit-ai-hint"><span class="material-symbols-rounded" aria-hidden="true">info</span>Grundlage sind Dashboard-Daten, der Repository-Dateibaum, die GitHub-Commits und ausgewählte Wissens- und Konfigurationsdateien. '
-    +'Secret-Werte werden maskiert. Vorhandene manuelle Inhalte der Wissensdatei bleiben erhalten; ersetzt wird nur der automatisch erzeugte Bereich.</p>'
+    +'Secret-Werte werden maskiert. Jeder KI-Aufruf erhält nur einen begrenzten Abschnitt. Pausierte Läufe können auf einem anderen Gerät mit einem anderen Modell fortgesetzt werden. '
+    +'Vorhandene manuelle Inhalte der Wissensdatei bleiben erhalten; ersetzt wird nur der automatisch erzeugte Bereich.</p>'
     +'<section class="knowledge-area-progress" aria-label="Fakten für den Wissensaufbau"><div class="knowledge-area-head"><h3><span class="material-symbols-rounded" aria-hidden="true">fact_check</span>Fakten für den Wissensaufbau (Bereiche 2–7)</h3>'
     +'<span class="kw-hint" data-run-area-summary role="status" aria-live="polite"></span></div>'
     +'<div class="update-progress-track" role="progressbar" aria-label="Verarbeitete Abschnitte für die Bereiche 2 bis 7" aria-valuemin="0" data-run-area-progress><span class="update-progress-fill" data-run-area-fill></span></div>'
@@ -10405,7 +10407,7 @@ function openKnowledgeProgressDialog(project,run){
     +'<span class="kw-hint" data-run-scan-summary role="status" aria-live="polite"></span></div>'
     +'<ol class="kw-process" data-run-scan-list></ol></section>'
     +'<details class="knowledge-run-preview" open><summary><span class="material-symbols-rounded" aria-hidden="true">description</span><span>Erzeugte Wissensdatei (Live-Vorschau)</span>'
-    +'<span class="commit-ai-log-count" data-run-preview-size></span></summary><pre data-run-preview tabindex="0" aria-label="Erzeugtes Wissen als Markdown"></pre></details>'
+    +'<span class="commit-ai-log-count" data-run-preview-size></span></summary><p class="kw-hint">Bei langen Läufen zeigt die Vorschau nur den neuesten Ausschnitt; die vollständigen Abschnitte bleiben gespeichert.</p><pre data-run-preview tabindex="0" aria-label="Erzeugtes Wissen als Markdown"></pre></details>'
     +'<details class="commit-ai-log"><summary><span class="material-symbols-rounded" aria-hidden="true">terminal</span><span>Ablaufprotokoll</span>'
     +'<span class="commit-ai-log-count" data-run-log-count></span><span class="commit-ai-log-last" data-run-log-last></span></summary>'
     +'<div class="update-console" data-run-log role="log"></div></details></div>'
@@ -10437,7 +10439,7 @@ function openKnowledgeProgressDialog(project,run){
   run.ui.closeIcon.addEventListener('click',closeDialog);
   run.ui.tasks.addEventListener('click',function(){
     dialog.close();
-    openAiKnowledgeTaskDialog(project.id,{autoGenerate:false,knowledgeMarkdown:run.preview});
+    openAiKnowledgeTaskDialog(project.id,{autoGenerate:false,knowledgeMarkdown:run.savedMarkdown});
   });
   run.ui.buildout.addEventListener('click',function(){
     dialog.close();
@@ -10686,13 +10688,14 @@ function loadKnowledgeCache(projectId,scope){
     return res.json();
   }).then(function(body){
     return {scope:scope,items:body&&body.items&&typeof body.items==='object'?body.items:{}};
-  }).catch(function(){return {scope:scope,items:{}};});
+  });
 }
 
 function saveKnowledgeCacheItem(projectId,cache,prompt,item){
-  cache.items[prompt]=item;
   var items={};items[prompt]=item;
-  return postBackendJson('/api/project-knowledge/draft',{projectId:projectId,scope:cache.scope,items:items}).catch(function(){});
+  return postBackendJson('/api/project-knowledge/draft',{projectId:projectId,scope:cache.scope,items:items}).then(function(){
+    cache.items[prompt]=item;
+  });
 }
 
 function compactKnowledgeCache(projectId,cache,items){
@@ -10702,7 +10705,7 @@ function compactKnowledgeCache(projectId,cache,items){
 // Prepared inputs of an unfinished generation: a resume continues with the AI sections instead of loading the tree,
 // all commits and the repository files again. Only a successful save removes it.
 var KNOWLEDGE_RESUME_VERSION=1;
-function loadKnowledgeResume(projectId,scope){
+function loadKnowledgeResume(projectId,repoScope){
   return Promise.resolve().then(function(){
     return fetch('/api/project-knowledge/resume?projectId='+encodeURIComponent(projectId),{method:'GET',cache:'no-store'});
   }).then(function(res){
@@ -10710,10 +10713,11 @@ function loadKnowledgeResume(projectId,scope){
     return res.json();
   }).then(function(body){
     var checkpoint=body&&body.checkpoint;
-    return checkpoint&&checkpoint.version===KNOWLEDGE_RESUME_VERSION&&checkpoint.scope===scope
+    return checkpoint&&checkpoint.version===KNOWLEDGE_RESUME_VERSION
+      &&(checkpoint.scope===repoScope||String(checkpoint.scope||'').endsWith('|'+repoScope))
       &&Array.isArray(checkpoint.sections)&&checkpoint.sections.length&&Array.isArray(checkpoint.entries)
       &&typeof checkpoint.commit==='string'&&checkpoint.areas&&typeof checkpoint.areas==='object'?checkpoint:null;
-  }).catch(function(){return null;});
+  });
 }
 
 function saveKnowledgeResume(projectId,payload){
@@ -10815,6 +10819,7 @@ function generateAiKnowledgeForProject(projectId){
   var snapshot;
   var sourceCommit='';
   var actualModel='';
+  var usedModels={};
   var existingKnowledge='';
   var existingPath=aiState.filePath;
   var repoFiles=[];
@@ -10831,17 +10836,19 @@ function generateAiKnowledgeForProject(projectId){
     checkKnowledgeAbort(run);
     existingKnowledge=markdown;
     if(existingPath)updateKnowledgeProgress(projectId,'Vorhandenes Projektwissen geladen und wird erhalten.');
+    var repoScope=project.github.url.toLowerCase();
     var cacheModels=provider==='ollama'?Promise.resolve([model]):window.LocalOllama.resolveModels(provider);
     return cacheModels.then(function(models){
       checkKnowledgeAbort(run);
-      scope=provider+'|'+JSON.stringify(models)+'|'+project.github.url.toLowerCase();
-      return loadKnowledgeResume(projectId,scope);
+      scope=provider+'|'+JSON.stringify(models)+'|'+repoScope;
+      return loadKnowledgeResume(projectId,repoScope);
     });
   }).then(function(saved){
     checkKnowledgeAbort(run);
     setKnowledgeRunStep(projectId,'prepare','done',existingPath?'Vorhandenes Wissen geladen':'Neue Wissensdatei');
     if(saved){
       checkpoint=saved;
+      scope=saved.scope;
       resumedRun=true;
       sourceCommit=saved.commit;
       repoFiles=(Array.isArray(saved.repoFiles)?saved.repoFiles:[]).map(function(path){return {path:String(path)};});
@@ -10912,11 +10919,9 @@ function generateAiKnowledgeForProject(projectId){
     }
     var splitKeys={};
     (Array.isArray(checkpoint.splits)?checkpoint.splits:[]).forEach(function(key){splitKeys[key]=true;});
-    var resumeSaved=resumedRun?Promise.resolve(true)
-      :saveKnowledgeResume(projectId,{checkpoint:checkpoint}).then(function(){return true;},function(error){
-        updateKnowledgeProgress(projectId,'Zwischenstand für eine spätere Fortsetzung konnte nicht gespeichert werden: '+(error&&error.message||error));
-        return false;
-      });
+    var resumeSaved=(resumedRun?Promise.resolve():saveKnowledgeResume(projectId,{checkpoint:checkpoint})).then(function(){
+      run.checkpointSaved=true;
+    });
     run.total=sections.length;
     setKnowledgeRunStep(projectId,'ai','active',sections.length+' Abschnitte');
     updateKnowledgeProgress(projectId,sections.length+' kleine Chunks vorbereitet; '+tree.entries.length+' Repository-Eintraege; '
@@ -10927,6 +10932,19 @@ function generateAiKnowledgeForProject(projectId){
     var cache;
     var usedCache={};
     var reused=0,generated=0;
+    var previewLimit=64*1024;
+    var previewBase='',previewLabel='';
+    function previewPart(section,text,commit){
+      var heading=section.label===previewLabel?'':'## '+section.label+'\n\n';
+      var tail=knowledgeLiveTail(previewBase+(previewBase?'\n\n':'')+heading
+        +(section.area?demoteKnowledgeAreaHeadings(text):text),previewLimit);
+      run.previewTruncated=run.previewTruncated||tail.truncated;
+      if(commit){
+        previewBase=tail.text;
+        previewLabel=section.label;
+      }
+      return tail.text;
+    }
     function formattedParts(pending){
       var label='';
       return (pending?parts.concat([pending]):parts).map(function(part){
@@ -10943,11 +10961,11 @@ function generateAiKnowledgeForProject(projectId){
         if(cached&&cached.text){
           usedCache[cacheKey]=cached;
           reused++;
-          actualModel=cached.model||actualModel;
+          if(cached.model){usedModels[cached.model]=true;if(!actualModel)actualModel=cached.model;}
           parts.push({label:section.label,text:cached.text,area:section.area});
           if(section.area)completeKnowledgeAreaChunk(run,section,cached.text,true);
           run.completed++;
-          updateKnowledgeProgress(projectId,'Abschnitt '+run.completed+' von '+run.total+' aus dem Server-Zwischenstand uebernommen.',formattedParts());
+          updateKnowledgeProgress(projectId,'Abschnitt '+run.completed+' von '+run.total+' aus dem Server-Zwischenstand uebernommen.',previewPart(section,cached.text,true));
           return Promise.resolve();
         }
         var inputBound=knowledgeBytes(prompt);
@@ -10966,21 +10984,23 @@ function generateAiKnowledgeForProject(projectId){
           model:model,analysisOnly:true,knowledgePrompt:prompt,
           promptConfig:{temperature:0.2,maxTokens:4096,contextTokens:8192}
         },{provider:provider,signal:run.controller.signal,onProgress:function(text){
-          if(!run.controller.signal.aborted)updateKnowledgeProgress(projectId,null,formattedParts(text?{label:section.label,text:text,area:section.area}:null));
+          if(!run.controller.signal.aborted)updateKnowledgeProgress(projectId,null,text?previewPart(section,text,false):previewBase);
         }}).then(function(result){
           checkKnowledgeAbort(run);
           var text=String(result.markdown||'').trim();
           if(!text)throw new Error('Die KI hat einen leeren Abschnitt geliefert: '+section.label);
           actualModel=result.model||actualModel;
+          if(actualModel)usedModels[actualModel]=true;
           usedCache[cacheKey]={text:text,model:actualModel};
           parts.push({label:section.label,text:text,area:section.area});
           if(section.area)completeKnowledgeAreaChunk(run,section,text,false);
           run.completed++;
           generated++;
-          updateKnowledgeProgress(projectId,'Abschnitt '+run.completed+' von '+run.total+' fertig · Modell: '+actualModel,formattedParts());
-          return saveKnowledgeCacheItem(projectId,cache,cacheKey,usedCache[cacheKey]);
+          return saveKnowledgeCacheItem(projectId,cache,cacheKey,usedCache[cacheKey]).then(function(){
+            updateKnowledgeProgress(projectId,'Abschnitt '+run.completed+' von '+run.total+' fertig · Modell: '+actualModel,previewPart(section,text,true));
+          });
         }).catch(function(error){
-          updateKnowledgeProgress(projectId,null,formattedParts());
+          updateKnowledgeProgress(projectId,null,previewBase);
           checkKnowledgeAbort(run);
           var canSplit=error.code==='AI_OUTPUT_TRUNCATED'||error.code==='AI_CONTEXT_LIMIT'
             ||/abgeschnitten|context.{0,30}(?:length|window|limit)|maximum context|prompt.{0,20}too long/i.test(error.message||'');
@@ -10988,11 +11008,10 @@ function generateAiKnowledgeForProject(projectId){
           var halves=splitKnowledgeSection(section);
           if(!halves)throw error;
           splitKeys[cacheKey]=true;
-          resumeSaved.then(function(ok){
-            if(ok)saveKnowledgeResume(projectId,{split:cacheKey}).catch(function(){});
+          return saveKnowledgeResume(projectId,{split:cacheKey}).then(function(){
+            updateKnowledgeProgress(projectId,'Antwort-/Kontextlimit: Chunk wird halbiert und erneut verarbeitet (Tiefe '+(section.depth+1)+').');
+            return processSplit(section,halves);
           });
-          updateKnowledgeProgress(projectId,'Antwort-/Kontextlimit: Chunk wird halbiert und erneut verarbeitet (Tiefe '+(section.depth+1)+').');
-          return processSplit(section,halves);
         });
     }
     function splitKnowledgeSection(section){
@@ -11014,7 +11033,7 @@ function generateAiKnowledgeForProject(projectId){
         return processSection(Object.assign({},section,{data:halves[1],depth:section.depth+1}));
       });
     }
-    return loadKnowledgeCache(projectId,scope).then(function(loaded){
+    return resumeSaved.then(function(){return loadKnowledgeCache(projectId,scope);}).then(function(loaded){
       cache=loaded;
       var resumed=Object.keys(cache.items).length;
       if(resumed)updateKnowledgeProgress(projectId,'Gespeicherter Zwischenstand auf dem Server gefunden: '+resumed+' Abschnitte werden wiederverwendet.');
@@ -11032,7 +11051,8 @@ function generateAiKnowledgeForProject(projectId){
       updateKnowledgeProgress(projectId,'Wissensdatei wird gespeichert');
       var markdown='# Projektwissen: '+getProjectTitle(project)+'\n\n'
         +'- Repository: '+project.github.url+'\n- Branch: '+tree.branch+'\n- Commit: '+tree.commit
-        +'\n- Generiert: '+new Date().toISOString()+'\n- Anbieter: '+provider+'\n- Modell: '+actualModel
+        +'\n- Generiert: '+new Date().toISOString()+'\n- Zuletzt gewählter Anbieter: '+provider
+        +'\n- Verwendete Modelle: '+Object.keys(usedModels).join(', ')
         +'\n\n> Grundlage: Dashboard-Projektkontext und GitHub-Dateibaum'+(repoFiles.length?' sowie '+repoFiles.length+' Wissens- und Konfigurationsdateien ('
           +repoFiles.map(function(file){return file.path;}).join(', ')+'). Andere ':'. ')
           +'Dateiinhalte, Abhaengigkeiten und Implementierungsdetails wurden nicht gelesen; Aussagen dazu sind zu verifizieren.\n\n'
@@ -11050,7 +11070,9 @@ function generateAiKnowledgeForProject(projectId){
           return compactKnowledgeCache(projectId,cache,usedCache).catch(function(error){
             notify('Projektwissen gespeichert, aber der KI-Zwischenstand konnte nicht aktualisiert werden: '+(error.message||String(error)),'error');
           }).then(function(){
-            return resumeSaved.then(function(){return saveKnowledgeResume(projectId,{clear:true});}).catch(function(){});
+            return saveKnowledgeResume(projectId,{clear:true}).catch(function(error){
+              notify('Projektwissen gespeichert, aber der Fortsetzungsstand konnte nicht entfernt werden: '+(error.message||String(error)),'error');
+            });
           }).then(function(){
             return Object.assign(saved,{model:actualModel,generatedAt:new Date().toISOString(),markdown:markdown});
           });
@@ -11060,7 +11082,10 @@ function generateAiKnowledgeForProject(projectId){
     run.saved=true;
     setKnowledgeRunStep(projectId,'save','done',formatBytes(Number(body.bytes)||knowledgeBytes(body.markdown||'')));
     setKnowledgeRunStep(projectId,'scan','active');
-    updateKnowledgeProgress(projectId,'Wissensdatei erfolgreich gespeichert.',body.markdown);
+    run.savedMarkdown=body.markdown;
+    var savedPreview=knowledgeLiveTail(body.markdown,64*1024);
+    run.previewTruncated=savedPreview.truncated;
+    updateKnowledgeProgress(projectId,'Wissensdatei erfolgreich gespeichert.',savedPreview.text);
     var freshProject=window.DataLayer.getProjectById(projectId);
     var freshAiState=freshProject?ensureProjectAiKnowledge(freshProject):null;
     if(freshAiState){
@@ -11113,7 +11138,7 @@ function generateAiKnowledgeForProject(projectId){
         setKnowledgeAreaProgress(run,id,{status:err.name==='AbortError'?'paused':'error'});
     });
     updateKnowledgeProgress(projectId,(err.name==='AbortError'?'Pausiert: ':'Fehler: ')+(err.message||String(err))
-      +(checkpoint?' · „Fortsetzen“ setzt beim unterbrochenen Abschnitt fort, ohne Dateibaum und Commits erneut zu laden.':' · Bereits gespeicherte Abschnitte koennen bei einem erneuten Start wiederverwendet werden.'));
+      +(run.checkpointSaved?' · „Fortsetzen“ setzt beim unterbrochenen Abschnitt fort, ohne Dateibaum und Commits erneut zu laden.':' · Die Vorbereitung wird bei einem erneuten Start wiederholt.'));
     clearInterval(timer);
     publishKnowledgeRun(projectId,run,true);
     delete KNOWLEDGE_RUNS[projectId];

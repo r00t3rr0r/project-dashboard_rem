@@ -5,6 +5,7 @@ const vm = require('node:vm');
 const {test} = require('node:test');
 
 function harness(provider, tree) {
+  let selectedProvider=provider;
   const project = {id:'p1', name:'Demo', github:{url:'https://github.com/acme/demo'}};
   const saved = [];
   const drafts = [];
@@ -35,7 +36,7 @@ function harness(provider, tree) {
       generateId:()=> 'document-1'},
     confirm:()=>true,
     LocalOllama:{
-      getProvider:()=>provider,
+      getProvider:()=>selectedProvider,
       resolveModels:async()=>[provider+'-model'],
       generate:async(path, payload, options)=>{
         requests.push({path,payload,options});
@@ -137,6 +138,7 @@ function harness(provider, tree) {
   vm.runInNewContext(source,sandbox);
   return {window,project,saved,drafts,documentHistory,requests,githubRequests,elements,dialogs,notifications,runStatuses,resumeRequests,
     getResume:()=>storedResume,
+    setResume:value=>{storedResume=value;},setProvider:value=>{selectedProvider=value;},
     setKnowledge:value=>{storedKnowledge=value;},tick:()=>interval(),advance:ms=>{timeOffset+=ms;}};
 }
 
@@ -791,6 +793,120 @@ test('Fortsetzen nach einer Pause lädt weder Dateibaum noch Commits erneut und 
   assert.match(done.markdown,/src\/file100\.js/);
   assert.equal(h.getResume(),null);
   assert.equal(h.project.aiKnowledge.lastStatus,'ready');
+});
+
+for(const nextProvider of ['claude','openai','ollama-tailscale','ollama-tailscale-2']){
+  test('Fortsetzen mit '+nextProvider+' übernimmt serverseitige Abschnitte des vorherigen Modells',async()=>{
+    const tree={tree:Array.from({length:80},(_,i)=>({path:'src/file'+i+'.js',type:'blob'})),truncated:false};
+    const h=harness('ollama',tree);
+    let calls=0;
+    h.window.LocalOllama.generate=async(path,payload,options)=>{
+      if(++calls===3){
+        h.dialogs[0].querySelector('[data-run-stop]').listeners.click();
+        throw Object.assign(new Error('Abbruch'),{name:'AbortError'});
+      }
+      h.requests.push({path,payload,options});
+      return {markdown:'Fakt '+calls,model:options.provider+'-model'};
+    };
+    await assert.rejects(h.window.ProjectsModule.generateAiKnowledgeForProject('p1'),/abgebrochen/);
+    const checkpoint=h.getResume();
+    const first=h.requests.map(request=>request.payload.knowledgePrompt);
+    h.setProvider(nextProvider);
+    h.window.testOverrides.githubFetch=async()=>{throw new Error('GitHub darf nicht erneut abgefragt werden');};
+    h.window.testOverrides.fetchGitHubJson=async()=>{throw new Error('Dateibaum darf nicht erneut geladen werden');};
+    const result=await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+    assert.equal(h.requests.length-2,checkpoint.sections.length-2);
+    assert(h.requests.slice(2).every(request=>request.options.provider===nextProvider&&!first.includes(request.payload.knowledgePrompt)));
+    assert.match(result.markdown,/Fakt 1/);
+    assert.match(result.markdown,new RegExp('Verwendete Modelle: .*ollama-model.*'+nextProvider+'-model'));
+  });
+}
+
+test('ein zweiter Browser setzt einen auf dem Server gespeicherten Lauf fort',async()=>{
+  const tree={tree:Array.from({length:80},(_,i)=>({path:'src/device'+i+'.js',type:'blob'})),truncated:false};
+  const tablet=harness('ollama',tree);
+  const generate=tablet.window.LocalOllama.generate;
+  let calls=0;
+  tablet.window.LocalOllama.generate=async(...args)=>{
+    if(++calls===3){
+      tablet.dialogs[0].querySelector('[data-run-stop]').listeners.click();
+      throw Object.assign(new Error('Abbruch'),{name:'AbortError'});
+    }
+    return generate(...args);
+  };
+  await assert.rejects(tablet.window.ProjectsModule.generateAiKnowledgeForProject('p1'),/abgebrochen/);
+  const checkpoint=tablet.getResume();
+  const desktop=harness('openai',tree);
+  desktop.setResume(JSON.parse(JSON.stringify(checkpoint)));
+  for(const draft of tablet.drafts)await desktop.window.testOverrides.postBackendJson('/api/project-knowledge/draft',draft);
+  desktop.window.testOverrides.fetchGitHubJson=async()=>{throw new Error('Dateibaum darf nicht erneut geladen werden');};
+  await desktop.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  assert.equal(desktop.requests.length,checkpoint.sections.length-2);
+  assert.match(desktop.saved[0].payload.markdown,/Dokumentierter Abschnitt 1/);
+  assert.equal(desktop.getResume(),null);
+});
+
+test('vorhandene Zwischenstände mit altem Modell-Scope bleiben beim Anbieterwechsel nutzbar',async()=>{
+  const h=harness('ollama',{tree:Array.from({length:30},(_,i)=>({path:'src/f'+i,type:'blob'}))});
+  let calls=0;
+  const generate=h.window.LocalOllama.generate;
+  h.window.LocalOllama.generate=async(...args)=>{
+    if(++calls===2)throw new Error('Pause');
+    return generate(...args);
+  };
+  await assert.rejects(h.window.ProjectsModule.generateAiKnowledgeForProject('p1'),/Pause/);
+  const checkpoint=h.getResume();
+  const oldScope='ollama|["old-model"]|https://github.com/acme/demo';
+  const oldItems=Object.assign({},...h.drafts.map(draft=>draft.items));
+  await h.window.testOverrides.postBackendJson('/api/project-knowledge/draft',{projectId:'p1',scope:oldScope,items:oldItems});
+  checkpoint.scope=oldScope;
+  h.setResume(checkpoint);
+  h.setProvider('claude');
+  h.window.testOverrides.fetchGitHubJson=async()=>{throw new Error('Dateibaum darf nicht erneut geladen werden');};
+  await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  assert.equal(h.requests.length,checkpoint.sections.length);
+});
+
+test('lange Erzeugung begrenzt Vorschau und KI-Kontext, erhält aber alle Abschnitte',async()=>{
+  const h=harness('ollama',{tree:Array.from({length:180},(_,i)=>({path:'src/file'+i+'.js',type:'blob'}))});
+  let count=0,maxPreview=0;
+  h.window.LocalOllama.generate=async(path,payload,options)=>{
+    assert(Buffer.byteLength(payload.knowledgePrompt)+4096+1024<=8192);
+    maxPreview=Math.max(maxPreview,Buffer.byteLength(h.elements['knowledge-preview-p1'].textContent));
+    options.onProgress('Live '+('ä'.repeat(5000)));
+    maxPreview=Math.max(maxPreview,Buffer.byteLength(h.elements['knowledge-preview-p1'].textContent));
+    return {markdown:'Fakt '+(++count)+' '+('ä'.repeat(5000)),model:'m'};
+  };
+  const result=await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  assert(count>10);
+  assert(maxPreview<=64*1024);
+  assert(Buffer.byteLength(h.dialogs[0].querySelector('[data-run-preview]').textContent)<=64*1024);
+  assert.match(result.markdown,/Fakt 1 /);
+  assert.match(result.markdown,new RegExp('Fakt '+count+' '));
+});
+
+test('Speicherfehler des Zwischenstands stoppt den Lauf sichtbar vor weiteren KI-Aufrufen',async()=>{
+  const h=harness('ollama',{tree:[]});
+  const post=h.window.testOverrides.postBackendJson;
+  h.window.testOverrides.postBackendJson=async(url,payload)=>{
+    if(url==='/api/project-knowledge/draft')throw new Error('Zwischenstand nicht speicherbar');
+    return post(url,payload);
+  };
+  await assert.rejects(h.window.ProjectsModule.generateAiKnowledgeForProject('p1'),/Zwischenstand nicht speicherbar/);
+  assert.equal(h.requests.length,1);
+  assert.equal(h.saved.length,0);
+});
+
+test('nicht speicherbare Eingaben verhindern KI-Aufrufe und eine falsche Fortsetzungsmeldung',async()=>{
+  const h=harness('ollama',{tree:[]});
+  const post=h.window.testOverrides.postBackendJson;
+  h.window.testOverrides.postBackendJson=async(url,payload)=>{
+    if(url==='/api/project-knowledge/resume'&&payload.checkpoint)throw new Error('Datenträger voll');
+    return post(url,payload);
+  };
+  await assert.rejects(h.window.ProjectsModule.generateAiKnowledgeForProject('p1'),/Datenträger voll/);
+  assert.equal(h.requests.length,0);
+  assert.match(h.dialogs[0].querySelector('[data-run-log]').textContent,/Vorbereitung wird bei einem erneuten Start wiederholt/);
 });
 
 test('ein vor der Pause zu großer Abschnitt wird beim Fortsetzen direkt geteilt',async()=>{

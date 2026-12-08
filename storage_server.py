@@ -1414,15 +1414,55 @@ class StorageHandler(BaseHTTPRequestHandler):
         if not project_id:
             self._send_json({'error': 'projectId is required.'}, status=400)
             return
-        draft = {'scope': scope, 'items': {}}
         try:
-            with open(self._knowledge_draft_path(project_id), 'r', encoding='utf-8') as handle:
-                stored = json.load(handle)
-            if isinstance(stored, dict) and stored.get('scope') == scope and isinstance(stored.get('items'), dict):
-                draft = stored
-        except (OSError, ValueError):
-            pass
-        self._send_json({'ok': True, 'scope': draft['scope'], 'items': draft['items']})
+            with STORAGE_LOCK:
+                conn = self._open_knowledge_draft(project_id)
+                try:
+                    stored_scope = conn.execute('SELECT scope FROM meta WHERE id=1').fetchone()[0]
+                    rows = conn.execute('SELECT key, text, model FROM items').fetchall() if stored_scope == scope else []
+                finally:
+                    conn.close()
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            self._send_json({'error': 'Zwischenstand konnte nicht gelesen werden: ' + str(exc)}, status=500)
+            return
+        self._send_json({'ok': True, 'scope': scope,
+                         'items': {key: {'text': text, 'model': model} for key, text, model in rows}})
+
+    def _open_knowledge_draft(self, project_id):
+        path = self._knowledge_draft_path(project_id)
+        conn = open_db_connection(path + '.sqlite')
+        try:
+            with conn:
+                conn.execute('CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY, scope TEXT NOT NULL, bytes INTEGER NOT NULL, count INTEGER NOT NULL)')
+                conn.execute('CREATE TABLE IF NOT EXISTS items (key TEXT PRIMARY KEY, text TEXT NOT NULL, model TEXT NOT NULL, bytes INTEGER NOT NULL)')
+                if conn.execute('SELECT 1 FROM meta WHERE id=1').fetchone() is None:
+                    stored = {}
+                    try:
+                        with open(path, 'r', encoding='utf-8') as handle:
+                            stored = json.load(handle)
+                    except FileNotFoundError:
+                        pass
+                    scope = stored.get('scope', '') if isinstance(stored, dict) else ''
+                    items = stored.get('items', {}) if isinstance(stored, dict) else {}
+                    total = 0
+                    count = 0
+                    if isinstance(items, dict):
+                        for key, item in items.items():
+                            if isinstance(key, str) and isinstance(item, dict) and isinstance(item.get('text'), str) and item['text'].strip():
+                                model = str(item.get('model') or '')
+                                size = len(json.dumps({key: {'text': item['text'], 'model': model}}, ensure_ascii=False).encode('utf-8'))
+                                conn.execute('INSERT INTO items VALUES (?, ?, ?, ?)', (key, item['text'], model, size))
+                                total += size
+                                count += 1
+                    conn.execute('INSERT INTO meta VALUES (1, ?, ?, ?)', (str(scope), total, count))
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     def _handle_project_knowledge_draft_post(self):
         if not self._require_admin():
@@ -1435,42 +1475,39 @@ class StorageHandler(BaseHTTPRequestHandler):
         if not project_id:
             self._send_json({'error': 'projectId is required.'}, status=400)
             return
-        path = self._knowledge_draft_path(project_id)
         try:
             with STORAGE_LOCK:
-                if payload.get('clear'):
-                    try:
-                        os.remove(path)
-                    except FileNotFoundError:
-                        pass
-                    self._send_json({'ok': True, 'count': 0})
-                    return
                 scope = str(payload.get('scope') or '')
                 items = payload.get('items')
-                if not scope or not isinstance(items, dict):
+                if not payload.get('clear') and (not scope or not isinstance(items, dict)):
                     self._send_json({'error': 'scope and items are required.'}, status=400)
                     return
-                merged = {}
-                if payload.get('replace') is not True:
-                    try:
-                        with open(path, 'r', encoding='utf-8') as handle:
-                            stored = json.load(handle)
-                        if isinstance(stored, dict) and stored.get('scope') == scope and isinstance(stored.get('items'), dict):
-                            merged = stored['items']
-                    except (OSError, ValueError):
-                        pass
-                for key, item in items.items():
-                    if isinstance(key, str) and isinstance(item, dict) and isinstance(item.get('text'), str) and item['text'].strip():
-                        merged[key] = {'text': item['text'], 'model': str(item.get('model') or '')}
-                document = json.dumps({'scope': scope, 'updatedAt': utc_now_iso_z(), 'items': merged}, ensure_ascii=False)
-                if len(document.encode('utf-8')) > 20 * 1024 * 1024:
-                    self._send_json({'error': 'Zwischenstand ist groesser als 20 MB.'}, status=400)
-                    return
-                _atomic_write_text(path, document)
-        except OSError as exc:
+                conn = self._open_knowledge_draft(project_id)
+                try:
+                    with conn:
+                        old_scope, total, count = conn.execute('SELECT scope, bytes, count FROM meta WHERE id=1').fetchone()
+                        if payload.get('clear') or payload.get('replace') is True or old_scope != scope:
+                            conn.execute('DELETE FROM items')
+                            total = 0
+                            count = 0
+                        for key, item in ({} if payload.get('clear') else items).items():
+                            if isinstance(key, str) and isinstance(item, dict) and isinstance(item.get('text'), str) and item['text'].strip():
+                                model = str(item.get('model') or '')
+                                size = len(json.dumps({key: {'text': item['text'], 'model': model}}, ensure_ascii=False).encode('utf-8'))
+                                previous = conn.execute('SELECT bytes FROM items WHERE key=?', (key,)).fetchone()
+                                total += size - (previous[0] if previous else 0)
+                                if not previous:
+                                    count += 1
+                                if total > 20 * 1024 * 1024:
+                                    raise ValueError('Zwischenstand ist groesser als 20 MB.')
+                                conn.execute('INSERT OR REPLACE INTO items VALUES (?, ?, ?, ?)', (key, item['text'], model, size))
+                        conn.execute('UPDATE meta SET scope=?, bytes=?, count=? WHERE id=1', (scope, total, count))
+                finally:
+                    conn.close()
+        except (OSError, sqlite3.Error, ValueError) as exc:
             self._send_json({'error': 'Zwischenstand konnte nicht gespeichert werden: ' + str(exc)}, status=500)
             return
-        self._send_json({'ok': True, 'count': len(merged)})
+        self._send_json({'ok': True, 'count': count})
 
     def _handle_knowledge_run_status(self):
         if not self._require_admin():
