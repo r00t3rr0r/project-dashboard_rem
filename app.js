@@ -176,6 +176,26 @@
     });
   }
 
+  function setupKIEntwicklungToggle() {
+    var kIEntwicklungBtn = document.getElementById('ki-development-btn');
+    if (!kIEntwicklungBtn) return;
+
+    // Prüfen ob Admin-Authentifizierung aktiv ist
+    var isAdmin = window.AuthManager && typeof window.AuthManager.isAuthenticating === 'function';
+    var isAuthenticating = isAdmin ? window.AuthManager.isAuthenticating() : false;
+
+    // Toggle nur für Admins sichtbar und aktiv, wenn sie sich authentifizieren
+    if (isAuthenticating) {
+      kIEntwicklungBtn.disabled = false;
+      kIEntwicklungBtn.textContent = 'KI-Entwicklung freigeschaltet';
+      kIEntwicklungBtn.classList.add('active');
+    } else {
+      kIEntwicklungBtn.disabled = true;
+      kIEntwicklungBtn.textContent = 'KI-Entwicklung';
+      kIEntwicklungBtn.classList.remove('active');
+    }
+  }
+
   /* ============================================================
      EXPORT / IMPORT — JSON Daten exportieren/importieren
      ============================================================ */

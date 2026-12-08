@@ -434,6 +434,19 @@
     return 'guest';
   }
 
+  function isKIEntwicklungEnabled() {
+    var mode = getMode();
+    if (mode !== 'admin') return false;
+    var user = getCurrentUser();
+    if (!user) return false;
+    var employee = user;
+    // Prüfen, ob der Admin-Button aktiviert ist
+    if (typeof employee.kiDevelopmentEnabled !== 'boolean') {
+      return false;
+    }
+    return employee.kiDevelopmentEnabled;
+  }
+
   function getVisiblePages() {
     var mode = getMode();
     if (mode === 'setup' || mode === 'admin') return ALL_PAGES.slice();
@@ -445,6 +458,19 @@
       return mode === 'management' ? MANAGEMENT_PAGES.slice() : EMPLOYEE_DEFAULT_PAGES.slice();
     }
     return GUEST_PAGES.slice();
+  }
+
+  function isKIEntwicklungVisible() {
+    var mode = getMode();
+    if (mode !== 'admin') return false;
+    var user = getCurrentUser();
+    if (!user) return false;
+    var employee = user;
+    // Prüfen, ob der Admin-Button aktiviert ist
+    if (typeof employee.kiDevelopmentEnabled !== 'boolean') {
+      return false;
+    }
+    return employee.kiDevelopmentEnabled;
   }
 
   function getFallbackPage() {
