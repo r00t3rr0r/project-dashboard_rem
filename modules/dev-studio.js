@@ -3804,7 +3804,7 @@ function completenessHtml(result){
   if(!complete)return '';
   var lost=complete.missing.length+complete.fewer.length;
   return '<p class="'+(lost?'ds-error':'ds-testdata')+'">'+icon(lost?'error':'verified')+'<span>'
-    +(lost?'Vollständige Datenbank nicht erhalten: '+esc(complete.missing.map(function(name){return name+' fehlt';}).concat(complete.fewer.map(function(name){return name+' hat weniger Zeilen';})).join(', '))+' – das Testdaten-Skript unter „Testzugänge & Testdaten“ sollte nur ergänzen.'
+    +(lost?'Vollständige Datenbank nicht erhalten: '+esc(complete.missing.map(function(name){return name+' fehlt';}).concat(complete.fewer.map(function(name){return name+' hat weniger Zeilen';})).join(', '))+' – das Testdaten-Skript unter „Testzugänge & Vorbereitung“ sollte nur ergänzen.'
       :'Vollständige Datenbank übernommen: '+complete.tables+' Tabellen, '+Number(complete.rows).toLocaleString('de-DE')+' Zeilen'
         +(complete.changed.length?' · ergänzt/geändert: '+esc(complete.changed.map(function(name){
           var count=complete.changedRows&&complete.changedRows[name];
@@ -3812,6 +3812,8 @@ function completenessHtml(result){
         }).join(', ')):' · unverändert'))
     +'</span></p>';
 }
+
+var TESTDATA_KIND_COLORS={sqlite:'cyan',sql:'blue',json:'yellow',csv:'green',script:'purple'};
 
 function renderTestDataCard(session,caps){
   if(caps.runtimeEnabled===false)return '';
@@ -3824,40 +3826,31 @@ function renderTestDataCard(session,caps){
   var targets=(data.targets||[]).slice();
   if(config.target&&targets.indexOf(config.target)===-1)targets.unshift(config.target);
   var chip=config.engine==='command'?['idle','Import-Befehl']:schema.exists?['ok',schema.tables.length+' Tabellen · '+rows.toLocaleString('de-DE')+' Zeilen']:['idle','noch leer'];
-  return '<section class="ds-card ds-testdb"><h4>'+icon('database')+'Testdatenbank <span class="ds-round-state is-'+chip[0]+'">'+esc(chip[1])+'</span>'
-    +'<span class="ds-card-actions"><button type="button" class="btn btn-secondary" data-ds-action="testdata-refresh"'+(state.loading?' disabled':'')+'>'+icon('refresh')+'Aktualisieren</button>'
-    +(schema.exists?'<a class="btn btn-secondary" href="/api/dev/testdata/export?sessionId='+encodeURIComponent(session.id)+'" download>'+icon('download')+'Exportieren</a>':'')
-    +'<button type="button" class="btn btn-primary" data-ds-action="testdata-import"'+(locked||!data.datasets.length?' disabled':'')+' title="Testdaten jetzt in die Prüfinstanz einspielen (startet den Prüfserver neu)">'+icon('upload')+'Jetzt einspielen</button></span></h4>'
-    +'<p class="ds-hint">Testdaten für die mit dem Prüfserver verbundene Datenbank – hochladen oder von der KI erzeugen lassen. Eine vollständige Datenbank wird komplett übernommen (Seeds der Vorbereitung entfallen), danach werden Test-Logins und alle übrigen Datensätze ergänzt. Die Testdatenbank wird nie committet.</p>'
-    +(state.error?'<p class="ds-error">'+icon('error')+esc(state.error)+'</p>':'')
-    +(state.busy?'<p class="ds-kp-state">'+icon('progress_activity','ds-spin')+esc(state.busy)+'</p>':'')
-    +connectionHtml(session,data)
-    +completenessHtml(rt.testdata)
-    +(rt.testdata&&rt.testdata.counts&&Object.keys(rt.testdata.counts).length?'<p class="ds-testdata">'+icon('task_alt')+'<span>Zuletzt eingespielt: '+esc(Object.keys(rt.testdata.counts).map(function(name){return name+' ('+rt.testdata.counts[name]+')';}).join(', '))+'</span></p>':'')
-    +'<div class="ds-field-row ds-testdb-target"><label class="ds-field"><span>Datenbank</span><select data-ds-field="testdata-engine"'+locked+'>'
+  var counts=rt.testdata&&rt.testdata.counts&&Object.keys(rt.testdata.counts).length?'<p class="ds-testdata">'+icon('task_alt')+'<span>Zuletzt eingespielt: '+esc(Object.keys(rt.testdata.counts).map(function(name){return name+' ('+rt.testdata.counts[name]+')';}).join(', '))+'</span></p>':'';
+  var target='<div class="ds-field-row ds-testdb-target"><label class="ds-field"><span>Datenbanksystem</span><select data-ds-field="testdata-engine"'+locked+'>'
     +'<option value="sqlite"'+(config.engine!=='command'?' selected':'')+'>SQLite-Datei im Projekt</option><option value="command"'+(config.engine==='command'?' selected':'')+'>Andere Datenbank (Import-Befehl)</option></select></label>'
     +(config.engine==='command'
       ?'<label class="ds-field"><span>Import-Befehl je Datei ($TESTDATA_FILE, $TESTDATA_KIND, $TESTDATA_TABLE)</span><input type="text" class="ds-mono" data-ds-field="testdata-command" value="'+esc(config.command)+'" placeholder="psql &quot;$DATABASE_URL&quot; -f &quot;$TESTDATA_FILE&quot;"'+locked+'></label>'
       :'<label class="ds-field"><span>Pfad der Testdatenbank</span><input type="text" class="ds-mono" list="ds-testdb-targets" data-ds-field="testdata-target" value="'+esc(config.target)+'" placeholder="z. B. data/app.sqlite"'+locked+'>'
-        +'<datalist id="ds-testdb-targets">'+targets.map(function(target){return '<option value="'+esc(target)+'">';}).join('')+'</datalist></label>')
-    +'</div>'
-    +'<div class="ds-testdb-add">'
+        +'<datalist id="ds-testdb-targets">'+targets.map(function(item){return '<option value="'+esc(item)+'">';}).join('')+'</datalist></label>')
+    +'</div>';
+  var add='<div class="ds-testdb-add">'
     +'<div class="ds-dropzone" data-ds-drop="testdata"><span class="ds-dropzone-head">'+icon('upload_file')+'<strong>Datei hochladen</strong></span>'
-    +'<small>SQLite (.sqlite/.db), SQL-Dump, JSON {"tabelle":[…]} oder CSV – hierher ziehen oder auswählen (max. 50 MB)</small>'
+    +'<small>SQLite, SQL-Dump, JSON oder CSV (max. 50 MB) – hierher ziehen oder auswählen</small>'
     +'<span class="ds-dropzone-row"><label class="btn btn-secondary ds-file-btn">'+icon('folder_open')+'Datei wählen<input type="file" data-ds-file="testdata" accept=".sqlite,.sqlite3,.db,.db3,.sql,.json,.csv" hidden'+locked+'></label>'
-    +'<select data-ds-field="testdata-mode" title="Für SQLite-Dateien, SQL-Dumps und JSON"'+locked+'><option value="replace"'+(state.mode==='replace'?' selected':'')+'>Vollständige Datenbank übernehmen</option><option value="merge"'+(state.mode==='merge'?' selected':'')+'>Nur ergänzen (zusammenführen)</option></select></span>'
-    +'<small>'+(state.mode==='replace'?'Die komplette Datenbank (alle Tabellen, Daten, Indizes) wird übernommen; Seeds der Vorbereitung entfallen, nur Test-Logins werden ergänzt. Aus JSON wird dabei eine vollständige Datenbank erstellt.':'Tabellen und Zeilen werden in die bestehende Testdatenbank eingefügt bzw. ersetzt.')+'</small></div>'
+    +'<select data-ds-field="testdata-mode" title="Für SQLite-Dateien, SQL-Dumps und JSON"'+locked+'><option value="replace"'+(state.mode==='replace'?' selected':'')+'>Als vollständige Datenbank</option><option value="merge"'+(state.mode==='merge'?' selected':'')+'>Nur ergänzen</option></select></span>'
+    +'<small>'+(state.mode==='replace'?'Ersetzt die ganze Testdatenbank (Seeds entfallen, Test-Logins werden ergänzt). Aus JSON entsteht eine vollständige Datenbank.':'Fügt Tabellen und Zeilen zur bestehenden Testdatenbank hinzu bzw. ersetzt gleiche Einträge.')+'</small></div>'
     +'<div class="ds-testdb-ai"><span class="ds-dropzone-head">'+icon('auto_awesome')+'<strong>Mit KI erzeugen</strong></span>'
-    +'<textarea rows="3" data-ds-field="testdata-prompt" placeholder="z. B. 30 Projekte in allen Status mit je 10–40 Aufgaben, 8 Mitarbeiter mit Auslastung, Sprints der letzten 3 Monate"'+locked+'>'+esc(state.prompt)+'</textarea>'
+    +'<textarea rows="2" data-ds-field="testdata-prompt" placeholder="z. B. 30 Projekte in allen Status mit je 10–40 Aufgaben, 8 Mitarbeiter, Sprints der letzten 3 Monate"'+locked+'>'+esc(state.prompt)+'</textarea>'
     +'<span class="ds-dropzone-row"><select data-ds-field="testdata-size" title="'+esc(TESTDATA_SIZES[state.size][1])+'"'+locked+'>'+Object.keys(TESTDATA_SIZES).map(function(key){return '<option value="'+key+'" title="'+esc(TESTDATA_SIZES[key][1])+'"'+(state.size===key?' selected':'')+'>Umfang: '+TESTDATA_SIZES[key][0]+'</option>';}).join('')+'</select>'
     +'<button type="button" class="btn btn-primary" data-ds-action="testdata-generate"'+locked+'>'+icon('auto_awesome')+'Generator erstellen</button></span>'
-    +'<small>Die KI liest Schema, Beispielzeilen und Datenmodell-Code, schreibt einen Generator und erprobt ihn auf einer Kopie, bis er fehlerfrei läuft.</small></div>'
-    +'</div>'
-    +(data.datasets.length?'<ol class="ds-testdb-list">'+data.datasets.map(function(item,index){
+    +'<small>Schreibt ein Skript passend zu Schema und Code und erprobt es auf einer Kopie, bis es fehlerfrei läuft.</small></div>'
+    +'</div>';
+  var list=data.datasets.length?'<ol class="ds-testdb-list">'+data.datasets.map(function(item,index){
       var meta=TESTDATA_KINDS[item.kind]||['description',item.kind];
-      var order=(item.kind==='sqlite'||item.kind==='sql')&&item.mode==='replace'?'Basis – Seeds entfallen':'Schritt '+(index+1);
-      return '<li><span class="ds-testdb-kind">'+icon(meta[0])+'</span><span class="ds-testdb-main"><strong>'+esc(item.name)+'</strong>'
-        +'<small>'+esc(meta[1])+(item.kind==='sqlite'||item.kind==='sql'?' · '+(item.mode==='replace'?'vollständige Datenbank':'wird zusammengeführt'):'')+(item.table?' → Tabelle '+esc(item.table):'')+' · '+formatBytes(item.size)+' · '+esc(order)+'</small>'
+      var base=(item.kind==='sqlite'||item.kind==='sql')&&item.mode==='replace';
+      return '<li style="--kind:'+LEGEND_COLORS[TESTDATA_KIND_COLORS[item.kind]||'muted']+'"><span class="ds-testdb-kind">'+icon(meta[0])+'<b>'+(base?'Basis':index+1)+'</b></span><span class="ds-testdb-main"><strong>'+esc(item.name)+'</strong>'
+        +'<small><span class="ds-kind-tag">'+esc(meta[1])+'</span>'+(item.kind==='sqlite'||item.kind==='sql'?(item.mode==='replace'?'ersetzt die ganze Datenbank':'wird zusammengeführt'):'wird ergänzt')+(item.table?' → Tabelle '+esc(item.table):'')+' · '+formatBytes(item.size)+'</small>'
         +(item.description?'<small>'+esc(item.description)+'</small>':'')
         +conversionHtml(item.report)
         +(state.view[item.id]!==undefined?'<pre class="ds-raw ds-testdb-view">'+esc(clip(state.view[item.id],40000))+'</pre>':'')+'</span>'
@@ -3865,12 +3858,24 @@ function renderTestDataCard(session,caps){
         +'<a class="ds-icon-btn" href="/api/dev/testdata/download?sessionId='+encodeURIComponent(session.id)+'&amp;id='+encodeURIComponent(item.id)+'" download title="Herunterladen" aria-label="Herunterladen">'+icon('download')+'</a>'
         +(item.kind!=='sqlite'?'<button type="button" class="ds-icon-btn" data-ds-action="testdata-view" data-id="'+esc(item.id)+'" title="Inhalt anzeigen" aria-label="Inhalt anzeigen">'+icon(state.view[item.id]!==undefined?'visibility_off':'visibility')+'</button>':'')
         +'<button type="button" class="ds-icon-btn" data-ds-action="testdata-remove" data-id="'+esc(item.id)+'" title="Entfernen" aria-label="Entfernen"'+locked+'>'+icon('delete')+'</button></span></li>';
-    }).join('')+'</ol>':'<p class="ds-empty-note">'+icon('info')+'Noch keine Testdaten – Datei hochladen oder Generator erstellen.</p>')
-    +(schema.exists&&schema.tables.length?'<details class="ds-diff-wrap" data-ds-keep="testdb-schema"><summary>'+icon('schema')+'Aktueller Inhalt der Testdatenbank ('+schema.tables.length+' Tabellen, '+formatBytes(schema.size||0)+(schema.checkedAt?', Stand '+esc(formatTime(schema.checkedAt)):'')+')</summary>'
-      +'<table class="ds-accounts ds-testdb-schema"><thead><tr><th>Tabelle</th><th>Zeilen</th><th>Spalten</th></tr></thead><tbody>'+schema.tables.map(function(table){
-        return '<tr><td><code>'+esc(table.name)+'</code></td><td>'+table.rows.toLocaleString('de-DE')+'</td><td><small>'+esc(table.columns.map(function(column){return column.name;}).join(', '))
-          +(table.foreignKeys.length?' · FK: '+table.foreignKeys.map(function(key){return key.column+'→'+key.table;}).join(', '):'')+'</small></td></tr>';
-      }).join('')+'</tbody></table></details>':'')
+    }).join('')+'</ol>':'<p class="ds-empty-note">'+icon('info')+'Noch keine Testdaten – oben eine Datei hochladen oder einen Generator erstellen.</p>';
+  var content=schema.exists&&schema.tables.length?'<details class="ds-acc-more" data-ds-keep="testdb-schema"><summary>'+icon('expand_more')+'Tabellen anzeigen</summary><ul class="ds-schema-list">'+schema.tables.map(function(table){
+      return '<li><span><code>'+esc(table.name)+'</code><b>'+table.rows.toLocaleString('de-DE')+(table.rows===1?' Zeile':' Zeilen')+'</b></span><small>'+esc(table.columns.map(function(column){return column.name+(column.pk?' (PK)':'');}).join(', '))
+        +(table.foreignKeys.length?' · FK: '+table.foreignKeys.map(function(key){return key.column+'→'+key.table;}).join(', '):'')+'</small></li>';
+    }).join('')+'</ul></details>':'<p class="ds-empty-note">'+icon('info')+'Die Testdatenbank existiert noch nicht – sie entsteht beim ersten Start bzw. Einspielen.</p>';
+  return '<section class="ds-card ds-testdb"><h4>'+icon('database')+'Testdatenbank <span class="ds-round-state is-'+chip[0]+'">'+esc(chip[1])+'</span></h4>'
+    +'<p class="ds-card-lead">Die Daten, mit denen der Prüfserver läuft. Wird nie committet.</p>'
+    +'<div class="ds-card-toolbar"><button type="button" class="btn btn-primary" data-ds-action="testdata-import"'+(locked||!data.datasets.length?' disabled':'')+' title="Alle Testdaten jetzt in die Prüfinstanz einspielen (startet den Prüfserver neu)">'+icon('upload')+'Jetzt einspielen</button>'
+    +'<button type="button" class="btn btn-secondary" data-ds-action="testdata-refresh"'+(state.loading?' disabled':'')+' title="Verbindung, Tabellen und Zeilen neu lesen">'+icon('refresh')+'Aktualisieren</button>'
+    +(schema.exists?'<a class="btn btn-secondary" href="/api/dev/testdata/export?sessionId='+encodeURIComponent(session.id)+'" download title="Aktuellen Stand der Testdatenbank als SQLite-Datei herunterladen">'+icon('download')+'Exportieren</a>':'')+'</div>'
+    +(state.error?'<p class="ds-error">'+icon('error')+esc(state.error)+'</p>':'')
+    +(state.busy?'<p class="ds-kp-state">'+icon('progress_activity','ds-spin')+esc(state.busy)+'</p>':'')
+    +connectionHtml(session,data)
+    +sectionHtml('cyan','storage','Zieldatenbank','welche Datenbank der Prüfserver nutzt und wohin eingespielt wird',target)
+    +sectionHtml('blue','add_circle','Testdaten hinzufügen','Datei hochladen oder von der KI erzeugen lassen',add)
+    +sectionHtml('yellow','format_list_numbered','Einspielreihenfolge',data.datasets.length?data.datasets.length+' Datensätze – bei jedem Start in dieser Reihenfolge':'wird bei jedem Start der Prüfinstanz angewendet',
+      list+completenessHtml(rt.testdata)+counts)
+    +sectionHtml('green','table_chart','Aktueller Inhalt',schema.exists?schema.tables.length+' Tabellen · '+rows.toLocaleString('de-DE')+' Zeilen · '+formatBytes(schema.size||0)+(schema.checkedAt?' · Stand '+esc(formatTime(schema.checkedAt)):''):'noch keine Datenbank',content)
     +'</section>';
 }
 
@@ -3947,7 +3952,7 @@ async function startRuntimeWithRepair(session,manifestText){
       }
       if(v.testEnv.skipped)throw error;
       v.testEnv.skipped={error:clip(error.message,600),at:nowIso()};
-      log(session,'error','Testumgebung','Testdaten und Zugänge konnten nicht angelegt werden – der Prüfserver startet ohne Vorbereitung. Unter „Testzugänge & Testdaten“ korrigieren und „Testdaten neu anlegen“ wählen.',setupLogTail(session,80));
+      log(session,'error','Testumgebung','Testdaten und Zugänge konnten nicht angelegt werden – der Prüfserver startet ohne Vorbereitung. Unter „Testzugänge & Vorbereitung“ korrigieren und „Neu anlegen“ wählen.',setupLogTail(session,80));
       scheduleSave(session);
       continue;
     }
@@ -3959,7 +3964,7 @@ async function startRuntimeWithRepair(session,manifestText){
       log(session,'info','Testumgebung','Korrigierte Vorbereitung wird ausgeführt, danach werden die Zugänge erneut geprüft (Versuch '+(attempt+2)+').');
       continue;
     }
-    log(session,'error','Testumgebung','Test-Logins funktionieren nicht – der Prüfserver läuft, Anmeldungen schlagen aber fehl. Unter „Testzugänge & Testdaten“ korrigieren und „Testdaten neu anlegen“ wählen.',logins.details);
+    log(session,'error','Testumgebung','Test-Logins funktionieren nicht – der Prüfserver läuft, Anmeldungen schlagen aber fehl. Unter „Testzugänge & Vorbereitung“ korrigieren und „Neu anlegen“ wählen.',logins.details);
     return state;
   }
 }
@@ -4316,7 +4321,7 @@ async function startRuntime(session){
   if(state.state!=='running'){
     if(state.setupState==='failed'){
       var setupTail=setupLogTail(session,8).split('\n').join(' | ');
-      throw new Error((state.error||'Vorbereitung fehlgeschlagen.')+(setupTail?' Letzte Ausgabe: …'+setupTail.slice(-500):'')+' Vorbereitung im Bereich „Testzugänge & Testdaten“ anpassen.');
+      throw new Error((state.error||'Vorbereitung fehlgeschlagen.')+(setupTail?' Letzte Ausgabe: …'+setupTail.slice(-500):'')+' Vorbereitung im Bereich „Testzugänge & Vorbereitung“ anpassen.');
     }
     var tail=(v.runtimeLogs||[]).slice(-6).map(function(entry){return entry.text;}).join(' | ');
     throw new Error((state.error||'Der Prüfserver ist nicht gestartet.')+(tail?' Letzte Ausgabe: …'+tail.slice(-400):'')+' Startbefehl/Installation im Bereich „Isolierter Prüfserver“ anpassen und erneut prüfen.');
@@ -6233,11 +6238,18 @@ function mountLive(session){
 function liveAccountsStrip(session){
   var accounts=ensureVerification(session).testEnv.accounts;
   if(!accounts.length)return '';
-  return '<div class="ds-live-accounts">'+icon('key')+'<span>Testzugänge:</span>'+accounts.map(function(item){
-    return '<span class="ds-live-account"><strong>'+esc(item.role)+'</strong><code>'+esc(item.username)+'</code>'+copyButton(item.username,'Benutzer kopieren')
-      +'<code>'+esc(item.password)+'</code>'+copyButton(item.password,'Passwort kopieren')
-      +(item.loginPath?'<button type="button" class="ds-link-btn" data-ds-action="live-goto" data-path="'+esc(item.loginPath)+'">'+icon('login')+'Zum Login</button>':'')+'</span>';
-  }).join('')+'</div>';
+  var shared=sharedLoginPath(accounts);
+  function row(item){
+    return '<div class="ds-live-acc" style="--acc:'+LEGEND_COLORS[roleColor(item.role)]+'"><span class="ds-acc-role" title="'+esc(item.note||item.role)+'">'+esc(item.role||'Zugang')+'</span>'
+      +credential('person',item.username,'Benutzer')+credential('key',item.password,'Passwort')
+      +(item.loginPath&&!shared?loginButton(item.loginPath,'Login'):'<span></span>')+'</div>';
+  }
+  var head=accounts.slice(0,3),rest=accounts.slice(3);
+  return '<div class="ds-live-accounts"><div class="ds-live-accounts-head">'+icon('key')+'<strong>Testzugänge</strong><small>zum Anmelden im Live-Browser – kopieren und einfügen</small>'
+    +(shared?loginButton(shared,'Login-Seite öffnen'):'')+'</div>'
+    +'<div class="ds-live-acc-grid">'+head.map(row).join('')+'</div>'
+    +(rest.length?'<details class="ds-acc-more" data-ds-keep="live-accounts-more"><summary>'+icon('expand_more')+rest.length+' weitere Zugänge</summary><div class="ds-live-acc-grid">'+rest.map(row).join('')+'</div></details>':'')
+    +'</div>';
 }
 
 function renderLiveCard(session,caps){
@@ -6429,20 +6441,54 @@ function copyButton(text,label){
   return '<button type="button" class="ds-icon-btn ds-copy" data-ds-action="copy-text" data-text="'+esc(text)+'" title="'+esc(label)+'" aria-label="'+esc(label)+'">'+icon('content_copy')+'</button>';
 }
 
-function accountsHtml(accounts,verified){
+// Section of a card: legend color, icon, title and one line on what this part does.
+function sectionHtml(color,iconName,title,sub,body,extra,cls){
+  return '<section class="ds-sec'+(cls?' '+cls:'')+'" style="--sec:'+(LEGEND_COLORS[color]||color)+'"><header class="ds-sec-head">'+icon(iconName)
+    +'<span class="ds-sec-title"><strong>'+title+'</strong>'+(sub?'<small>'+sub+'</small>':'')+'</span>'+(extra||'')+'</header>'+body+'</section>';
+}
+
+// Role colors follow the calendar legend: admin red (like deadlines), leads purple, staff blue, QA green, guests muted.
+function roleColor(role){
+  var text=String(role||'').toLowerCase();
+  if(/admin|root|owner|super|inhaber/.test(text))return 'red';
+  if(/lead|leit|manager|moderator|chef|pm\b/.test(text))return 'purple';
+  if(/qa|test|review|prüf/.test(text))return 'green';
+  if(/gast|guest|view|read|leser|anonym/.test(text))return 'muted';
+  if(/dev|employee|mitarbeit|user|nutzer|editor|member|staff/.test(text))return 'blue';
+  return 'cyan';
+}
+
+function sharedLoginPath(accounts){
+  var paths=accounts.map(function(item){return item.loginPath||'';});
+  return paths[0]&&paths.every(function(path){return path===paths[0];})?paths[0]:'';
+}
+
+function loginButton(path,label){
+  return '<button type="button" class="ds-link-btn ds-login-btn" data-ds-action="live-goto" data-path="'+esc(path)+'" title="'+esc(path)+' im Live-Browser öffnen">'+icon('login')+esc(label||path)+'</button>';
+}
+
+function loginBadge(result){
+  return !result?'':result.ok?'<span class="ds-login-state is-ok" title="Anmeldung erfolgreich geprüft">'+icon('check_circle')+'Login ok</span>'
+    :'<span class="ds-login-state is-error" title="'+esc('HTTP '+(result.status||'–')+' · '+result.detail)+'">'+icon('cancel')+'Login HTTP '+esc(result.status||'–')+'</span>';
+}
+
+function credential(iconName,value,label){
+  return '<span class="ds-cred" title="'+esc(label)+'">'+icon(iconName)+'<code>'+esc(value||'–')+'</code>'+(value?copyButton(value,label+' kopieren'):'')+'</span>';
+}
+
+function accountsHtml(accounts,verified,visible){
   if(!accounts.length)return '';
-  var results=verified&&verified.results||[];
-  return '<table class="ds-accounts"><thead><tr><th>Rolle</th><th>Benutzer</th><th>Passwort</th><th>Login</th><th>Geprüft</th></tr></thead><tbody>'
-    +accounts.map(function(item){
-      var result=results.find(function(entry){return entry.username===item.username;});
-      var badge=!result?'<span class="ds-login-state" title="Ohne Login-Prüfung">–</span>'
-        :result.ok?'<span class="ds-login-state is-ok" title="Anmeldung erfolgreich">'+icon('check_circle')+'ok</span>'
-        :'<span class="ds-login-state is-error" title="'+esc('HTTP '+(result.status||'–')+' · '+result.detail)+'">'+icon('cancel')+'HTTP '+esc(result.status||'–')+'</span>';
-      return '<tr><td>'+esc(item.role)+(item.note?'<small>'+esc(item.note)+'</small>':'')+'</td>'
-        +'<td><code>'+esc(item.username||'–')+'</code>'+(item.username?copyButton(item.username,'Benutzer kopieren'):'')+'</td>'
-        +'<td><code>'+esc(item.password||'–')+'</code>'+(item.password?copyButton(item.password,'Passwort kopieren'):'')+'</td>'
-        +'<td>'+(item.loginPath?'<button type="button" class="ds-link-btn" data-ds-action="live-goto" data-path="'+esc(item.loginPath)+'" title="Im Live-Browser öffnen">'+esc(item.loginPath)+'</button>':'–')+'</td><td>'+badge+'</td></tr>';
-    }).join('')+'</tbody></table>';
+  var results=verified&&verified.results||[],shared=sharedLoginPath(accounts);
+  function row(item){
+    var result=results.find(function(entry){return entry.username===item.username;});
+    return '<li class="ds-acc" style="--acc:'+LEGEND_COLORS[roleColor(item.role)]+'"><div class="ds-acc-top"><span class="ds-acc-role">'+esc(item.role||'Zugang')+'</span>'
+      +(item.note?'<span class="ds-acc-note" title="'+esc(item.note)+'">'+esc(item.note.replace(/\.$/,''))+'</span>':'')+loginBadge(result)+'</div>'
+      +'<div class="ds-acc-cred">'+credential('person',item.username,'Benutzer')+credential('key',item.password,'Passwort')
+      +(item.loginPath&&!shared?loginButton(item.loginPath):'')+'</div></li>';
+  }
+  var limit=visible||4,head=accounts.slice(0,limit),rest=accounts.slice(limit);
+  return '<ul class="ds-acc-list">'+head.map(row).join('')+'</ul>'
+    +(rest.length?'<details class="ds-acc-more" data-ds-keep="accounts-more"><summary>'+icon('expand_more')+rest.length+' weitere Zugänge</summary><ul class="ds-acc-list">'+rest.map(row).join('')+'</ul></details>':'');
 }
 
 function accountsText(accounts){
@@ -6476,22 +6522,33 @@ function renderTestEnvCard(session,caps){
   var envCount=Object.keys(envObject(v.runtime.env)).length;
   var state=rt.state==='preparing'?['active','wird angelegt …']:rt.setupState==='failed'?['error','Vorbereitung fehlgeschlagen']
     :te.skipped?['error','nicht angelegt']:rt.setupState==='done'?['ok','angelegt']:rt.setupState==='skipped'?['ok','vorbereitet']:te.analyzedAt?['idle','ermittelt']:['idle','noch nicht ermittelt'];
-  var items=[];
-  if(v.runtime.setupCommand)items.push(icon('terminal')+'<span>Vorbereitung: <code>'+esc(clip(v.runtime.setupCommand,140))+'</code></span>');
-  if(v.runtime.setupScript)items.push(icon('description')+'<span>Testdaten-Skript ('+esc(SCRIPT_LANGUAGES[v.runtime.setupScript.language])+', '+v.runtime.setupScript.content.split('\n').length+' Zeilen)</span>');
-  if(envCount)items.push(icon('key')+'<span>'+envCount+' Testvariable(n): '+esc(Object.keys(envObject(v.runtime.env)).join(', '))+'</span>');
-  if(rt.envFile&&rt.envFile.indexOf('created:')===0)items.push(icon('note_add')+'<span>.env aus '+esc(rt.envFile.split(':')[1])+' erzeugt (Test-Secrets, nicht committet)</span>');
-  if(te.afterStart.length)items.push(icon('send')+'<span>'+te.afterStart.length+' Anfrage(n) nach dem Start</span>');
-  items.push(icon('login')+'<span>'+(te.loginCheck?'Login-Prüfung: <code>'+esc(te.loginCheck.method+' '+te.loginCheck.path)+'</code>':'Keine Login-Prüfung – Zugänge werden nicht automatisch getestet')+'</span>');
-  return '<section class="ds-card ds-testenv"><h4>'+icon('badge')+'Testzugänge & Testdaten <span class="ds-round-state is-'+state[0]+'">'+esc(state[1])+'</span>'
-    +'<span class="ds-card-actions"><button type="button" class="btn btn-secondary" data-ds-action="testenv-detect"'+locked+'>'+icon('auto_awesome')+(te.analyzedAt?'Neu ermitteln':'Mit KI ermitteln')+'</button>'
-    +'<button type="button" class="btn btn-secondary" data-ds-action="testenv-reset"'+locked+' title="Vorbereitung beim nächsten Start erneut ausführen – startet einen laufenden Prüfserver neu">'+icon('restart_alt')+'Testdaten neu anlegen</button></span></h4>'
-    +'<p class="ds-hint">Die Prüfinstanz läuft ohne Produktivdaten. Hier steht, was sie zum Benutzen braucht: Schema und Testdaten werden vor dem Start angelegt, die Test-Logins nutzen auch KI-Tests und Browser-Szenarien. Erzeugte Dateien werden nie committet.</p>'
-    +(te.skipped?'<p class="ds-error">'+icon('error')+'<span>Vorbereitung fehlgeschlagen, der Prüfserver läuft ohne Testdaten – Zugänge funktionieren eventuell nicht. '+esc(te.skipped.error)+' Unter „Bearbeiten“ korrigieren oder „Neu ermitteln“, dann „Testdaten neu anlegen“.</span></p>':'')
-    +(te.accounts.length?accountsHtml(te.accounts,te.verified):'<p class="ds-empty-note">'+icon('info')+(te.analyzedAt?'Keine Anmeldung nötig bzw. keine Test-Logins ermittelt.':'Wird beim Start von Prüfserver und Live-Browser automatisch ermittelt.')+'</p>')
-    +(te.testData?'<p class="ds-testdata">'+icon('dataset')+'<span>'+esc(te.testData)+'</span></p>':'')
-    +(items.length?'<ul class="ds-testenv-items">'+items.map(function(item){return '<li>'+item+'</li>';}).join('')+'</ul>':'')
-    +'<details class="ds-diff-wrap" data-ds-keep="testenv-edit"><summary>'+icon('edit')+'Bearbeiten'+(te.edited?' <em>(manuell angepasst)</em>':'')+'</summary>'
+  // Preparation in the order it runs before every start.
+  var flow=[];
+  var envKeys=Object.keys(envObject(v.runtime.env));
+  if(envCount)flow.push(['yellow','key','Testvariablen',esc(envKeys.join(', '))]);
+  if(rt.envFile&&rt.envFile.indexOf('created:')===0)flow.push(['yellow','note_add','.env angelegt','aus '+esc(rt.envFile.split(':')[1])+' mit Test-Secrets']);
+  if(v.runtime.setupCommand)flow.push(['cyan','terminal','Vorbereitungsbefehl','<code>'+esc(clip(v.runtime.setupCommand,140))+'</code>'+(rt.setupState==='skipped'&&rt.testdata&&rt.testdata.complete?' <em>entfällt – vollständige Testdatenbank</em>':'')]);
+  if(v.runtime.setupScript)flow.push(['purple','description','Testdaten-Skript',esc(SCRIPT_LANGUAGES[v.runtime.setupScript.language])+', '+v.runtime.setupScript.content.split('\n').length+' Zeilen – legt Test-Logins und Daten an']);
+  if(te.afterStart.length)flow.push(['blue','send','Anfragen nach dem Start',te.afterStart.length+' Anfrage(n), z. B. <code>'+esc(te.afterStart[0].method+' '+te.afterStart[0].path)+'</code>']);
+  flow.push(te.loginCheck?['green','login','Login-Prüfung','<code>'+esc(te.loginCheck.method+' '+te.loginCheck.path)+'</code> mit jedem Testzugang']:['muted','login','Login-Prüfung','keine – Zugänge werden nicht automatisch getestet']);
+  var results=te.verified&&te.verified.results||[],okLogins=results.filter(function(item){return item.ok;}).length;
+  var shared=sharedLoginPath(te.accounts);
+  var accountsSub=!te.accounts.length?'Benutzer, mit denen sich Tests, Browser-Szenarien und du anmelden'
+    :te.accounts.length+' Zugänge'+(results.length?' · '+okLogins+'/'+results.length+' Logins geprüft':'')+' – auch für KI-Tests und Browser-Szenarien';
+  return '<section class="ds-card ds-testenv"><h4>'+icon('badge')+'Testzugänge & Vorbereitung <span class="ds-round-state is-'+state[0]+'">'+esc(state[1])+'</span></h4>'
+    +'<p class="ds-card-lead">Was die Prüfinstanz zum Benutzen braucht. Wird vor jedem Start angelegt, nie committet.</p>'
+    +'<div class="ds-card-toolbar"><button type="button" class="btn btn-secondary" data-ds-action="testenv-detect"'+locked+' title="Die KI liest den Code und schlägt Vorbereitung, Testzugänge und Login-Prüfung vor">'+icon('auto_awesome')+(te.analyzedAt?'Neu ermitteln':'Mit KI ermitteln')+'</button>'
+    +'<button type="button" class="btn btn-secondary" data-ds-action="testenv-reset"'+locked+' title="Vorbereitung beim nächsten Start erneut ausführen – startet einen laufenden Prüfserver neu">'+icon('restart_alt')+'Neu anlegen</button></div>'
+    +(te.skipped?'<p class="ds-error">'+icon('error')+'<span>Vorbereitung fehlgeschlagen, der Prüfserver läuft ohne Testdaten – Zugänge funktionieren eventuell nicht. '+esc(te.skipped.error)+' Unter „Bearbeiten“ korrigieren oder „Neu ermitteln“, dann „Neu anlegen“.</span></p>':'')
+    +sectionHtml('blue','group','Testzugänge',accountsSub,
+      te.accounts.length?accountsHtml(te.accounts,te.verified):'<p class="ds-empty-note">'+icon('info')+(te.analyzedAt?'Keine Anmeldung nötig bzw. keine Test-Logins ermittelt.':'Wird beim Start von Prüfserver und Live-Browser automatisch ermittelt.')+'</p>',
+      shared?loginButton(shared,'Login öffnen'):'')
+    +sectionHtml('cyan','account_tree','Vorbereitung vor dem Start','läuft in dieser Reihenfolge, bevor die Anwendung startet',
+      '<ol class="ds-flow">'+flow.map(function(item){
+        return '<li style="--flow:'+LEGEND_COLORS[item[0]]+'">'+icon(item[1])+'<span><strong>'+item[2]+'</strong><small>'+item[3]+'</small></span></li>';
+      }).join('')+'</ol>')
+    +(te.testData?sectionHtml('yellow','dataset','Testdaten','was nach der Vorbereitung in der Instanz vorhanden ist','<p class="ds-sec-text">'+esc(te.testData)+'</p>'):'')
+    +'<details class="ds-diff-wrap ds-edit" data-ds-keep="testenv-edit"><summary>'+icon('edit')+'Bearbeiten'+(te.edited?' <em>(manuell angepasst)</em>':'')+'<small>Befehle, Variablen, Skript, Zugänge</small></summary>'
     +'<label class="ds-field"><span>Vorbereitung vor dem Start (Migrationen, Seeds)</span><input type="text" class="ds-mono" data-ds-field="testenv-setupCommand" value="'+esc(v.runtime.setupCommand)+'" placeholder="z. B. npm run migrate && npm run seed"'+locked+'></label>'
     +'<label class="ds-field"><span>Testumgebung (KEY=Wert je Zeile, nur Testwerte)</span><textarea rows="3" class="ds-mono" data-ds-field="testenv-env" placeholder="DATABASE_URL=sqlite:///./pruef.db"'+locked+'>'+esc(v.runtime.env)+'</textarea></label>'
     +'<div class="ds-field-row ds-field-row-script"><label class="ds-field"><span>Testdaten-Skript (optional, läuft nach der Vorbereitung)</span><textarea rows="5" class="ds-mono" data-ds-field="testenv-scriptContent" placeholder="Legt Test-Logins und Daten an – wiederholbar"'+locked+'>'+esc(v.runtime.setupScript?v.runtime.setupScript.content:'')+'</textarea></label>'
@@ -6500,7 +6557,7 @@ function renderTestEnvCard(session,caps){
     +'<label class="ds-field"><span>Anfragen nach dem Start (je Zeile: METHODE /pfad JSON-Body  # Name)</span><textarea rows="2" class="ds-mono" data-ds-field="testenv-afterStart" placeholder="POST /api/register {&quot;email&quot;:&quot;admin@pruef.local&quot;}  # Admin registrieren"'+locked+'>'+esc(afterStartText(te.afterStart))+'</textarea></label>'
     +'<label class="ds-field"><span>Login-Prüfung (METHODE /pfad JSON-Body mit {{username}} und {{password}})</span><input type="text" class="ds-mono" data-ds-field="testenv-loginCheck" value="'+esc(te.loginCheck?afterStartText([te.loginCheck]):'')+'" placeholder="POST /api/login {&quot;username&quot;:&quot;{{username}}&quot;,&quot;password&quot;:&quot;{{password}}&quot;}"'+locked+'></label>'
     +'<label class="ds-field"><span>Beschreibung der Testdaten</span><textarea rows="2" data-ds-field="testenv-testData"'+locked+'>'+esc(te.testData)+'</textarea></label>'
-    +'<p class="ds-hint">'+icon('info')+'Änderungen gelten beim nächsten Start des Prüfservers; die Vorbereitung läuft nur erneut, wenn sie sich geändert hat oder „Testdaten neu anlegen“ gewählt wurde.</p>'
+    +'<p class="ds-hint">'+icon('info')+'Änderungen gelten beim nächsten Start des Prüfservers; die Vorbereitung läuft nur erneut, wenn sie sich geändert hat oder „Neu anlegen“ gewählt wurde.</p>'
     +'</details></section>';
 }
 
@@ -7290,7 +7347,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
-    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,copilotFeed:copilotFeed,editStreamFeed:editStreamFeed,liveFeedItems:liveFeedItems,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderRoundPanel:renderRoundPanel,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,liveCheckSteps:liveCheckSteps,testDbContext:testDbContext,generateTestData:generateTestData,buildGeneratorPrompt:buildGeneratorPrompt,renderTestDataCard:renderTestDataCard,convertTestData:convertTestData,uploadTestData:uploadTestData,testdataState:testdataState,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
+    parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,copilotFeed:copilotFeed,editStreamFeed:editStreamFeed,liveFeedItems:liveFeedItems,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderRoundPanel:renderRoundPanel,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,liveCheckSteps:liveCheckSteps,testDbContext:testDbContext,generateTestData:generateTestData,buildGeneratorPrompt:buildGeneratorPrompt,renderTestDataCard:renderTestDataCard,convertTestData:convertTestData,uploadTestData:uploadTestData,renderTestEnvCard:renderTestEnvCard,liveAccountsStrip:liveAccountsStrip,testdataState:testdataState,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 
 })();

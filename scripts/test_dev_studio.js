@@ -1308,7 +1308,7 @@ test('a failing preparation is repaired by the AI with its output; if that fails
   const last=broken.starts[broken.starts.length-1];
   assert.deepEqual([last.setupCommand,last.setupScript],['',null]);
   assert.equal(broken.session.verification.runtimeState.state,'running');
-  assert.match(broken.session.verification.testEnv.skipped.error,/Traceback: KeyError: auth[\s\S]*Testzugänge & Testdaten/);
+  assert.match(broken.session.verification.testEnv.skipped.error,/Traceback: KeyError: auth[\s\S]*Testzugänge & Vorbereitung/);
   const steps=Object.fromEntries(broken.api.liveCheckSteps({runtime:broken.session.verification.runtime,rt:broken.session.verification.runtimeState,check:{},live:null,testEnv:broken.session.verification.testEnv}).map(step=>[step.id,step.state]));
   assert.equal(steps.data,'warn');
 });
@@ -1435,6 +1435,25 @@ test('a JSON upload in "complete database" mode is turned into a database, its m
   assert.match(html,/neue Tabelle <code>orders<\/code> \(1 Zeile, PK id, FK userId→users\)/);
   assert.match(html,/Unverändert aus der Projekt-Datenbank übernommen: users · kv_store: pd_theme/);
   assert.ok(html.includes('/api/dev/testdata/download?sessionId='+session.id+'&amp;id=td-2'));
+});
+
+test('test logins and test data are grouped into labelled sections in calendar legend colors',()=>{
+  const {api}=load({fetch:async()=>({ok:true,status:200,json:async()=>({ok:true,config:{},datasets:[],targets:[],schema:{exists:false,tables:[]}})})});
+  const session=api.createSession({id:'p1',title:'Dashboard',github:{owner:'acme',repo:'dash'}});
+  const te=api.ensureVerification(session).testEnv;
+  te.accounts=['admin','lead','employee','qa','gast'].map((role,index)=>({role,username:'u'+index+'@pruef.local',password:'pw'+index,loginPath:'/login',note:''}));
+  te.loginCheck={method:'POST',path:'/api/auth/login',body:{}};
+  te.verified={results:[{username:'u0@pruef.local',ok:true}]};
+  const card=api.renderTestEnvCard(session,{runtimeEnabled:true});
+  assert.match(card,/Testzugänge<\/strong><small>5 Zugänge · 1\/1 Logins geprüft[\s\S]*Vorbereitung vor dem Start[\s\S]*Login-Prüfung/);
+  assert.match(card,/--acc:var\(--accent-red\)"><div class="ds-acc-top"><span class="ds-acc-role">admin<\/span>/);
+  assert.match(card,/--acc:var\(--accent-purple\)[\s\S]*>lead</);
+  assert.equal((card.match(/data-path="\/login"/g)||[]).length,1,'a login page shared by all accounts is offered once');
+  assert.match(card,/data-ds-keep="accounts-more"><summary>[\s\S]*1 weitere Zugänge/);
+  const strip=api.liveAccountsStrip(session);
+  assert.match(strip,/Login-Seite öffnen[\s\S]*2 weitere Zugänge/);
+  const db=api.renderTestDataCard(session,{runtimeEnabled:true});
+  assert.deepEqual(db.match(/ds-sec-title"><strong>[^<]+/g).map(item=>item.split('<strong>')[1]),['Zieldatenbank','Testdaten hinzufügen','Einspielreihenfolge','Aktueller Inhalt']);
 });
 
 test('the check step tells whether the instance uses the test database and the test plan sees its current tables',async()=>{

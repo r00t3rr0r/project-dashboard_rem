@@ -8944,3 +8944,89 @@ body.dl-resizing .dl-screen, body.dl-resizing .ds-main, body.dl-resizing .ds-sid
 .ds-dbconn-list dd { margin: 0; overflow-wrap: anywhere; }
 .ds-dbconn-list code { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; padding: 0 4px; border-radius: 4px; background: var(--bg-secondary); }
 .ds-dbconn-list em { color: var(--text-muted); font-style: normal; }
+
+/* Testzugänge, Testdatenbank, Live-Zugänge: sections in calendar legend colors */
+.ds-testenv h4, .ds-testdb h4 { margin-bottom: 2px; }
+.ds-testenv h4 .ds-round-state, .ds-testdb h4 .ds-round-state { margin-left: auto; }
+.ds-card-lead { margin: 0 0 8px; color: var(--text-muted); font-size: 12px; }
+.ds-card-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.ds-card-toolbar .btn { display: inline-flex; align-items: center; gap: 4px; padding: 5px 11px; font-size: 12.5px; font-weight: 500; text-decoration: none; }
+.ds-card-toolbar .btn .material-symbols-rounded { font-size: 17px; }
+.ds-sec { --sec: var(--accent-blue); margin: 10px 0 0; padding: 9px 10px 10px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--sec) 24%, var(--border-color)); border-left: 3px solid var(--sec); background: linear-gradient(color-mix(in srgb, var(--sec) 7%, transparent), color-mix(in srgb, var(--sec) 7%, transparent)), var(--bg-primary); }
+.ds-sec-head { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
+.ds-sec-head > .material-symbols-rounded { color: var(--sec); font-size: 19px !important; margin-top: 1px; }
+.ds-sec-title { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.ds-sec-title strong { font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+.ds-sec-title small { font-size: 11.5px; color: var(--text-muted); line-height: 1.35; }
+.ds-sec-head > .ds-link-btn { flex: 0 0 auto; margin-top: 2px; }
+.ds-sec-text { margin: 0; font-size: 12px; color: var(--text-secondary); line-height: 1.45; }
+.ds-sec .ds-testdb-add { margin: 0; }
+.ds-sec .ds-testdb-list { margin: 0 !important; }
+.ds-sec .ds-testdata, .ds-sec .ds-error { margin-top: 8px; }
+.ds-sec .ds-field-row { margin: 0; }
+
+/* Accounts: compact two-line rows instead of a wide table */
+.ds-acc-list { list-style: none; padding: 0 !important; margin: 0 !important; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 6px; }
+.ds-acc { --acc: var(--accent-blue); min-width: 0; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border-color); border-left: 3px solid var(--acc); background: var(--bg-secondary); }
+.ds-acc-top { display: flex; align-items: center; gap: 6px; min-width: 0; margin-bottom: 4px; }
+.ds-acc-role { flex: 0 0 auto; padding: 1px 7px; border-radius: 99px; font-size: 11px; font-weight: 600; color: var(--acc); background: color-mix(in srgb, var(--acc) 16%, transparent); white-space: nowrap; }
+.ds-acc-note { flex: 1; min-width: 0; font-size: 11.5px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ds-acc-top .ds-login-state { margin-left: auto; }
+.ds-acc-cred { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.ds-cred { display: inline-flex; align-items: center; gap: 3px; min-width: 0; max-width: 100%; }
+.ds-cred > .material-symbols-rounded { font-size: 14px !important; color: var(--text-muted); }
+.ds-cred code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; padding: 1px 5px; border-radius: 5px; background: var(--bg-primary); border: 1px solid var(--border-color); }
+.ds-cred .ds-copy.ds-icon-btn { width: 22px; height: 22px; margin: 0; border-radius: 6px; flex: 0 0 auto; }
+.ds-cred .ds-copy .material-symbols-rounded { font-size: 14px !important; }
+.ds-login-btn { text-decoration: none; padding: 2px 8px; border-radius: 99px; border: 1px solid color-mix(in srgb, var(--accent-blue) 35%, transparent); background: color-mix(in srgb, var(--accent-blue) 10%, transparent); font-size: 11.5px; white-space: nowrap; }
+.ds-login-btn:hover { background: color-mix(in srgb, var(--accent-blue) 20%, transparent); }
+.ds-acc-more { margin-top: 6px; }
+.ds-acc-more > summary { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; font-size: 12px; color: var(--accent-blue); list-style: none; }
+.ds-acc-more > summary::-webkit-details-marker { display: none; }
+.ds-acc-more[open] > summary .material-symbols-rounded { transform: rotate(180deg); }
+.ds-acc-more > .ds-acc-list, .ds-acc-more > .ds-live-acc-grid, .ds-acc-more > .ds-schema-list { margin-top: 6px !important; }
+
+/* Preparation as an ordered process */
+.ds-flow { list-style: none; padding: 0 !important; margin: 0 !important; counter-reset: flow; display: flex; flex-direction: column; gap: 4px; }
+.ds-flow li { --flow: var(--accent-cyan); counter-increment: flow; position: relative; display: grid; grid-template-columns: 22px 20px minmax(0, 1fr); align-items: start; gap: 6px; padding: 4px 6px; border-radius: 7px; background: var(--bg-secondary); }
+.ds-flow li::before { content: counter(flow); display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-size: 11px; font-weight: 700; color: var(--flow); background: color-mix(in srgb, var(--flow) 16%, transparent); }
+.ds-flow li > .material-symbols-rounded { font-size: 18px !important; color: var(--flow); margin-top: 1px; }
+.ds-flow li > span { display: flex; flex-direction: column; min-width: 0; }
+.ds-flow strong { font-size: 12px; font-weight: 600; }
+.ds-flow small { font-size: 11.5px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.ds-flow code { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px; }
+.ds-flow em { font-style: normal; color: var(--accent-yellow); }
+.ds-edit > summary small { margin-left: 6px; color: var(--text-muted); font-size: 11.5px; font-weight: 400; }
+
+/* Test datasets: kind color + step number */
+.ds-testdb-list li { --kind: var(--accent-cyan); border-left: 3px solid var(--kind); background: var(--bg-secondary); grid-template-columns: 34px minmax(0, 1fr) auto; }
+.ds-testdb-kind { display: flex; flex-direction: column; align-items: center; gap: 1px; }
+.ds-testdb-kind .material-symbols-rounded { color: var(--kind) !important; }
+.ds-testdb-kind b { font-size: 10px; font-weight: 700; color: var(--kind); }
+.ds-kind-tag { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 99px; font-size: 10.5px; font-weight: 600; color: var(--kind); background: color-mix(in srgb, var(--kind) 15%, transparent); }
+.ds-testdb .ds-dropzone { border-color: color-mix(in srgb, var(--accent-blue) 40%, var(--border-color)); background: var(--bg-secondary); }
+.ds-testdb .ds-testdb-ai { background: var(--bg-secondary); }
+.ds-testdb .ds-testdb-add { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.ds-schema-list { list-style: none; padding: 0 !important; margin: 0 !important; display: flex; flex-direction: column; gap: 4px; }
+.ds-schema-list li { display: flex; flex-direction: column; gap: 1px; padding: 5px 8px; border-radius: 7px; background: var(--bg-secondary); }
+.ds-schema-list li > span { display: flex; align-items: center; gap: 8px; }
+.ds-schema-list code { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; color: var(--text-primary); }
+.ds-schema-list b { margin-left: auto; font-size: 11px; font-weight: 600; color: var(--accent-green); white-space: nowrap; }
+.ds-schema-list small { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
+
+/* Accounts above the live browser: aligned columns */
+.ds-live-accounts { display: block; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--accent-yellow) 28%, var(--border-color)); border-left: 3px solid var(--accent-yellow); background: linear-gradient(color-mix(in srgb, var(--accent-yellow) 6%, transparent), color-mix(in srgb, var(--accent-yellow) 6%, transparent)), var(--bg-primary); }
+.ds-live-accounts-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 6px; }
+.ds-live-accounts-head > .material-symbols-rounded { color: var(--accent-yellow); font-size: 17px !important; }
+.ds-live-accounts-head strong { font-size: 12.5px; color: var(--text-primary); }
+.ds-live-accounts-head small { flex: 1 1 160px; color: var(--text-muted); font-size: 11.5px; }
+.ds-live-acc-grid { display: grid; grid-template-columns: 96px minmax(0, 1.3fr) minmax(0, 1fr) auto; gap: 4px 10px; align-items: center; }
+.ds-live-acc { --acc: var(--accent-blue); display: contents; }
+.ds-live-acc .ds-acc-role { justify-self: start; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 560px) { .ds-live-acc-grid { grid-template-columns: 80px minmax(0, 1fr) minmax(0, 1fr); } .ds-live-acc > :last-child { display: none; } }
+/* The global button padding (theme-override.css) pushed icons out of the small icon buttons. */
+.dev-studio .ds-icon-btn { padding: 0; }
+.ds-sec .ds-testdb-target { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+.ds-sec .ds-testdb-target .ds-field > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ds-sec .btn { display: inline-flex; align-items: center; gap: 4px; padding: 5px 11px; font-size: 12.5px; }
+.ds-sec .btn .material-symbols-rounded { font-size: 17px; }

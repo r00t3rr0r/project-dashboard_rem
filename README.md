@@ -432,13 +432,13 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    ab, zeigt der Live-Browser das sofort mit „Neu starten“ an. Die Grenzen zwischen Hauptbereich und Protokoll,
    KI-Live-Ausgabe und Protokoll, Live-Ansicht und Entwicklerwerkzeugen sowie die Fenstergröße (Griff oben links)
    lassen sich ziehen (Pfeiltasten, Doppelklick setzt zurück); die Größen bleiben gespeichert.
-   **Testzugänge & Testdaten:** Damit die Prüfinstanz ohne Produktivdaten benutzbar ist, ermittelt die KI beim ersten
+   **Testzugänge & Vorbereitung:** Damit die Prüfinstanz ohne Produktivdaten benutzbar ist, ermittelt die KI beim ersten
    Start aus `.env.example`, Seeds, Migrationen, README und dem Anmelde-Code, was sie braucht: einen Vorbereitungsbefehl
    (Migrationen/Seeds des Projekts), Testvariablen, bei Bedarf ein wiederholbares Testdaten-Skript (legt Logins im
    Format der Anwendung an), Test-Logins je Rolle und optionale Anfragen nach dem Start (z. B. Registrierung). Ohne KI
    werden Migrationen/Seeds aus dem Dateibaum abgeleitet. Vor dem Start erzeugt der Prüfserver eine fehlende `.env` aus
    der Vorlage (Platzhalter-Secrets erhalten Zufallswerte) und führt die Vorbereitung einmal je Konfiguration aus
-   („Testdaten neu anlegen“ wiederholt sie). Vorschläge mit erfundenen Skripten, fremden Pfaden, eigenen Ports oder
+   („Neu anlegen“ wiederholt sie). Vorschläge mit erfundenen Skripten, fremden Pfaden, eigenen Ports oder
    unbekannten Endpunkten werden bereinigt; nach dem Start meldet sich das Dashboard mit jedem Test-Login an (Spalte
    „Geprüft“) und lässt fehlschlagende Zugänge von der KI korrigieren. Schlägt die Vorbereitung fehl, korrigiert die KI sie anhand der Ausgabe (bis zu zwei
    Versuche), sonst startet die Instanz ohne Testdaten und nennt den Grund. Alle dabei und beim Start erzeugten Dateien
