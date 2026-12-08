@@ -219,7 +219,7 @@ def add_upload(root_dir, session_id, name, content, mode='', table=''):
             raise TestDataError('Die Datei muss UTF-8-kodiert sein.')
         if kind == 'json':
             try:
-                _json_tables(json.loads(text), os.path.splitext(name)[0])
+                _unwrap_json(json.loads(text), 'daten')
             except ValueError as exc:
                 raise TestDataError('JSON ungültig: ' + str(exc))
     table = str(table or '').strip()
@@ -483,14 +483,6 @@ def connection_config(workspace, config, env_overrides=None):
 
 # ----- import -----
 
-def _json_tables(value, fallback_table):
-    if isinstance(value, list):
-        return {fallback_table: value}
-    if isinstance(value, dict) and value and all(isinstance(rows, list) for rows in value.values()):
-        return value
-    raise ValueError('erwartet {"tabelle": [{"spalte": wert}]} oder eine Liste von Zeilen')
-
-
 def _quote(name):
     if not _IDENT.match(str(name)):
         raise TestDataError('Ungültiger Tabellen- oder Spaltenname: ' + str(name)[:60])
@@ -696,10 +688,16 @@ def apply(workspace, testdata, phase, env, log, run_command, exclude):
                     connection.executescript(text)
                     log('SQL-Dump ' + item['name'] + ' eingespielt.')
                 elif item['kind'] == 'json':
-                    tables = _json_tables(json.loads(text), re.sub(r'\W+', '_', os.path.splitext(item['name'])[0].split('-', 2)[-1]))
-                    for table, rows in tables.items():
-                        counts[table] = _insert_rows(connection, table, rows)
-                    log(item['name'] + ' importiert: ' + ', '.join(name + ' (' + str(count) + ')' for name, count in counts.items() if name in tables) + '.')
+                    # Same mapping as the conversion (project tables, key-value entries, new tables), but existing
+                    # rows are kept; the result replaces the test database in one consistent step.
+                    connection.close()
+                    database, report = build_from_json(text, item['name'], path if os.path.isfile(path) else '', keep_rows=True)
+                    _write_database(path, database)
+                    connection = sqlite3.connect(path, timeout=30)
+                    parts = [table['name'] + ' (' + str(table['rows']) + ')' for table in report['tables']]
+                    parts += [entry['key'] + ' (' + entry['status'] + ')' for entry in (report['kv'] or {}).get('entries', [])]
+                    counts.update({table['name']: table['rows'] for table in report['tables']})
+                    log(item['name'] + ' importiert: ' + ', '.join(parts) + '.' + (' ' + '; '.join(report['notes']) + '.' if report['notes'] else ''))
                 else:
                     rows = list(csv.DictReader(io.StringIO(text)))
                     counts[item['table']] = _insert_rows(connection, item['table'], rows)
@@ -715,6 +713,7 @@ def apply(workspace, testdata, phase, env, log, run_command, exclude):
 # ----- JSON → complete database -----
 
 JSON_WRAPPERS = ('data', 'tables', 'payload', 'database', 'db', 'records')
+_JSON_META = re.compile(r'^(version|schema_?version|format|app|application|source|generator|exported_?(at|by|on)|export_?(date|time)|generated_?(at|on)|created_?at|timestamp|date)$', re.IGNORECASE)
 MAX_JSON_DEPTH = 3
 _KV_KEY_COLUMNS = ('key', 'name', 'k', 'id')
 _KV_VALUE_COLUMNS = ('value', 'data', 'json', 'v', 'content')
@@ -749,7 +748,14 @@ def _unwrap_json(value, fallback):
     scalars = [key for key, item in value.items() if not isinstance(item, (dict, list))]
     if len(nested) == 1 and len(nested) + len(scalars) == len(value) and (nested[0].lower() in JSON_WRAPPERS or scalars):
         notes.append('Hülle „' + nested[0] + '“ entpackt' + (' (' + ', '.join(scalars) + ' ignoriert)' if scalars else ''))
-        return value[nested[0]], notes
+        value = value[nested[0]]
+        if not isinstance(value, dict) or not value:
+            raise TestDataError('„' + nested[0] + '“ enthält keine Daten.')
+    # Export metadata next to the data (e.g. {"version": "1.0", "exportedAt": …, "projects": […]}) is not data.
+    meta = [key for key, item in value.items() if not isinstance(item, (dict, list)) and _JSON_META.match(str(key))]
+    if meta and len(meta) < len(value):
+        notes.append('Metadaten ' + ', '.join(meta) + ' ignoriert')
+        value = {key: item for key, item in value.items() if key not in meta}
     return value, notes
 
 
@@ -882,7 +888,7 @@ def _kv_resolver(existing):
     return resolve
 
 
-def build_from_json(content, name, reference=''):
+def build_from_json(content, name, reference='', keep_rows=False):
     """Complete SQLite database from a JSON file. With a reference database (the project's own) its whole schema and
     data are the base: top-level keys that match a table fill it, keys of the application's key-value table
     (e.g. projects → pd_projects in kv_store) replace their value; everything else becomes new relational tables with
@@ -925,7 +931,8 @@ def build_from_json(content, name, reference=''):
             kv_items = [item for item in kv_items if item[3]]
         for table, (key, rows) in tables.items():
             info = {row[1]: row for row in connection.execute('PRAGMA table_info(' + _quote(table) + ')')}
-            connection.execute('DELETE FROM ' + _quote(table))
+            if not keep_rows:
+                connection.execute('DELETE FROM ' + _quote(table))
             dicts = [row for row in rows if isinstance(row, dict)]
             added = []
             for row in dicts:
@@ -987,6 +994,16 @@ def build_from_json(content, name, reference=''):
         raise TestDataError('Datenbank konnte nicht aus der JSON-Datei erstellt werden: ' + str(exc)[:400])
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+def _write_database(path, database):
+    for suffix in ('-wal', '-shm', '-journal'):
+        if os.path.exists(path + suffix):
+            os.unlink(path + suffix)
+    temp = path + '.pd-import'
+    with open(temp, 'wb') as handle:
+        handle.write(database)
+    os.replace(temp, path)
 
 
 def convert_json(root_dir, session_id, dataset_id, workspace=''):

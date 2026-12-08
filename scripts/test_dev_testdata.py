@@ -248,6 +248,17 @@ class TestDataTest(unittest.TestCase):
         with self.assertRaises(dev_testdata.TestDataError):
             dev_testdata.build_from_json(b'{kaputt', 'x.json')
 
+        # The dashboard's own export has metadata next to the data; merged, it keeps rows and replaces known entries.
+        dev_runtime.stop('session-td01')
+        export = {'version': '1.0', 'exportedAt': '2026-12-08T00:53:06Z', 'projects': [{'id': 'p9'}], 'teamChatMessages': [{'id': 'm1', 'text': 'Hallo'}]}
+        dev_testdata.add_upload(store, sid, 'projekt-dashboard-export.json', json.dumps(export).encode(), 'merge')
+        state = self.boot()
+        self.assertEqual(state['state'], 'running', state.get('error'))
+        self.assertEqual(self.rows("SELECT value FROM kv_store WHERE key='pd_projects'"), [('[{"id":"p9"}]',)])
+        self.assertEqual(self.rows('SELECT id, text FROM teamChatMessages'), [('m1', 'Hallo')])
+        self.assertEqual(self.rows('SELECT COUNT(*) FROM orders_items'), [(2,)])
+        self.assertTrue(any('Metadaten version, exportedAt ignoriert' in entry['text'] for entry in state['logs']))
+
     def test_the_running_app_is_checked_against_the_test_database_even_for_short_connections(self):
         app = (
             'import http.server, os, sqlite3\n'
