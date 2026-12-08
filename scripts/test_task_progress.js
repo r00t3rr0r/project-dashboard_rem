@@ -68,10 +68,59 @@ function makeDashboard(data, DateCtor) {
     })
   };
   const window = {DataLayer:data};
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../modules/dashboard.js'),'utf8'),
+  const source = fs.readFileSync(path.join(__dirname,'../modules/dashboard.js'),'utf8')
+    .replace('// --- Public API ---','window.testKnowledge=dashboardKnowledge;\n  // --- Public API ---');
+  vm.runInNewContext(source,
     {window,document,console,Date:DateCtor||Date,encodeURIComponent});
-  return {dashboard:window.DashboardManager,container,teamLoadContainer};
+  return {dashboard:window.DashboardManager,container,teamLoadContainer,knowledge:window.testKnowledge};
 }
+
+test('team load lists answered Projektwissen questions as a completed task with subtasks',()=>{
+  const data = makeDataLayer();
+  data.getEmployees = ()=>[{id:'employee',name:'Alex'}];
+  data.createProject({id:'project',title:'Projekt'});
+  const at = new Date().toISOString();
+  data.createTask({title:'Projektwissen „Architektur“: Rückfragen der KI beantwortet',projectId:'project',status:'done',
+    completedAt:at,assigneeId:'employee',source:'knowledge-buildout',
+    knowledgeQuestions:[{question:'Welche DB?',answer:'PostgreSQL',answeredAt:at}],
+    subtasks:[{title:'Welche DB?',completed:true,completedAt:at,assigneeId:'employee',answer:'PostgreSQL'},
+      {title:'Welcher Cache?',completed:true,completedAt:at,assigneeId:'employee',answer:'Redis'}]});
+  const stored = data.getTasks()[0];
+  assert.equal(stored.knowledgeQuestions[0].answer,'PostgreSQL');
+  assert.equal(stored.subtasks[1].answer,'Redis');
+  const {dashboard,teamLoadContainer} = makeDashboard(data);
+  dashboard.renderTeamLoad();
+  const html = teamLoadContainer.innerHTML;
+  assert.match(html,/Heute erledigt<\/span><span class="team-load-section-count is-done">1</);
+  assert.match(html,/1 Aufgabe · 2 Teilaufgaben/);
+  assert.match(html,/team-load-done-item is-task[^]*Rückfragen der KI beantwortet[^]*Teilaufgabe[^]*Welche DB\?[^]*Welcher Cache\?/);
+});
+
+test('team load shows Projektwissen work as the current status of the reporting employee',()=>{
+  const data = makeDataLayer();
+  data.getEmployees = ()=>[{id:'employee',name:'Alex'},{id:'other',name:'Bea'}];
+  data.createProject({id:'project',title:'Projekt <A>'});
+  const {dashboard,teamLoadContainer,knowledge} = makeDashboard(data);
+  knowledge.runs = [
+    {projectId:'project',kind:'workspace',employeeId:'employee',percent:30,progressLabel:'Bereich 2/10 · Architektur',
+      message:'Zuletzt: Rückfragen beantworten',interactions:[{status:'draft',question:'A?',answer:''},
+        {status:'open',question:'B?',answer:''},{status:'answered',question:'C?',answer:'Ja'}]},
+    {projectId:'project',kind:'generation',employeeId:'unknown',percent:50,message:'Läuft'}
+  ];
+  dashboard.renderTeamLoad();
+  const html = teamLoadContainer.innerHTML;
+  const alex = html.slice(html.indexOf('Alex'));
+  assert.match(alex,/Arbeitet gerade/);
+  assert.match(alex,/Arbeitet am Projektwissen/);
+  assert.match(alex,/Projekt &lt;A&gt;/);
+  assert.match(alex,/--team-progress:30%/);
+  assert.match(alex,/Bereich 2\/10 · Architektur · Zuletzt: Rückfragen beantworten/);
+  assert.match(alex,/2 offene Rückfragen · 1 ausgefüllt/);
+  assert.doesNotMatch(alex,/Keine aktive Aufgabe/);
+  assert.doesNotMatch(html,/Bea/);
+  assert.doesNotMatch(html,/Aktuell arbeitet niemand/);
+  assert.doesNotMatch(html,/KI erzeugt Projektwissen/);
+});
 
 test('subtask changes determine persisted progress and task history without changing status',()=>{
   const data = makeDataLayer();

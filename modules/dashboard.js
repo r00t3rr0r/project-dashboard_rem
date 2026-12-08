@@ -1218,7 +1218,10 @@
     });
     Promise.all([knowledgeRuns, devRuns]).finally(function() {
       knowledgeRunsPending = false;
-      if (canViewDashboardKnowledge()) renderProjectProgress();
+      if (canViewDashboardKnowledge()) {
+        renderProjectProgress();
+        renderTeamLoad();
+      }
       if (knowledgeDetailsRefreshNeeded) {
         knowledgeDetailsRefreshNeeded = false;
         refreshDashboardKnowledgeRuns();
@@ -2976,6 +2979,37 @@
     return html;
   }
 
+  // Projektwissen activities (editor open, generation, buildout) reported by this employee's session.
+  function getEmployeeKnowledgeActivities(employee) {
+    var id = employee && employee.id !== undefined && employee.id !== null ? String(employee.id) : '';
+    if (!id) return [];
+    return dashboardKnowledge.runs.filter(function(run) {
+      return run && run.projectId && String(run.employeeId || '') === id;
+    }).sort(function(a, b) {
+      return Number(a.kind === 'workspace') - Number(b.kind === 'workspace');
+    });
+  }
+
+  function buildTeamLoadKnowledgeHtml(run, projectsById) {
+    var project = projectsById[String(run.projectId)];
+    var projectLabel = project ? String(project.title || project.name || '') : 'Projekt ' + run.projectId;
+    var label = { workspace: 'Arbeitet am Projektwissen', buildout: 'KI-Wissensaufbau läuft' }[run.kind] || 'KI erzeugt Projektwissen';
+    var icon = { workspace: 'menu_book', buildout: 'route' }[run.kind] || 'auto_awesome';
+    var percent = Math.round(Math.max(0, Math.min(100, Number(run.percent) || 0)));
+    var interactions = Array.isArray(run.interactions) ? run.interactions : [];
+    var open = interactions.filter(function(item) { return item && item.status !== 'answered'; }).length;
+    var drafted = interactions.filter(function(item) { return item && item.status === 'draft'; }).length;
+    var detail = [run.progressLabel, run.message].filter(Boolean).join(' · ');
+    var html = '<div class="team-load-task-item team-load-knowledge-item" style="--team-progress:' + percent + '%;--team-progress-accent:var(--accent-purple);">';
+    html += '<span class="team-load-task-label" title="' + escapeHtml(label) + '"><span class="material-symbols-rounded" aria-hidden="true">' + icon + '</span>' + escapeHtml(label) + '</span>';
+    if (projectLabel) html += '<span class="team-load-task-project" title="Projekt: ' + escapeHtml(projectLabel) + '">' + escapeHtml(projectLabel) + '</span>';
+    html += '<div class="team-load-task-progress"><span class="team-load-task-track" aria-hidden="true"><span class="team-load-task-fill"></span></span><span class="team-load-task-value">' + percent + '%</span></div>';
+    if (detail) html += '<div class="team-load-knowledge-detail" title="' + escapeHtml(detail) + '">' + escapeHtml(detail) + '</div>';
+    if (open) html += '<div class="team-load-knowledge-questions"><span class="material-symbols-rounded" aria-hidden="true">forum</span>'
+      + open + (open === 1 ? ' offene Rückfrage' : ' offene Rückfragen') + (drafted ? ' · ' + drafted + ' ausgefüllt' : '') + '</div>';
+    return html + '</div>';
+  }
+
   function renderTeamLoad() {
     var employees = getDashboardEmployeesSnapshot();
     var tasks = window.DataLayer.getTasks() || [];
@@ -3007,11 +3041,16 @@
     var authManager = window.AuthManager;
     var currentUser = authManager && typeof authManager.getCurrentUser === 'function' ? authManager.getCurrentUser() : null;
     var currentUserId = currentUser ? String(currentUser.id || '') : '';
-    var employeeRows = getTeamLoadEmployeeRows(employees, tasks, projects).filter(function(row) {
-      return row.activeTasks.length > 0 || row.dailyLog.groups.length > 0 ||
+    var employeeRows = getTeamLoadEmployeeRows(employees, tasks, projects).map(function(row) {
+      row.knowledgeActivities = getEmployeeKnowledgeActivities(row.employee);
+      return row;
+    }).filter(function(row) {
+      return row.activeTasks.length > 0 || row.knowledgeActivities.length > 0 || row.dailyLog.groups.length > 0 ||
         hasEmployeeDashboardPresenceToday(row.employee, todayKey);
     }).sort(function(a, b) {
-      if (b.activeTasks.length !== a.activeTasks.length) return b.activeTasks.length - a.activeTasks.length;
+      var aWorking = a.activeTasks.length + a.knowledgeActivities.length;
+      var bWorking = b.activeTasks.length + b.knowledgeActivities.length;
+      if (bWorking !== aWorking) return bWorking - aWorking;
       var onlineDifference = Number(isEmployeeDashboardOnline(b.employee)) - Number(isEmployeeDashboardOnline(a.employee));
       if (onlineDifference) return onlineDifference;
       var aDoneToday = a.dailyLog.groups.length;
@@ -3033,6 +3072,7 @@
     employeeRows.forEach(function(row) {
       var employee = row.employee || {};
       var activeTasks = row.activeTasks || [];
+      var knowledgeActivities = row.knowledgeActivities || [];
       var dailyLog = row.dailyLog || { groups: [], counts: { tasks: 0, subtasks: 0, commits: 0 } };
       var avatarUrl = getEmployeeAvatarUrl(employee);
       var profileUrl = employee.github && employee.github.profileUrl ? String(employee.github.profileUrl).trim() : '';
@@ -3115,10 +3155,17 @@
         html += '</div>';
       }
 
-      html += '<section class="team-load-work-section' + (activeTasks.length ? ' is-working' : ' is-idle') + '" aria-label="Aktuelle Arbeit">';
-      html += '<div class="team-load-section-heading"><span>' + (activeTasks.length ? 'Arbeitet gerade' : 'Aktueller Status') + '</span>';
+      html += '<section class="team-load-work-section' + (activeTasks.length || knowledgeActivities.length ? ' is-working' : ' is-idle') + '" aria-label="Aktuelle Arbeit">';
+      html += '<div class="team-load-section-heading"><span>' + (activeTasks.length || knowledgeActivities.length ? 'Arbeitet gerade' : 'Aktueller Status') + '</span>';
       if (activeTasks.length) html += '<span class="team-load-section-count">' + activeTasks.length + '</span>';
       html += '</div>';
+      if (knowledgeActivities.length) {
+        html += '<div class="team-load-tasks team-load-knowledge">';
+        knowledgeActivities.forEach(function(run) {
+          html += buildTeamLoadKnowledgeHtml(run, projectsById);
+        });
+        html += '</div>';
+      }
       if (activeTasks.length) {
         html += '<div class="team-load-tasks">';
         activeTasks.slice(0, 2).forEach(function(task) {
@@ -3141,7 +3188,7 @@
         }
 
         html += '</div>';
-      } else {
+      } else if (!knowledgeActivities.length) {
         html += '<div class="team-load-empty">' + escapeHtml(currentActivity || 'Keine aktive Aufgabe') + '</div>';
       }
       html += '</section>';
@@ -3180,7 +3227,7 @@
       html += '</div></article>';
     });
 
-    if (!employeeRows.some(function(row) { return row.activeTasks.length > 0; })) {
+    if (!employeeRows.some(function(row) { return row.activeTasks.length > 0 || row.knowledgeActivities.length > 0; })) {
       html += '<p class="team-load-empty team-load-empty-global">Aktuell arbeitet niemand an einer Aufgabe.</p>';
     }
 

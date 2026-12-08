@@ -1687,6 +1687,64 @@ test('Rückfrage wird per Codesuche im verknüpften Repository beantwortet und n
   assert.equal(h.project.aiKnowledge.buildout.steps.goal.answers.length,0);
 });
 
+test('beantwortete Rückfragen eines erledigten Bereichs werden als erledigte Aufgabe mit Teilaufgaben erfasst',async()=>{
+  const h=harness('ollama',{tree:[]});
+  delete h.project.github;
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen');
+  const tasks=[];
+  h.window.DataLayer.getTasks=()=>tasks;
+  h.window.DataLayer.getEmployees=()=>[{id:'e1',name:'Alex'}];
+  h.window.DataLayer.createTask=task=>{const created=Object.assign({id:'task-'+(tasks.length+1)},task);tasks.push(created);return created;};
+  h.window.AuthManager.getCurrentUser=()=>({id:'e1',name:'Alex'});
+  let id=0;
+  h.window.DataLayer.generateId=()=> 'doc-'+(++id);
+  const answers=[
+    '===DOKUMENT===\n# Projektziel & Umfang\n\n## Zweck\nPlattform.\n===ZUSAMMENFASSUNG===\nOk.\n===STATUS===\nunvollständig\n===RÜCKFRAGEN===\n- Wer ist die Zielgruppe? | unklar\n- Was ist das Ziel? | unklar',
+    '===DOKUMENT===\n# Projektziel & Umfang\n\n## Zweck\nPlattform für Agenturen.\n===ZUSAMMENFASSUNG===\nOk.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'
+  ];
+  let calls=0;
+  h.window.LocalOllama.generate=async()=>({markdown:answers[Math.min(calls++,answers.length-1)]});
+  const flush=async()=>{for(let i=0;i<80;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  const click=action=>dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?action:null})}});
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  click('buildout-run');
+  await flush();
+  assert.equal(tasks.length,0);
+  const answer=(index,value)=>dialog.listeners.input({target:{value,getAttribute:name=>name==='data-buildout-answer'?String(index):null}});
+  answer(0,'Eventagenturen');
+  answer(1,'Buchungen vereinfachen');
+  click('buildout-answer');
+  await flush();
+  assert.equal(h.project.aiKnowledge.buildout.steps.goal.status,'done');
+  assert.equal(tasks.length,1);
+  const task=tasks[0];
+  assert.match(task.title,/Projektwissen „Projektziel & Umfang“: Rückfragen der KI beantwortet/);
+  assert.equal(task.status,'done');
+  assert.equal(task.projectId,'p1');
+  assert.equal(task.assigneeId,'e1');
+  assert.equal(task.employeeName,'Alex');
+  assert.ok(task.completedAt);
+  assert.equal(JSON.stringify(task.subtasks.map(subtask=>[subtask.title,subtask.completed,subtask.answer,subtask.assigneeId])),JSON.stringify([
+    ['Wer ist die Zielgruppe?',true,'Eventagenturen','e1'],['Was ist das Ziel?',true,'Buchungen vereinfachen','e1']]));
+  assert.equal(JSON.stringify(task.knowledgeQuestions.map(entry=>[entry.question,entry.answer])),
+    JSON.stringify([['Wer ist die Zielgruppe?','Eventagenturen'],['Was ist das Ziel?','Buchungen vereinfachen']]));
+  assert.match(task.description,/Frage: Wer ist die Zielgruppe\?\n   Antwort: Eventagenturen/);
+  const saved=h.project.aiKnowledge.buildout.steps.goal.answers;
+  assert.ok(saved.every(entry=>entry.taskId===task.id&&entry.employeeId==='e1'));
+  // Marking it done again or losing the taskId link must not create a duplicate task.
+  saved.forEach(entry=>{delete entry.taskId;});
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const second=h.dialogs.at(-1);
+  second.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-run':null})}});
+  await flush();
+  assert.equal(tasks.length,1);
+});
+
 test('Codesuche übernimmt nichts, wenn die Fundstellen die Frage nicht belegen',()=>{
   const {codeAnswer}=harness('ollama',{tree:[]}).window.testBuildout;
   assert.equal(codeAnswer('===ANTWORT===\nNICHT GEFUNDEN\n===BELEGE===\n').found,false);

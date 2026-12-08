@@ -9295,3 +9295,33 @@ body.dl-resizing .dl-screen, body.dl-resizing .ds-main, body.dl-resizing .ds-sid
 .ds-schema-tools input, .ds-schema-choice input { accent-color: var(--accent-blue); }
 .ds-sec .ds-schema-delete { margin-left: auto; color: var(--accent-red); }
 .ds-schema-warning { margin: 4px 0; color: var(--text-secondary); font-size: 11.5px; line-height: 1.4; }
+
+/* Projektwissen-Tätigkeit im Aufgabenverteilungs-Element */
+.team-load-knowledge-item .team-load-task-label .material-symbols-rounded {
+  margin-right: 0.25rem;
+  font-size: 0.85rem;
+  vertical-align: -0.15rem;
+  color: var(--accent-purple);
+}
+
+.team-load-knowledge-detail,
+.team-load-knowledge-questions {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 0.65rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.team-load-knowledge-questions {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  color: var(--accent-yellow);
+  font-weight: 600;
+}
+
+.team-load-knowledge-questions .material-symbols-rounded {
+  font-size: 0.8rem;
+}

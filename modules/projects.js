@@ -6774,6 +6774,62 @@ function ensureKnowledgeBuildout(aiState){
   return buildout;
 }
 
+function currentKnowledgeEmployee(){
+  var auth=getAuthManager();
+  var user=auth&&typeof auth.getCurrentUser==='function'?auth.getCurrentUser():null;
+  return user&&user.id?{id:String(user.id),name:String(user.name||'').trim()}:null;
+}
+
+// Answers to the AI's questions of a finished buildout area become a completed task: the area names the task,
+// every question is a completed subtask, and the questions and answers are stored on the task. Answers already
+// linked to a task (also after a lost progress save) are not recorded twice.
+function recordKnowledgeBuildoutAnswerTasks(projectId,step,item){
+  var data=window.DataLayer;
+  if(!item||item.status!=='done'||!Array.isArray(item.answers)||!data||typeof data.createTask!=='function')return [];
+  var existing=typeof data.getTasks==='function'?(data.getTasks()||[]).filter(function(task){
+    return task&&task.source==='knowledge-buildout'&&String(task.projectId||'')===String(projectId)&&task.knowledgeStepId===step.id;
+  }):[];
+  var pending=item.answers.filter(function(answer){
+    if(!answer||answer.taskId||typeof answer.question!=='string'||!answer.question.trim())return false;
+    var linked=existing.find(function(task){
+      return (task.knowledgeQuestions||[]).some(function(entry){return entry.question===answer.question&&entry.answeredAt===answer.at;});
+    });
+    if(linked)answer.taskId=linked.id;
+    return !linked;
+  });
+  if(!pending.length)return [];
+  var current=currentKnowledgeEmployee();
+  var employees=typeof data.getEmployees==='function'?data.getEmployees()||[]:[];
+  var groups={};
+  pending.forEach(function(answer){
+    var employeeId=String(answer.employeeId||(current&&current.id)||'');
+    (groups[employeeId]=groups[employeeId]||[]).push(answer);
+  });
+  var now=new Date().toISOString();
+  return Object.keys(groups).map(function(employeeId){
+    var answers=groups[employeeId];
+    var employee=employees.find(function(entry){return entry&&String(entry.id)===employeeId;});
+    var employeeName=employee?String(employee.name||''):(current&&current.id===employeeId?current.name:'');
+    var questions=answers.map(function(answer){
+      return {question:answer.question,answer:String(answer.answer||''),answeredAt:answer.at||now,employeeId:employeeId};
+    });
+    var task=data.createTask({
+      title:'Projektwissen „'+step.title+'“: Rückfragen der KI beantwortet',
+      description:'Wissensaufbau-Bereich „'+step.title+'“: '+step.goal+'\n\nRückfragen der KI und Antworten:\n\n'
+        +questions.map(function(entry,index){return (index+1)+'. Frage: '+entry.question+'\n   Antwort: '+entry.answer;}).join('\n\n'),
+      projectId:String(projectId),status:'done',progress:100,completedAt:now,
+      assigneeId:employeeId||null,assigneeIds:employeeId?[employeeId]:[],employeeName:employeeName,
+      labels:['Projektwissen'],source:'knowledge-buildout',knowledgeStepId:step.id,knowledgeQuestions:questions,
+      subtasks:questions.map(function(entry){
+        return {title:Array.from(entry.question).slice(0,500).join(''),completed:true,completedAt:entry.answeredAt,
+          assigneeId:employeeId||undefined,answer:entry.answer};
+      })
+    });
+    answers.forEach(function(answer){answer.taskId=task.id;});
+    return task;
+  });
+}
+
 function knowledgeBuildoutDoneCount(buildout){
   return KNOWLEDGE_BUILDOUT_STEPS.filter(function(step){
     return buildout&&buildout.steps&&buildout.steps[step.id]&&buildout.steps[step.id].status==='done';
@@ -9158,6 +9214,7 @@ function openProjectKnowledgeEditor(projectId,options){
         if(refine){item.refineRounds+=1;item.refinedAt=new Date().toISOString();}
         item.updatedAt=new Date().toISOString();
         item.status=item.questions.length?'questions':(result.complete?'done':'in-progress');
+        recordKnowledgeBuildoutAnswerTasks(projectId,step,item);
         state.buildout.currentStep=step.id;
         delete state.buildoutDrafts[step.id];
         pushBuildoutLog(step.id,step.title+': '+(refine?'verbessert · ':'')+(item.status==='done'?'erledigt':(item.status==='questions'?item.questions.length+' Rückfrage(n)':'Dokument aktualisiert'))
@@ -9340,9 +9397,11 @@ function openProjectKnowledgeEditor(projectId,options){
     if(action==='buildout-code-search'){searchQuestionInCode(step,item,Number(button.getAttribute('data-question-index')));return true;}
     if(action==='buildout-answer'){
       var drafts=state.buildoutDrafts[step.id]||{};
+      var answeredBy=currentKnowledgeEmployee();
       item.questions.forEach(function(question,index){
         var answer=String(drafts[index]||'').trim();
-        item.answers.push({question:question.question,answer:answer||'Unbekannt – bitte als offenen Punkt dokumentieren.',at:new Date().toISOString()});
+        item.answers.push({question:question.question,answer:answer||'Unbekannt – bitte als offenen Punkt dokumentieren.',at:new Date().toISOString(),
+          employeeId:answeredBy?answeredBy.id:''});
       });
       item.questions=[];
       item.status='in-progress';
@@ -9355,7 +9414,8 @@ function openProjectKnowledgeEditor(projectId,options){
       item.status='done';
       item.questions=[];
       item.updatedAt=new Date().toISOString();
-      pushBuildoutLog(step.id,step.title+': manuell als erledigt markiert');
+      var answerTasks=recordKnowledgeBuildoutAnswerTasks(projectId,step,item);
+      pushBuildoutLog(step.id,step.title+': manuell als erledigt markiert'+(answerTasks.length?' · Antworten als erledigte Aufgabe erfasst':''));
       saveBuildoutChange('„'+step.title+'“ als erledigt markiert.',function(){renderBuildout();});
       return true;
     }
