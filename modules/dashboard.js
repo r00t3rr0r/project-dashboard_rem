@@ -476,6 +476,7 @@
 
     // Dashboard zeigt die Projekte als Uebersicht im Lesemodus.
     wrapper.querySelectorAll('input, select, textarea, button').forEach(function(node) {
+      if (node.hasAttribute('data-project-select')) return;
       if (node.hasAttribute('data-project-task-dialog')) return;
       if (node.closest('.project-infohub') || node.matches('[data-action="infohub-tab"]')) return;
       if (node.matches('button[data-action="view-hosting-screenshot"]')) {
@@ -497,19 +498,42 @@
     return wrapper.innerHTML;
   }
 
-  function buildDashboardProjectOverviewLayout(mirrorHtml) {
+  function buildDashboardProjectOverviewLayout(mirrorHtml, selectedId) {
     var wrapper = document.createElement('div');
     wrapper.innerHTML = mirrorHtml || '';
 
     var rows = [];
     var hiddenCount = 0;
+    var allowedIds = [];
     wrapper.querySelectorAll('.project-card').forEach(function(card) {
       var project = window.DataLayer.getProjectById(card.getAttribute('data-project-id'));
       if (project && project.showOnDashboard === false) {
         hiddenCount += 1;
+        card.remove();
         return;
       }
+      allowedIds.push(card.getAttribute('data-project-id'));
+    });
+    wrapper.querySelectorAll('[data-project-select]').forEach(function(button) {
+      if (allowedIds.indexOf(button.getAttribute('data-project-select')) === -1) button.remove();
+    });
 
+    if (!allowedIds.length && hiddenCount) {
+      return '<p class="chart-empty">Keine Projekte für das Dashboard ausgewählt. Die Auswahl erfolgt in der Projektübersicht über „Auf Dashboard anzeigen“.</p>';
+    }
+    if (!allowedIds.length) return '<p class="chart-empty">Keine freigegebenen Projekte vorhanden.</p>';
+
+    var center = wrapper.querySelector('.project-center');
+    var nav = wrapper.querySelector('.project-center-nav');
+    if (!center || !nav) return '<p class="chart-empty">Projektübersicht konnte nicht geladen werden.</p>';
+    var count = nav.querySelector('.project-center-nav-heading span');
+    if (count) count.textContent = allowedIds.length + (allowedIds.length === 1 ? ' Projekt' : ' Projekte');
+    var activeId = allowedIds.indexOf(selectedId) !== -1 ? selectedId : allowedIds[0];
+    if (window.ProjectsModule && typeof window.ProjectsModule.selectProjectCenter === 'function') {
+      window.ProjectsModule.selectProjectCenter(wrapper, activeId);
+    }
+
+    wrapper.querySelectorAll('.project-card').forEach(function(card) {
       card.querySelectorAll('.project-card-head-main > p.text-muted').forEach(function(node) {
         var text = String(node.textContent || '').trim().toLowerCase();
         if (text === 'aus github importiert') {
@@ -518,16 +542,14 @@
       });
 
       rows.push(
-        '<div class="dashboard-project-row">'
+        '<div class="dashboard-project-row"' + (card.hidden ? ' hidden' : '') + '>'
           +card.outerHTML
         +'</div>'
       );
     });
 
-    if (!rows.length && hiddenCount) {
-      return '<p class="chart-empty">Keine Projekte für das Dashboard ausgewählt. Die Auswahl erfolgt in der Projektübersicht über „Auf Dashboard anzeigen“.</p>';
-    }
-    return '<div class="dashboard-projects-layout">' + rows.join('') + '</div>';
+    return '<div class="project-center dashboard-projects-layout" data-selected-project="' + escapeHtml(activeId) + '">'
+      + nav.outerHTML + '<div class="project-center-detail" role="region" aria-label="Projektzentrale">' + rows.join('') + '</div></div>';
   }
 
   var dashboardProjectOverviewHtml = null;
@@ -536,6 +558,9 @@
     if (!container) return;
     if (window.ProjectsModule && typeof window.ProjectsModule.bindInfoHubActions === 'function') {
       window.ProjectsModule.bindInfoHubActions(container);
+    }
+    if (window.ProjectsModule && typeof window.ProjectsModule.bindProjectSelection === 'function') {
+      window.ProjectsModule.bindProjectSelection(container);
     }
     // Eingaben im Projektwissen nicht durch ein Neuzeichnen verwerfen.
     var active = document.activeElement;
@@ -549,10 +574,12 @@
       window.ProjectsModule.render({ fromDashboard: true });
     }
 
+    var currentCenter = container.querySelector('.project-center');
+    var selectedId = currentCenter ? currentCenter.getAttribute('data-selected-project') : '';
     var mirrorHtml = buildDashboardProjectMirrorHtml();
     var html = !mirrorHtml.trim()
       ? '<h3>Projekte</h3><p class="chart-empty">Keine freigegebenen Projekte vorhanden.</p>'
-      : '<h3>Projekte</h3>' + buildDashboardProjectOverviewLayout(mirrorHtml);
+      : '<h3>Projekte</h3>' + buildDashboardProjectOverviewLayout(mirrorHtml, selectedId);
     if (dashboardProjectOverviewHtml === html) return;
     setHtmlIfChanged(container, html);
     dashboardProjectOverviewHtml = html;

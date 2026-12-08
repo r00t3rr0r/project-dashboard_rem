@@ -2525,6 +2525,9 @@ function renderProjectCardHeadSummary(project){
     +renderProjectHeadContact(summary)
     +renderProjectHeadProgress(project,summary)
     +'</div>'
+    +'<section class="project-head-hosting" aria-label="Hosting und Live-Status" data-project-hosting-overview="'+escapeHtml(project.id)+'">'
+    +renderProjectHostingOverview(project)
+    +'</section>'
     +'</div>';
 }
 
@@ -4344,8 +4347,71 @@ function hostingSslInfo(project){
   var notAfter=check&&check.certificate&&check.certificate.notAfter;
   var timestamp=Date.parse(notAfter||'');
   if(!isFinite(timestamp))return null;
-  var days=Math.ceil((timestamp-Date.now())/86400000);
-  return {cls:days<0?'error':(days<=30?'warning':'ok'),text:days<0?'Abgelaufen':days+' Tage',detail:'Läuft ab: '+formatDate(notAfter)};
+  var remaining=timestamp-Date.now();
+  var days=Math.ceil(remaining/86400000);
+  return {cls:remaining<0?'error':(days<=30?'warning':'ok'),text:remaining<0?'Abgelaufen':days+' Tage',detail:'Läuft ab: '+formatDate(notAfter)};
+}
+
+function renderProjectHostingOverview(project){
+  var hosting=project.hosting||{};
+  var check=getLatestHostingCheck(project);
+  var live=hostingStatusInfo(project);
+  var dnsInfo=HOSTING_DNS_INFO[project.id];
+  if(dnsInfo&&dnsInfo.url!==hosting.url)dnsInfo=null;
+  var registration=dnsInfo&&dnsInfo.registration||{};
+  var domain=hosting.domain||registration.domain||(dnsInfo&&dnsInfo.zone)||'';
+  var domainDetail=hosting.domain?'Manuell hinterlegt':(registration.domain?'Registrierte Domain':(domain?'DNS-Zone':''));
+  if(!domain&&hosting.url){
+    var validUrl=safeHostingUrl(hosting.url);
+    if(validUrl){
+      domain=new URL(validUrl).hostname;
+      domainDetail='Live-Host';
+    }else{
+      domainDetail='Live-URL ungültig';
+    }
+  }
+  var dns={cls:'unknown',text:'Noch nicht geprüft',detail:'Keine DNS-Prüfung vorhanden'};
+  var stale=check&&(!isFinite(Date.parse(check.checkedAt))||Date.now()-Date.parse(check.checkedAt)>12*60*1000);
+  var addresses=check&&check.dns&&Array.isArray(check.dns.addresses)?check.dns.addresses:[];
+  if(!hosting.url){
+    dns={cls:'unknown',text:'Keine Live-URL',detail:'Keine automatische DNS-Prüfung'};
+  }else if(HOSTING_CHECKS_ERROR){
+    dns={cls:'warning',text:'Überwachung n. v.',detail:HOSTING_CHECKS_ERROR};
+  }else if(stale){
+    dns={cls:'warning',text:'Prüfung veraltet',detail:addresses.length?addresses.join(', '):'Keine IP-Adresse verfügbar'};
+  }else if(addresses.length){
+    dns={cls:'ok',text:'Aufgelöst',detail:addresses.join(', ')};
+  }else if(check){
+    dns={cls:'unknown',text:'Nicht verfügbar',detail:'Keine IP-Adresse ermittelt'};
+  }else if(dnsInfo&&Array.isArray(dnsInfo.nameservers)&&dnsInfo.nameservers.length){
+    dns={cls:'unknown',text:'DNS-Daten vorhanden',detail:'Nameserver: '+dnsInfo.nameservers.slice(0,2).join(', ')};
+  }
+  var ssl=hostingSslInfo(project);
+  if(!hosting.url){
+    ssl={cls:'unknown',text:'Keine Live-URL',detail:'Kein geprüftes Zertifikat'};
+  }else if(HOSTING_CHECKS_ERROR){
+    ssl={cls:'warning',text:'Überwachung n. v.',detail:HOSTING_CHECKS_ERROR};
+  }else if(/^http:\/\//i.test(hosting.url||'')){
+    ssl={cls:'warning',text:'HTTP-URL',detail:'TLS für diese URL nicht geprüft'};
+  }else if(stale){
+    ssl={cls:'warning',text:'Prüfung veraltet',detail:ssl?ssl.detail:'Kein Zertifikat verfügbar'};
+  }else if(!ssl){
+    ssl={cls:'unknown',text:check?'Nicht verfügbar':'Noch nicht geprüft',
+      detail:check&&check.certificate?'Zertifikatsablauf unbekannt':'Kein geprüftes Zertifikat'};
+  }
+  var items=[
+    {label:'Live-Überwachung',icon:'monitor_heart',cls:live.cls,text:live.text,detail:live.detail},
+    {label:'Domain',icon:'language',cls:domain?'info':'unknown',text:domain||'Nicht hinterlegt',detail:domainDetail||'Keine Domain-Angabe'},
+    {label:'DNS',icon:'dns',cls:dns.cls,text:dns.text,detail:dns.detail},
+    {label:'SSL / TLS',icon:'verified_user',cls:ssl.cls,text:ssl.text,detail:ssl.detail}
+  ];
+  return '<div class="project-head-hosting-title"><span class="material-symbols-rounded" aria-hidden="true">cloud</span><strong>Hosting &amp; Live-Status</strong></div>'
+    +'<div class="project-head-hosting-grid">'+items.map(function(item){
+      return '<div class="project-head-hosting-item is-'+item.cls+'">'
+        +'<span class="project-head-hosting-icon material-symbols-rounded" aria-hidden="true">'+item.icon+'</span>'
+        +'<div class="project-head-hosting-content"><span class="project-head-hosting-label">'+item.label+'</span>'
+        +'<strong>'+escapeHtml(item.text)+'</strong><span class="project-head-hosting-detail">'+escapeHtml(item.detail)+'</span></div></div>';
+    }).join('')+'</div>';
 }
 
 function hostingDeadlines(hosting){
@@ -4521,6 +4587,10 @@ function refreshHostingChecks(){
       var project=window.DataLayer.getProjectById(element.getAttribute('data-hosting-domain-overview'));
       if(project)element.textContent=hostingDomainOverview(project);
     });
+    document.querySelectorAll('[data-project-hosting-overview]').forEach(function(element){
+      var project=window.DataLayer.getProjectById(element.getAttribute('data-project-hosting-overview'));
+      if(project)element.innerHTML=renderProjectHostingOverview(project);
+    });
     document.querySelectorAll('[data-hosting-certificate-summary]').forEach(function(element){
       var project=window.DataLayer.getProjectById(element.getAttribute('data-hosting-certificate-summary'));
       if(project)element.innerHTML=renderHostingCertificateSummary(project,!!element.closest('#dashboard-projects-full'));
@@ -4580,10 +4650,47 @@ function setProjectDashboardVisibility(projectId,visible,input){
   notify(visible?'Projekt wird auf dem Dashboard angezeigt.':'Projekt wird auf dem Dashboard ausgeblendet.','info');
 }
 
+function selectProjectCenter(container,projectId){
+  var center=container&&container.querySelector('.project-center');
+  if(!center)return false;
+  var buttons=center.querySelectorAll('[data-project-select]');
+  var found=false;
+  buttons.forEach(function(button){
+    if(button.getAttribute('data-project-select')===projectId)found=true;
+  });
+  if(!found)return false;
+  center.setAttribute('data-selected-project',projectId);
+  buttons.forEach(function(button){
+    var selected=button.getAttribute('data-project-select')===projectId;
+    button.setAttribute('aria-pressed',String(selected));
+    var marker=button.querySelector('.project-center-selected');
+    if(marker)marker.hidden=!selected;
+  });
+  center.querySelectorAll('.project-center-detail .project-card').forEach(function(card){
+    var selected=card.getAttribute('data-project-id')===projectId;
+    card.hidden=!selected;
+    var row=card.parentElement;
+    if(row&&row.classList.contains('dashboard-project-row'))row.hidden=!selected;
+  });
+  return true;
+}
+
+function bindProjectSelection(container){
+  if(!container||container.__projectSelectionBound)return;
+  container.__projectSelectionBound=true;
+  container.addEventListener('click',function(event){
+    var button=event.target&&event.target.closest?event.target.closest('[data-project-select]'):null;
+    if(!button||!container.contains(button))return;
+    selectProjectCenter(container,button.getAttribute('data-project-select'));
+  });
+}
+
 function renderProjectList(){
   var container=byId('project-list');
   if(!container)return;
 
+  var previousCenter=container.querySelector?container.querySelector('.project-center'):null;
+  var selectedId=previousCenter?previousCenter.getAttribute('data-selected-project'):'';
   var openDetails={};
   container.querySelectorAll('details[data-project-state-key]').forEach(function(detail){
     openDetails[detail.getAttribute('data-project-state-key')]=detail.open;
@@ -4615,7 +4722,23 @@ function renderProjectList(){
     return Date.parse(b.project.createdAt||0)-Date.parse(a.project.createdAt||0);
   });
 
-  var html='';
+  if(!projectsWithMeta.some(function(entry){return String(entry.project.id)===selectedId;})){
+    selectedId=String(projectsWithMeta[0].project.id);
+  }
+  var statusLabels={planning:'Planung',active:'Aktiv',blocked:'Blockiert',done:'Abgeschlossen'};
+  var html='<div class="project-center" data-selected-project="'+escapeHtml(selectedId)+'">'
+    +'<nav class="project-center-nav" aria-label="Projektauswahl"><div class="project-center-nav-heading"><strong>Projektübersicht</strong><span>'+projectsWithMeta.length+(projectsWithMeta.length===1?' Projekt':' Projekte')+'</span></div>'
+    +'<div class="project-center-options">';
+  projectsWithMeta.forEach(function(entry){
+    var project=entry.project;
+    var selected=String(project.id)===selectedId;
+    var status=project.blocked?'blocked':String(project.status||'planning').toLowerCase();
+    html+='<button type="button" class="project-center-option" data-project-select="'+escapeHtml(project.id)+'" aria-pressed="'+selected+'">'
+      +'<span class="project-center-option-title">'+escapeHtml(getProjectTitle(project))+'</span>'
+      +'<span class="project-center-option-meta">'+escapeHtml(statusLabels[status]||status)+'</span>'
+      +'<span class="project-center-selected"'+(selected?'':' hidden')+'>Ausgewählt</span></button>';
+  });
+  html+='</div></nav><div class="project-center-detail" role="region" aria-label="Projektzentrale">';
   projectsWithMeta.forEach(function(entry){
     var project=entry.project;
     var hasEmployeeWork=entry.hasEmployeeActiveTask;
@@ -4642,14 +4765,13 @@ function renderProjectList(){
     var commitPreview=(project.githubCommits||[]).slice(0,5);
     var projectPeriod=[];
     var teamSummary=renderProjectTeamSummary(flow.teamMembers);
-    var statusLabels={planning:'Planung',active:'Aktiv',blocked:'Blockiert',done:'Abgeschlossen'};
     var status=project.blocked?'blocked':String(project.status||'planning').toLowerCase();
     var canResolveProjectBlocker=!(window.DataLayer&&typeof window.DataLayer.canResolveBlocker==='function')||window.DataLayer.canResolveBlocker({
       targetType:'project',
       targetId:project.id
     });
 
-    html+='<article class="project-card'+(hasEmployeeWork?' project-card-active-work':'')+'" data-project-id="'+escapeHtml(project.id)+'" data-project-editable="'+(canEdit?'true':'false')+'" data-has-active-work="'+(hasEmployeeWork?'true':'false')+'">';
+    html+='<article class="project-card'+(hasEmployeeWork?' project-card-active-work':'')+'" data-project-id="'+escapeHtml(project.id)+'" data-project-editable="'+(canEdit?'true':'false')+'" data-has-active-work="'+(hasEmployeeWork?'true':'false')+'"'+(String(project.id)===selectedId?'':' hidden')+'>';
     html+='<div class="project-card-visible-layout">';
     html+='<div class="project-card-head-main project-card-visible">';
     var cardMenu='<details class="project-card-menu">'
@@ -4860,6 +4982,7 @@ function renderProjectList(){
     html+='</article>';
   });
 
+  html+='</div></div>';
   container.innerHTML=html;
   container.querySelectorAll('details[data-project-state-key]').forEach(function(detail){
     var key=detail.getAttribute('data-project-state-key');
@@ -11725,6 +11848,7 @@ function bindListActions(){
   var list=byId('project-list');
   if(!list)return;
 
+  bindProjectSelection(list);
   list.addEventListener('click',function(evt){
     var target=evt.target;
     var screenshotButton=target&&target.closest?target.closest('[data-action="view-hosting-screenshot"], [data-action="refresh-hosting-screenshot"]'):null;
@@ -12008,6 +12132,8 @@ if(window.addEventListener)window.addEventListener('aiProviderChanged',function(
 
 window[NAMESPACE]={
   bindInfoHubActions:bindInfoHubActions,
+  bindProjectSelection:bindProjectSelection,
+  selectProjectCenter:selectProjectCenter,
   render:render,
   renderDashboardHostingStatus:function(project){return renderHostingStatus(project,true);},
   renderDashboardHostingServer:function(project){return renderHostingServerSummary(project,true);},

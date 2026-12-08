@@ -21,7 +21,7 @@ function harness(mode='admin') {
   const context = vm.createContext({window, document, console, URL, Date, fetch:(...args)=>window.testFetch(...args)});
   const source = fs.readFileSync(path.join(__dirname, '../modules/projects.js'), 'utf8').replace(
     'function renderProjectHeadResources(project,flow,canEdit){',
-    'window.hostingTest={renderHostingStatus,renderHostingExpiry,renderProjectHeadResources,renderHostingServerSummary,renderHostingDomainSummary,renderHostingCertificateSummary,renderAutomaticCertificateExpiry,refreshHostingChecks,safeHostingUrl,saveHosting,renderHostingScreenshot,updateHostingScreenshot,ensureHostingScreenshot,screenshotQueue:function(){return HOSTING_SCREENSHOT_QUEUE;},setChecks:function(value){HOSTING_CHECKS=value;},setDnsInfo:function(value){HOSTING_DNS_INFO=value;},setError:function(value){HOSTING_CHECKS_ERROR=value;},setScreenshot:function(id,value){HOSTING_SCREENSHOTS[id]=value;}};\nfunction renderProjectHeadResources(project,flow,canEdit){'
+    'window.hostingTest={renderHostingStatus,renderHostingExpiry,renderProjectHeadResources,renderProjectHostingOverview,renderHostingServerSummary,renderHostingDomainSummary,renderHostingCertificateSummary,renderAutomaticCertificateExpiry,refreshHostingChecks,safeHostingUrl,saveHosting,renderHostingScreenshot,updateHostingScreenshot,ensureHostingScreenshot,screenshotQueue:function(){return HOSTING_SCREENSHOT_QUEUE;},setChecks:function(value){HOSTING_CHECKS=value;},setDnsInfo:function(value){HOSTING_DNS_INFO=value;},setError:function(value){HOSTING_CHECKS_ERROR=value;},setScreenshot:function(id,value){HOSTING_SCREENSHOTS[id]=value;}};\nfunction renderProjectHeadResources(project,flow,canEdit){'
   ).replace(
     "notify('Hosting-Daten gespeichert. Die automatische Prüfung erfolgt innerhalb von fünf Minuten.','info');\n  render();",
     "notify('Hosting-Daten gespeichert. Die automatische Prüfung erfolgt innerhalb von fünf Minuten.','info');"
@@ -109,6 +109,63 @@ test('hosting status ignores results for an old URL and warns when results are s
   assert.match(api.renderHostingStatus(project), /Noch nicht geprüft/);
   api.setChecks({p1:[{url:project.hosting.url, status:'up', checkedAt:new Date(Date.now()-13*60000).toISOString()}]});
   assert.match(api.renderHostingStatus(project), /hosting-status is-warning">Prüfung veraltet/);
+});
+
+test('hosting overview displays live, domain, DNS and TLS information without treating a host as a registered domain', () => {
+  const api = harness();
+  const project = {id:'p1', hosting:{url:'https://demo.example/'}};
+  api.setChecks({p1:[{
+    url:project.hosting.url, status:'up', checkedAt:new Date().toISOString(), httpStatus:200, responseMs:10,
+    dns:{addresses:['8.8.8.8']}, certificate:{notAfter:new Date(Date.now()+60*86400000).toISOString()}
+  }]});
+  let html = api.renderProjectHostingOverview(project);
+  assert.match(html, /Live-Überwachung<\/span><strong>Erreichbar/);
+  assert.match(html, /Domain<\/span><strong>demo\.example<\/strong><span[^>]*>Live-Host/);
+  assert.match(html, /DNS<\/span><strong>Aufgelöst<\/strong><span[^>]*>8\.8\.8\.8/);
+  assert.match(html, /SSL \/ TLS<\/span><strong>60 Tage/);
+  api.setDnsInfo({p1:{url:project.hosting.url,registration:{domain:'example.test'}}});
+  html = api.renderProjectHostingOverview(project);
+  assert.match(html, /example\.test<\/strong><span[^>]*>Registrierte Domain/);
+});
+
+test('hosting overview distinguishes stale, missing, expired and unsafe data', () => {
+  const api = harness();
+  const project = {id:'p1', hosting:{url:'https://example.com/'}};
+  const check = {url:project.hosting.url, status:'up', checkedAt:new Date(Date.now()-13*60000).toISOString(),
+    dns:{addresses:['8.8.8.8']}, certificate:{notAfter:new Date(Date.now()+60*86400000).toISOString()}};
+  api.setChecks({p1:[check]});
+  let html = api.renderProjectHostingOverview(project);
+  assert.equal((html.match(/Prüfung veraltet/g) || []).length, 3);
+  assert.doesNotMatch(html, /Aufgelöst|60 Tage/);
+  check.checkedAt = new Date().toISOString();
+  check.certificate.notAfter = new Date(Date.now()-60000).toISOString();
+  html = api.renderProjectHostingOverview(project);
+  assert.match(html, /is-error[\s\S]*SSL \/ TLS<\/span><strong>Abgelaufen/);
+  project.hosting.url = 'http://example.com/';
+  html = api.renderProjectHostingOverview(project);
+  assert.match(html, /HTTP-URL/);
+  assert.doesNotMatch(html, /8\.8\.8\.8|Abgelaufen/);
+  project.hosting = {domain:'<example>'};
+  api.setError('offline');
+  html = api.renderProjectHostingOverview(project);
+  assert.match(html, /&lt;example&gt;/);
+  assert.match(html, /Keine Live-URL/);
+  assert.doesNotMatch(html, /Überwachung n\. v\./);
+});
+
+test('hosting overview refreshes in both project and dashboard without rerendering their cards', async () => {
+  const api = harness();
+  const project = {id:'p1', hosting:{url:'https://example.com/'}};
+  const nodes = [0,1].map(() => ({innerHTML:'', getAttribute:()=>project.id}));
+  api.configureRefresh(project, {checks:{p1:[{
+    url:project.hosting.url, status:'redirect', checkedAt:new Date().toISOString(), httpStatus:302, responseMs:15
+  }]}}, {'[data-project-hosting-overview]':nodes});
+  await api.refreshHostingChecks();
+  for (const node of nodes) {
+    assert.match(node.innerHTML, /Weiterleitung/);
+    assert.match(node.innerHTML, /SSL \/ TLS<\/span><strong>Nicht verfügbar/);
+    assert.doesNotMatch(node.innerHTML, /Erreichbar/);
+  }
 });
 
 test('redirects and errors never appear as an available live project', () => {

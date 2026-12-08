@@ -8,13 +8,19 @@ function harness(projects, tasks, events = []) {
   const list = {
     html: '',
     details: [],
+    selectedId: '',
     get innerHTML() { return this.html; },
     set innerHTML(value) {
       this.html = value;
+      this.selectedId = (value.match(/data-selected-project="([^"]+)"/) || [])[1] || '';
       this.details = Array.from(value.matchAll(/<details class="[^"]*" data-project-state-key="([^"]+)"( open)?>/g), match => ({
         key: match[1], open: !!match[2],
         getAttribute() { return this.key; }
       }));
+    },
+    querySelector(selector) {
+      return selector === '.project-center' && this.selectedId
+        ? {getAttribute: () => this.selectedId} : null;
     },
     querySelectorAll() { return this.details; }
   };
@@ -43,8 +49,53 @@ function harness(projects, tasks, events = []) {
   const source = fs.readFileSync(path.join(__dirname, '../modules/projects.js'), 'utf8')
     .replace('var projectPageWasActive=false;', 'window.renderProjectListTest=renderProjectList;\nvar projectPageWasActive=false;');
   vm.runInNewContext(source, {window, document, console, URL, Date});
-  return {list, render: window.renderProjectListTest};
+  return {list, render: window.renderProjectListTest, api: window.ProjectsModule};
 }
+
+test('project center keeps one selected detail and falls back when the selection disappears', () => {
+  const projects = [{id:'one', title:'Alpha'}, {id:'two', title:'Beta'}];
+  const h = harness(projects, []);
+  h.render();
+  assert.match(h.list.html, /data-project-select="one" aria-pressed="true"/);
+  assert.match(h.list.html, /data-project-select="two" aria-pressed="false"/);
+  assert.match(h.list.html, /data-project-id="two"[^>]* hidden>/);
+  h.list.selectedId = 'two';
+  h.render();
+  assert.match(h.list.html, /data-project-select="two" aria-pressed="true"/);
+  assert.match(h.list.html, /data-project-id="one"[^>]* hidden>/);
+  projects.pop();
+  h.render();
+  assert.equal(h.list.selectedId, 'one');
+});
+
+test('switching a center updates only its selection and visible detail, including dashboard rows', () => {
+  const h = harness([], []);
+  const buttons = ['one', 'two'].map(id => ({
+    id, attrs: {}, marker: {hidden: false},
+    getAttribute(name) { return name === 'data-project-select' ? this.id : this.attrs[name]; },
+    setAttribute(name, value) { this.attrs[name] = value; },
+    querySelector() { return this.marker; }
+  }));
+  const cards = ['one', 'two'].map(id => ({
+    hidden: false,
+    getAttribute() { return id; },
+    parentElement: {hidden: false, classList: {contains: name => name === 'dashboard-project-row'}}
+  }));
+  const center = {
+    attrs: {},
+    setAttribute(name, value) { this.attrs[name] = value; },
+    querySelectorAll(selector) { return selector === '[data-project-select]' ? buttons : cards; }
+  };
+  const container = {querySelector: () => center};
+  assert.equal(h.api.selectProjectCenter(container, 'two'), true);
+  assert.equal(center.attrs['data-selected-project'], 'two');
+  assert.deepEqual(buttons.map(button => button.attrs['aria-pressed']), ['false', 'true']);
+  assert.deepEqual(buttons.map(button => button.marker.hidden), [true, false]);
+  assert.deepEqual(cards.map(card => card.hidden), [true, false]);
+  assert.deepEqual(cards.map(card => card.parentElement.hidden), [true, false]);
+  assert.equal(h.api.selectProjectCenter(container, 'missing'), false);
+  assert.equal(center.attrs['data-selected-project'], 'two');
+});
 
 test('compact cards show project-specific status and task, with detail sections collapsed by default', () => {
   const h = harness([
