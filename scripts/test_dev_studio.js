@@ -1539,6 +1539,10 @@ test('schema selections remain usable while deletion is blocked and can be delet
   state.busy='';
   await api.deleteTestDataObjects(session);
   assert.equal(calls.length,0);
+  session.verification.runtimeState={state:'stopped'};
+  await api.deleteTestDataObjects(session);
+  assert.equal(calls.length,0);
+  session.verification.runtimeState={state:'running'};
   click('testdata-use-sqlite');
   await new Promise(setImmediate);
   assert.equal(data.config.engine,'sqlite');

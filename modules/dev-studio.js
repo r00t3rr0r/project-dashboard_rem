@@ -3901,10 +3901,10 @@ function renderTestDataCard(session,caps){
     +(selected.length===objects.length?' checked':'')+(state.deleting?' disabled':'')+'> Alle auswählen</label>'
     +'<button type="button" class="btn btn-secondary ds-schema-delete" data-ds-action="testdata-delete-objects"'+(deleteLocked||!selected.length?' disabled':'')+'>'+icon('delete')+'Auswahl löschen ('+selected.length+')</button></div>'
     +(deleteBlockers.length?'<p class="ds-schema-warning" role="status">'+esc(deleteBlockers.join(' '))+'</p>':'')
-    +'<div class="ds-schema-tools">'
+    +(serverActive||config.engine==='command'?'<div class="ds-schema-tools">'
     +(serverActive?'<button type="button" class="btn btn-secondary" data-ds-action="runtime-stop"'+(busy?' disabled':'')+'>'+icon('stop')+'Prüfserver stoppen</button>':'')
     +(config.engine==='command'?'<button type="button" class="btn btn-secondary" data-ds-action="testdata-use-sqlite"'+(busy||state.loading?' disabled':'')+' title="Künftige Importe auf die angezeigte SQLite-Datei umstellen">'+icon('database')+'SQLite als Zieldatenbank verwenden</button>':'')
-    +'</div>'
+    +'</div>':'')
     +'<p class="ds-schema-warning">Tabellen werden mit Inhalt, Indizes und Triggern gelöscht. Importe und Vorbereitung bleiben erhalten und können Daten erneut anlegen.</p>'
     +'<ul class="ds-schema-list">'+schema.tables.map(function(table){
       return '<li><label class="ds-schema-choice">'+objectChoice('table',table.name)+'<span><code>'+esc(table.name)+'</code><b>'+table.rows.toLocaleString('de-DE')+(table.rows===1?' Zeile':' Zeilen')+'</b></span></label><small>'+esc(table.columns.map(function(column){return column.name+(column.pk?' (PK)':'');}).join(', '))
@@ -7077,9 +7077,12 @@ function handleAction(action,target){
       return;
     }
     case 'testdata-refresh':loadTestData(session);return;
-    case 'testdata-use-sqlite':
-      if(isRunning(session)||testdataState(session).busy||testdataState(session).loading)return;
-      saveTestDataConfig(session,{engine:'sqlite'});return;
+    case 'testdata-use-sqlite':{
+      var sqliteState=testdataState(session);
+      if(isRunning(session)||sqliteState.busy||sqliteState.loading)return;
+      sqliteState.busy='Zieldatenbank wird auf SQLite umgestellt …';render();
+      saveTestDataConfig(session,{engine:'sqlite'}).finally(function(){sqliteState.busy='';render();});return;
+    }
     case 'testdata-probe':probeTestDb(session);return;
     case 'testdata-adopt':
       saveTestDataConfig(session,{target:target.getAttribute('data-target')}).then(function(){
