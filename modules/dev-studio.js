@@ -3749,6 +3749,11 @@ async function generateTestData(session){
 async function importTestDataSoon(session){
   var v=ensureVerification(session);
   v.testEnv.resetNext=true;v.testEnv.skipped=null;
+  var data=testdataState(session).data,config=data&&data.config;
+  if(config&&config.engine==='command'&&!String(config.command||'').trim()){
+    var message='Import-Befehl fehlt. Unter „Testdatenbank → Zieldatenbank“ Befehl eintragen oder SQLite auswählen; danach erneut einspielen.';
+    log(session,'error','Testdatenbank',message);toast(message,true);scheduleSave(session);render();return;
+  }
   var rt=v.runtimeState&&v.runtimeState.state;
   if(rt==='running'||rt==='starting'||rt==='preparing'){
     log(session,'info','Testdatenbank','Testdaten werden eingespielt – der Prüfserver startet neu.');
@@ -3858,7 +3863,13 @@ function renderTestDataCard(session,caps){
       ?'<label class="ds-field"><span>Import-Befehl je Datei ($TESTDATA_FILE, $TESTDATA_KIND, $TESTDATA_TABLE)</span><input type="text" class="ds-mono" data-ds-field="testdata-command" value="'+esc(config.command)+'" placeholder="psql &quot;$DATABASE_URL&quot; -f &quot;$TESTDATA_FILE&quot;"'+locked+'></label>'
       :'<label class="ds-field"><span>Pfad der Testdatenbank</span><input type="text" class="ds-mono" list="ds-testdb-targets" data-ds-field="testdata-target" value="'+esc(config.target)+'" placeholder="z. B. data/app.sqlite"'+locked+'>'
         +'<datalist id="ds-testdb-targets">'+targets.map(function(item){return '<option value="'+esc(item)+'">';}).join('')+'</datalist></label>')
-    +'</div>';
+    +'</div>'
+    +(config.engine==='command'&&!String(config.command||'').trim()
+      ?'<p class="ds-error" role="status">'+icon('error')+'Import-Befehl fehlt. Befehl eintragen oder für eine SQLite-Datei das Ziel umstellen'
+        +(config.target?' auf <code>'+esc(config.target)+'</code>.':'; anschließend den SQLite-Pfad eintragen.')
+        +' Danach Testdaten erneut einspielen bzw. den Prüfserver neu starten.</p>'
+        +'<div class="ds-schema-tools"><button type="button" class="btn btn-secondary" data-ds-action="testdata-use-sqlite"'+(busy||state.loading?' disabled':'')+'>'+icon('database')+'SQLite als Zieldatenbank verwenden</button></div>'
+      :'');
   var add='<div class="ds-testdb-add">'
     +'<div class="ds-dropzone" data-ds-drop="testdata"><span class="ds-dropzone-head">'+icon('upload_file')+'<strong>Datei hochladen</strong></span>'
     +'<small>SQLite, SQL-Dump, JSON oder CSV (max. 50 MB) – hierher ziehen oder auswählen</small>'
@@ -4369,7 +4380,8 @@ async function startRuntime(session){
   if(state.state!=='running'){
     if(state.setupState==='failed'){
       var setupTail=setupLogTail(session,8).split('\n').join(' | ');
-      throw new Error((state.error||'Vorbereitung fehlgeschlagen.')+(setupTail?' Letzte Ausgabe: …'+setupTail.slice(-500):'')+' Vorbereitung im Bereich „Testzugänge & Vorbereitung“ anpassen.');
+      throw new Error((state.error||'Vorbereitung fehlgeschlagen.')+(setupTail?' Letzte Ausgabe: …'+setupTail.slice(-500):'')
+        +(state.error&&state.error.indexOf('Testdatenbank konnte nicht eingespielt werden:')===0?'':' Vorbereitung im Bereich „Testzugänge & Vorbereitung“ anpassen.'));
     }
     var tail=(v.runtimeLogs||[]).slice(-6).map(function(entry){return entry.text;}).join(' | ');
     throw new Error((state.error||'Der Prüfserver ist nicht gestartet.')+(tail?' Letzte Ausgabe: …'+tail.slice(-400):'')+' Startbefehl/Installation im Bereich „Isolierter Prüfserver“ anpassen und erneut prüfen.');

@@ -1437,6 +1437,42 @@ test('a JSON upload in "complete database" mode is turned into a database, its m
   assert.ok(html.includes('/api/dev/testdata/download?sessionId='+session.id+'&amp;id=td-2'));
 });
 
+test('missing external import command offers SQLite and does not restart the running server',async()=>{
+  const calls=[];
+  const data={ok:true,config:{target:'data/app.sqlite',engine:'command',command:''},datasets:[],
+    targets:['data/app.sqlite'],schema:{exists:false,tables:[]}};
+  const fetch=async(url,init)=>{
+    const body=init&&typeof init.body==='string'?JSON.parse(init.body):null;
+    calls.push({url,body});
+    if(url.startsWith('/api/dev/testdata/upload')){
+      data.datasets=[{id:'one',name:'base.sqlite',kind:'sqlite',mode:'replace',size:8192}];
+      return {ok:true,status:200,json:async()=>({ok:true,dataset:data.datasets[0]})};
+    }
+    if(url==='/api/dev/testdata/config')data.config.engine=body.engine;
+    return {ok:true,status:200,json:async()=>data};
+  };
+  const {api}=load({fetch});
+  const session=api.createSession({id:'p1',title:'Dashboard',github:{owner:'a',repo:'b'}});
+  api.sessions[session.id]=session;api.ui.sessionId=session.id;
+  api.ensureVerification(session).runtimeState={state:'running'};
+  await api.uploadTestData(session,{name:'base.sqlite',size:8192});
+  assert.equal(session.verification.testEnv.resetNext,true);
+  assert.ok(!calls.some(call=>call.url.startsWith('/api/dev/runtime/')));
+  assert.ok(!calls.some(call=>call.url==='/api/dev/capabilities'),'no live verification was started');
+  const html=api.renderTestDataCard(session,{runtimeEnabled:true});
+  assert.match(html,/Import-Befehl fehlt/);
+  assert.match(html,/SQLite als Zieldatenbank verwenden/);
+  assert.ok(session.log.some(entry=>/Import-Befehl fehlt/.test(entry.msg)));
+  const listeners={};
+  api.bindRoot({addEventListener:(name,fn)=>{listeners[name]=fn;},contains:()=>true});
+  const target={disabled:false,getAttribute:name=>name==='data-ds-action'?'testdata-use-sqlite':null};
+  target.closest=()=>target;
+  listeners.click({target,preventDefault(){}});
+  await new Promise(setImmediate);
+  assert.equal(data.config.engine,'sqlite');
+  assert.deepEqual(calls.find(call=>call.url==='/api/dev/testdata/config').body,{sessionId:session.id,engine:'sqlite'});
+});
+
 test('test logins and test data are grouped into labelled sections in calendar legend colors',()=>{
   const {api}=load({fetch:async()=>({ok:true,status:200,json:async()=>({ok:true,config:{},datasets:[],targets:[],schema:{exists:false,tables:[]}})})});
   const session=api.createSession({id:'p1',title:'Dashboard',github:{owner:'acme',repo:'dash'}});

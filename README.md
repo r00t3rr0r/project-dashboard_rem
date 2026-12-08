@@ -458,6 +458,8 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    die Karte zeigt Tabellen und Zeilen und exportiert die Testdatenbank; sie wird nie committet. Unter „Aktueller Inhalt“
    können einzelne oder alle Tabellen und Views markiert werden. Zum Löschen nach Bestätigung muss der Prüfserver
    gestoppt und SQLite als Zieldatenbank ausgewählt sein; entsprechende Schritte werden direkt angezeigt.
+   Für eine externe Datenbank muss unter „Zieldatenbank“ ein Import-Befehl hinterlegt sein; für eine SQLite-Datei
+   stattdessen SQLite auswählen und den Prüfserver nach einer Änderung erneut starten.
    Gespeicherte Importe und Vorbereitungsskripte bleiben erhalten und können die Daten beim nächsten Start wieder anlegen.
    Ob der Prüfserver
    wirklich die Testdatenbank nutzt, weist eine Datenbank-Sonde in der Anwendung nach (geöffnete Dateien bzw.

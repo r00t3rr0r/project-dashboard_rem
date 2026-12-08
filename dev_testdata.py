@@ -675,9 +675,10 @@ def apply(workspace, testdata, phase, env, log, run_command, exclude):
     if not items:
         return None
     if engine == 'command':
-        command = config.get('command') or ''
+        command = (config.get('command') or '').strip()
         if not command:
-            raise TestDataError('Für Datenbanken außer SQLite fehlt der Import-Befehl (z. B. psql "$DATABASE_URL" -f "$TESTDATA_FILE").')
+            raise TestDataError('Für Datenbanken außer SQLite fehlt der Import-Befehl. Unter „Testdatenbank → Zieldatenbank“ '
+                                'einen Import-Befehl eintragen oder SQLite auswählen und den Prüfserver erneut starten.')
         for item in items:
             extra = dict(env, TESTDATA_FILE=item['path'], TESTDATA_KIND=item['kind'], TESTDATA_TABLE=item.get('table', ''))
             if item['kind'] == 'script':

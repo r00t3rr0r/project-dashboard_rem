@@ -232,6 +232,21 @@ class TestDataTest(unittest.TestCase):
         with open(os.path.join(self.work, 'data', 'imported.txt')) as handle:
             self.assertEqual(handle.read(), 'INSERT INTO t VALUES (1);\n')
 
+    def test_missing_external_import_command_can_be_corrected_to_sqlite(self):
+        store, sid = self.store, 'session-td01'
+        dev_testdata.configure(store, sid, target='data/app.sqlite', engine='command')
+        dev_testdata.add_upload(store, sid, 'base.sqlite',
+                                sqlite_bytes('CREATE TABLE records (id INTEGER PRIMARY KEY); INSERT INTO records VALUES (42);'))
+        state = self.boot()
+        self.assertEqual((state['state'], state['setupState']), ('failed', 'failed'))
+        self.assertIn('Zieldatenbank', state['error'])
+        self.assertIn('SQLite', state['error'])
+        self.assertFalse(os.path.exists(os.path.join(self.work, 'data', 'app.sqlite')))
+        dev_testdata.configure(store, sid, engine='sqlite')
+        state = self.boot()
+        self.assertEqual((state['state'], state['setupState']), ('running', 'done'), state.get('error'))
+        self.assertEqual(self.rows('SELECT id FROM records'), [(42,)])
+
 
     def test_generator_trial_runs_on_a_copy_and_reports_rows_and_errors(self):
         connection = sqlite3.connect(os.path.join(self.work, 'data', 'app.sqlite'))
