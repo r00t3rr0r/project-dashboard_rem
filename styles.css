@@ -9030,3 +9030,11 @@ body.dl-resizing .dl-screen, body.dl-resizing .ds-main, body.dl-resizing .ds-sid
 .ds-sec .ds-testdb-target .ds-field > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ds-sec .btn { display: inline-flex; align-items: center; gap: 4px; padding: 5px 11px; font-size: 12.5px; }
 .ds-sec .btn .material-symbols-rounded { font-size: 17px; }
+.ds-schema-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 4px; }
+.ds-schema-tools label, .ds-schema-choice { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.ds-schema-choice { min-width: 0; cursor: pointer; }
+.ds-schema-choice > span { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
+.ds-schema-choice code { overflow-wrap: anywhere; }
+.ds-schema-tools input, .ds-schema-choice input { accent-color: var(--accent-blue); }
+.ds-sec .ds-schema-delete { margin-left: auto; color: var(--accent-red); }
+.ds-schema-warning { margin: 4px 0; color: var(--text-secondary); font-size: 11.5px; line-height: 1.4; }

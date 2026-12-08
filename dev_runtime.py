@@ -15,6 +15,7 @@ preparation or start are excluded locally via .git/info/exclude, so test data ne
 
 import atexit
 import collections
+import contextlib
 import hashlib
 import http.client
 import json
@@ -56,6 +57,22 @@ _DROPPED_ENV_PREFIXES = ('PROJECT_DASHBOARD_', 'OLLAMA_', 'GITHUB_', 'GH_', 'AWS
 
 _runtimes = {}
 _lock = threading.RLock()
+_operation_locks = {}
+
+
+def _operation_lock(session_id):
+    with _lock:
+        return _operation_locks.setdefault(session_id, threading.RLock())
+
+
+@contextlib.contextmanager
+def stopped_session(session_id):
+    """Prevent runtime start/stop while changing an explicitly stopped instance."""
+    with _operation_lock(session_id):
+        with _lock:
+            if session_id in _runtimes:
+                raise RuntimeError_('Bitte den Prüfserver vor dem Löschen stoppen.', status=409)
+        yield
 
 
 class RuntimeError_(Exception):
@@ -150,6 +167,7 @@ class _Runtime(object):
         self.logs = collections.deque(maxlen=MAX_LOG_LINES)
         self.log_seq = 0
         self.process = None
+        self.boot_thread = None
         self.exit_code = None
         self.error = ''
         self.started_at = _now()
@@ -1004,6 +1022,13 @@ def _watch_exit(runtime):
 
 def start(session_id, path, start_command, install_command='', ready_path='/', setup_command='', env=None, setup_script=None,
           reset_setup=False, testdata=None):
+    with _operation_lock(session_id):
+        return _start(session_id, path, start_command, install_command, ready_path, setup_command, env, setup_script,
+                      reset_setup, testdata)
+
+
+def _start(session_id, path, start_command, install_command='', ready_path='/', setup_command='', env=None, setup_script=None,
+           reset_setup=False, testdata=None):
     start_command = str(start_command or '').strip()
     install_command = str(install_command or '').strip()
     setup_command = str(setup_command or '').strip()
@@ -1018,7 +1043,9 @@ def start(session_id, path, start_command, install_command='', ready_path='/', s
         raise RuntimeError_('Der Bereitschaftspfad muss mit / beginnen.')
     if not os.path.isdir(path):
         raise RuntimeError_('Arbeitskopie nicht gefunden.', status=404)
-    stop(session_id)
+    stopped = stop(session_id)
+    if stopped.get('portFree') is False or stopped.get('leftoverProcesses', 0):
+        raise RuntimeError_('Der vorherige Prüfserver konnte nicht vollständig gestoppt werden.', status=409)
     with _lock:
         active = [item for item in _runtimes.values() if item.state in ('installing', 'preparing', 'starting', 'running')]
         if len(active) >= MAX_RUNTIMES:
@@ -1026,14 +1053,20 @@ def start(session_id, path, start_command, install_command='', ready_path='/', s
         runtime = _Runtime(session_id, path, start_command, install_command, ready_path, setup_command, env, setup_script,
                            bool(reset_setup), testdata)
         _runtimes[session_id] = runtime
-    threading.Thread(target=_boot, args=(runtime,), daemon=True).start()
+    runtime.boot_thread = threading.Thread(target=_boot, args=(runtime,), daemon=True)
+    runtime.boot_thread.start()
     return runtime.snapshot()
 
 
 def stop(session_id):
     """Stops the runtime with its whole process tree and reports whether its port was released."""
+    with _operation_lock(session_id):
+        return _stop(session_id)
+
+
+def _stop(session_id):
     with _lock:
-        runtime = _runtimes.pop(session_id, None)
+        runtime = _runtimes.get(session_id)
         if not runtime:
             return {'ok': True, 'state': 'stopped'}
         runtime.stopping = True
@@ -1041,10 +1074,19 @@ def stop(session_id):
     survivors = _kill(process)
     port_free, escaped = _release_port(runtime)
     survivors |= escaped
+    if runtime.boot_thread:
+        runtime.boot_thread.join(timeout=10)
+        if runtime.boot_thread.is_alive():
+            raise RuntimeError_('Die Vorbereitung wird noch beendet. Bitte den Prüfserver erneut stoppen.', status=409)
     with _lock:
-        runtime.state = 'stopped'
-    runtime.log('Gestoppt' + ('' if port_free else ' – Port ' + str(runtime.port) + ' ist weiterhin belegt') + '.', 'system')
-    return {'ok': True, 'state': 'stopped', 'port': runtime.port, 'portFree': port_free, 'leftoverProcesses': len(survivors)}
+        if port_free and not survivors:
+            runtime.state = 'stopped'
+            _runtimes.pop(session_id, None)
+        else:
+            runtime.state = 'failed'
+            runtime.error = 'Prüfserver konnte nicht vollständig gestoppt werden.'
+    runtime.log('Gestoppt.' if runtime.state == 'stopped' else runtime.error, 'system')
+    return {'ok': True, 'state': runtime.state, 'port': runtime.port, 'portFree': port_free, 'leftoverProcesses': len(survivors)}
 
 
 def status(session_id, since=0):

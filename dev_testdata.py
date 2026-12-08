@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import sqlite3
@@ -360,16 +361,63 @@ def inspect(workspace, target):
         return {'exists': True, 'error': str(exc), 'tables': []}
     try:
         tables = []
+        shadow = {row[1] for row in connection.execute('PRAGMA table_list') if row[2] == 'shadow'}
         for (name, sql) in connection.execute("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"):
+            if name in shadow:
+                continue
             columns = [{'name': row[1], 'type': row[2], 'pk': bool(row[5])} for row in connection.execute('PRAGMA table_info("' + name.replace('"', '""') + '")')]
             count = connection.execute('SELECT COUNT(*) FROM "' + name.replace('"', '""') + '"').fetchone()[0]
             foreign = [{'column': row[3], 'table': row[2], 'to': row[4]} for row in connection.execute('PRAGMA foreign_key_list("' + name.replace('"', '""') + '")')]
             tables.append({'name': name, 'rows': count, 'columns': columns, 'foreignKeys': foreign, 'sql': (sql or '')[:2000]})
-        return {'exists': True, 'size': os.path.getsize(path), 'tables': tables[:200]}
+        views = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='view' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        return {'exists': True, 'size': os.path.getsize(path), 'tables': tables, 'views': views}
     except sqlite3.Error as exc:
         return {'exists': True, 'error': str(exc), 'tables': []}
     finally:
         connection.close()
+
+
+def delete_objects(workspace, config, target, objects):
+    """Drop exactly the selected SQLite tables and views in a single transaction."""
+    if config.get('engine', 'sqlite') != 'sqlite':
+        raise TestDataError('Das Löschen ist nur für SQLite-Testdatenbanken verfügbar.')
+    target = _validate_target(target)
+    if not target or target != _validate_target(config.get('target')):
+        raise TestDataError('Die Zieldatenbank wurde geändert. Bitte aktualisieren und erneut auswählen.', status=409)
+    if not isinstance(objects, list) or not objects:
+        raise TestDataError('Bitte mindestens eine Tabelle oder View auswählen.')
+    if any(not isinstance(item, dict) or item.get('type') not in ('table', 'view')
+           or not isinstance(item.get('name'), str) or not item['name'] for item in objects):
+        raise TestDataError('Ungültige Auswahl.')
+    selections = [(item['type'], item['name']) for item in objects]
+    if len(set(selections)) != len(selections):
+        raise TestDataError('Die Auswahl enthält doppelte Einträge.')
+    root = os.path.realpath(workspace)
+    path = os.path.realpath(os.path.join(root, target))
+    git_dir = os.path.realpath(os.path.join(root, '.git'))
+    if (os.path.commonpath([root, path]) != root or os.path.commonpath([git_dir, path]) == git_dir
+            or not os.path.isfile(path) or os.stat(path).st_nlink != 1):
+        raise TestDataError('Die Testdatenbank muss eine eigene Datei innerhalb der Arbeitskopie sein.')
+    connection = None
+    try:
+        connection = sqlite3.connect(Path(path).as_uri() + '?mode=rw', uri=True, timeout=10)
+        connection.execute('PRAGMA foreign_keys=OFF')
+        connection.execute('BEGIN IMMEDIATE')
+        shadow = {row[1] for row in connection.execute('PRAGMA table_list') if row[2] == 'shadow'}
+        available = set(connection.execute("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view') "
+                                           "AND name NOT LIKE 'sqlite_%'").fetchall())
+        if any(item not in available or item[1] in shadow for item in selections):
+            raise TestDataError('Die Datenbankstruktur hat sich geändert. Bitte aktualisieren und erneut auswählen.', status=409)
+        for kind, name in sorted(selections, key=lambda item: item[0] != 'view'):
+            quoted = '"' + name.replace('"', '""') + '"'
+            connection.execute('DROP ' + ('VIEW ' if kind == 'view' else 'TABLE ') + quoted)
+        connection.commit()
+        return {'ok': True, 'deleted': objects}
+    except sqlite3.Error as exc:
+        raise TestDataError('Löschen fehlgeschlagen: ' + str(exc)[:400])
+    finally:
+        if connection:
+            connection.close()
 
 
 def sample_rows(workspace, target, per_table=2, max_chars=6000):

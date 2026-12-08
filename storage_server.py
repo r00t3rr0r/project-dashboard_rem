@@ -3316,6 +3316,12 @@ class StorageHandler(BaseHTTPRequestHandler):
             elif path == '/api/dev/testdata/remove':
                 dev_workspace.validate_session_id(session_id)
                 result = dev_testdata.remove(DEV_TESTDATA_DIR, session_id, str(payload.get('id') or ''))
+            elif path == '/api/dev/testdata/delete-objects':
+                session_id = dev_workspace.validate_session_id(session_id)
+                workspace = dev_workspace.require_workspace(DEV_WORKSPACE_DIR, session_id)[0]
+                with dev_runtime.stopped_session(session_id):
+                    config = dev_testdata.load(DEV_TESTDATA_DIR, session_id)['config']
+                    result = dev_testdata.delete_objects(workspace, config, payload.get('target'), payload.get('objects'))
             elif path == '/api/dev/syntax':
                 result = dev_workspace.syntax_check_changes(DEV_WORKSPACE_DIR, session_id)
             elif path.startswith('/api/dev/copilot/'):

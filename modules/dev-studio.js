@@ -3543,7 +3543,7 @@ var MODEL_TERMS=['CREATE TABLE','create_table','kv_store','sqlite3.connect','mod
 var MAX_GENERATOR_REPAIRS=2;
 
 function testdataState(session){
-  if(!ui.testdata[session.id])ui.testdata[session.id]={data:null,loading:false,error:'',mode:'replace',size:'medium',prompt:'',view:{},busy:''};
+  if(!ui.testdata[session.id])ui.testdata[session.id]={data:null,loading:false,error:'',mode:'replace',size:'medium',prompt:'',view:{},busy:'',selectedObjects:[]};
   return ui.testdata[session.id];
 }
 
@@ -3553,6 +3553,11 @@ async function loadTestData(session,samples){
   try{
     var data=await api('GET','/api/dev/testdata?sessionId='+encodeURIComponent(session.id)+(samples?'&samples=1':''));
     state.data=data;state.error='';
+    if(state.selectionTarget!==data.config.target)state.selectedObjects=[];
+    state.selectionTarget=data.config.target;
+    var available=(data.schema&&data.schema.tables||[]).map(function(table){return 'table:'+table.name;})
+      .concat((data.schema&&data.schema.views||[]).map(function(name){return 'view:'+name;}));
+    state.selectedObjects=(state.selectedObjects||[]).filter(function(item){return available.indexOf(item.type+':'+item.name)!==-1;});
     // A database found in the working copy becomes the target until the user picks another.
     if(!data.config.target&&data.targets&&data.targets.length&&!samples){
       state.data=await api('POST','/api/dev/testdata/config',{sessionId:session.id,target:data.targets[0]});
@@ -3761,6 +3766,25 @@ async function viewTestData(session,id){
   render();
 }
 
+async function deleteTestDataObjects(session){
+  var state=testdataState(session),data=state.data,objects=(state.selectedObjects||[]).slice();
+  var rt=ensureVerification(session).runtimeState||{};
+  if(isRunning(session)||state.busy||!data||!objects.length)return;
+  if(rt.state&&rt.state!=='stopped'){toast('Bitte zuerst den Prüfserver stoppen.',true);return;}
+  var target=data.config.target;
+  var names=objects.map(function(item){return (item.type==='view'?'View: ':'Tabelle: ')+item.name;}).join('\n');
+  if(!window.confirm('Unwiderruflich aus „'+target+'“ löschen?\n\n'+names
+    +'\n\nTabellen einschließlich aller Zeilen, zugehöriger Indizes und Trigger werden entfernt. Verbleibende Views und Fremdschlüssel können ungültig werden. Gespeicherte Importe und Vorbereitungsskripte bleiben erhalten und können Daten beim nächsten Start wiederherstellen.'))return;
+  state.busy='Ausgewählte Tabellen und Views werden gelöscht …';render();
+  try{
+    await api('POST','/api/dev/testdata/delete-objects',{sessionId:session.id,target:target,objects:objects});
+    state.selectedObjects=[];
+    log(session,'success','Testdatenbank',objects.length+' Tabellen/Views aus „'+target+'“ gelöscht. Gespeicherte Importe und Vorbereitung bleiben erhalten.');
+    if(!await loadTestData(session))toast('Gelöscht, aber der aktuelle Datenbankstand konnte nicht geladen werden.',true);
+  }catch(error){log(session,'error','Testdatenbank','Löschen fehlgeschlagen: '+error.message);toast('Löschen: '+error.message,true);}
+  finally{state.busy='';render();}
+}
+
 async function probeTestDb(session,quiet){
   var state=testdataState(session);
   try{
@@ -3859,10 +3883,23 @@ function renderTestDataCard(session,caps){
         +(item.kind!=='sqlite'?'<button type="button" class="ds-icon-btn" data-ds-action="testdata-view" data-id="'+esc(item.id)+'" title="Inhalt anzeigen" aria-label="Inhalt anzeigen">'+icon(state.view[item.id]!==undefined?'visibility_off':'visibility')+'</button>':'')
         +'<button type="button" class="ds-icon-btn" data-ds-action="testdata-remove" data-id="'+esc(item.id)+'" title="Entfernen" aria-label="Entfernen"'+locked+'>'+icon('delete')+'</button></span></li>';
     }).join('')+'</ol>':'<p class="ds-empty-note">'+icon('info')+'Noch keine Testdaten – oben eine Datei hochladen oder einen Generator erstellen.</p>';
-  var content=schema.exists&&schema.tables.length?'<details class="ds-acc-more" data-ds-keep="testdb-schema"><summary>'+icon('expand_more')+'Tabellen anzeigen</summary><ul class="ds-schema-list">'+schema.tables.map(function(table){
-      return '<li><span><code>'+esc(table.name)+'</code><b>'+table.rows.toLocaleString('de-DE')+(table.rows===1?' Zeile':' Zeilen')+'</b></span><small>'+esc(table.columns.map(function(column){return column.name+(column.pk?' (PK)':'');}).join(', '))
+  var objects=(schema.tables||[]).map(function(table){return {type:'table',name:table.name};})
+    .concat((schema.views||[]).map(function(name){return {type:'view',name:name};}));
+  var selected=state.selectedObjects||[],serverActive=rt.state&&rt.state!=='stopped';
+  var deleteLocked=locked||serverActive||config.engine==='command';
+  function selectedObject(type,name){return selected.some(function(item){return item.type===type&&item.name===name;});}
+  function objectChoice(type,name){return '<input type="checkbox" id="ds-object-'+type+'-'+esc(encodeURIComponent(name))+'" data-ds-field="testdata-object" data-object-type="'+type+'" data-object-name="'+esc(name)+'"'
+    +(selectedObject(type,name)?' checked':'')+(deleteLocked?' disabled':'')+' aria-label="'+esc((type==='view'?'View ':'Tabelle ')+name+' auswählen')+'">';}
+  var content=schema.exists&&objects.length?'<details class="ds-acc-more" data-ds-keep="testdb-schema"><summary>'+icon('expand_more')+'Tabellen und Views anzeigen</summary>'
+    +'<div class="ds-schema-tools"><label>'+ '<input type="checkbox" data-ds-field="testdata-objects-all"'
+    +(selected.length===objects.length?' checked':'')+(deleteLocked?' disabled':'')+'> Alle auswählen</label>'
+    +'<button type="button" class="btn btn-secondary ds-schema-delete" data-ds-action="testdata-delete-objects"'+(deleteLocked||!selected.length?' disabled':'')+'>'+icon('delete')+'Auswahl löschen ('+selected.length+')</button></div>'
+    +'<p class="ds-schema-warning">'+(serverActive?'Prüfserver zuerst stoppen. ':'')+'Tabellen werden mit Inhalt, Indizes und Triggern gelöscht. Importe und Vorbereitung bleiben erhalten und können Daten erneut anlegen.</p>'
+    +'<ul class="ds-schema-list">'+schema.tables.map(function(table){
+      return '<li><label class="ds-schema-choice">'+objectChoice('table',table.name)+'<span><code>'+esc(table.name)+'</code><b>'+table.rows.toLocaleString('de-DE')+(table.rows===1?' Zeile':' Zeilen')+'</b></span></label><small>'+esc(table.columns.map(function(column){return column.name+(column.pk?' (PK)':'');}).join(', '))
         +(table.foreignKeys.length?' · FK: '+table.foreignKeys.map(function(key){return key.column+'→'+key.table;}).join(', '):'')+'</small></li>';
-    }).join('')+'</ul></details>':'<p class="ds-empty-note">'+icon('info')+'Die Testdatenbank existiert noch nicht – sie entsteht beim ersten Start bzw. Einspielen.</p>';
+    }).join('')+(schema.views||[]).map(function(name){return '<li><label class="ds-schema-choice">'+objectChoice('view',name)+'<span><code>'+esc(name)+'</code><b>View</b></span></label></li>';}).join('')+'</ul></details>'
+    :'<p class="ds-empty-note">'+icon('info')+(schema.exists?'Keine Tabellen oder Views vorhanden.':'Die Testdatenbank existiert noch nicht – sie entsteht beim ersten Start bzw. Einspielen.')+'</p>';
   return '<section class="ds-card ds-testdb"><h4>'+icon('database')+'Testdatenbank <span class="ds-round-state is-'+chip[0]+'">'+esc(chip[1])+'</span></h4>'
     +'<p class="ds-card-lead">Die Daten, mit denen der Prüfserver läuft. Wird nie committet.</p>'
     +'<div class="ds-card-toolbar"><button type="button" class="btn btn-primary" data-ds-action="testdata-import"'+(locked||!data.datasets.length?' disabled':'')+' title="Alle Testdaten jetzt in die Prüfinstanz einspielen (startet den Prüfserver neu)">'+icon('upload')+'Jetzt einspielen</button>'
@@ -4336,11 +4373,16 @@ async function startRuntime(session){
 async function stopRuntime(session,reason){
   var v=ensureVerification(session),result=null;
   try{result=await api('POST','/api/dev/runtime/stop',{sessionId:session.id});}
-  catch(error){log(session,'warn','Prüfserver','Stoppen fehlgeschlagen: '+error.message);}
+  catch(error){log(session,'warn','Prüfserver','Stoppen fehlgeschlagen: '+error.message);toast('Prüfserver: '+error.message,true);render();return false;}
+  if(result.state!=='stopped'||result.portFree===false||result.leftoverProcesses){
+    v.runtimeState={state:'failed'};
+    log(session,'warn','Prüfserver','Prüfserver konnte nicht vollständig gestoppt werden.');
+    toast('Prüfserver konnte nicht vollständig gestoppt werden.',true);render();return false;
+  }
   v.runtimeState={state:'stopped'};v.runtimeSignature='';
-  if(result&&result.portFree===false)log(session,'warn','Prüfserver','Gestoppt, aber Port '+result.port+' ist noch belegt – ein Prozess des Projekts hat sich nicht beenden lassen.');
-  else if(reason)log(session,'info','Prüfserver',reason);
+  if(reason)log(session,'info','Prüfserver',reason);
   render();
+  return true;
 }
 
 async function runApiTests(session,round){
@@ -7012,7 +7054,7 @@ function handleAction(action,target){
       return;
     case 'runtime-stop':
       delete liveChecks[session.id];
-      stopRuntime(session).then(function(){log(session,'info','Prüfserver','Gestoppt.');});return;
+      stopRuntime(session).then(function(stopped){if(stopped)log(session,'info','Prüfserver','Gestoppt.');});return;
     case 'live-connect':openLiveVerification(session);return;
     case 'copy-text':
       if(navigator.clipboard)navigator.clipboard.writeText(target.getAttribute('data-text')||'').then(function(){toast('Kopiert.');},function(){toast('Kopieren nicht möglich.',true);});
@@ -7035,6 +7077,7 @@ function handleAction(action,target){
     case 'testdata-import':if(!isRunning(session))importTestDataSoon(session);return;
     case 'testdata-convert':if(!isRunning(session))convertTestData(session,target.getAttribute('data-id'));return;
     case 'testdata-view':viewTestData(session,target.getAttribute('data-id'));return;
+    case 'testdata-delete-objects':deleteTestDataObjects(session);return;
     case 'testdata-remove':
       if(isRunning(session))return;
       api('POST','/api/dev/testdata/remove',{sessionId:session.id,id:target.getAttribute('data-id')})
@@ -7171,7 +7214,17 @@ function handleField(target){
     if(key==='taskKind')render();
   }else if(field.indexOf('testdata-')===0){
     var tdState=testdataState(session),tdKey=field.slice(9);
-    if(tdKey==='prompt')tdState.prompt=String(value);
+    if(tdKey==='object'){
+      var type=target.getAttribute('data-object-type'),name=target.getAttribute('data-object-name');
+      tdState.selectedObjects=(tdState.selectedObjects||[]).filter(function(item){return item.type!==type||item.name!==name;});
+      if(value)tdState.selectedObjects.push({type:type,name:name});
+      render();
+    }else if(tdKey==='objects-all'){
+      var schema=tdState.data&&tdState.data.schema||{};
+      tdState.selectedObjects=value?(schema.tables||[]).map(function(table){return {type:'table',name:table.name};})
+        .concat((schema.views||[]).map(function(name){return {type:'view',name:name};})):[];
+      render();
+    }else if(tdKey==='prompt')tdState.prompt=String(value);
     else if(tdKey==='size')tdState.size=String(value);
     else if(tdKey==='mode')tdState.mode=String(value);
     else if(tdKey==='engine'){if(!tdState.data||tdState.data.config.engine!==String(value))saveTestDataConfig(session,{engine:String(value)});}
@@ -7256,7 +7309,8 @@ function bindRoot(root){
     handleAction(action,target);
   });
   root.addEventListener('input',function(event){
-    if(event.target.hasAttribute('data-ds-field'))handleField(event.target);
+    if(event.target.hasAttribute('data-ds-field')&&event.target.getAttribute('data-ds-field')!=='testdata-object'
+      &&event.target.getAttribute('data-ds-field')!=='testdata-objects-all')handleField(event.target);
   });
   root.addEventListener('dragover',function(event){
     var zone=event.target.closest&&event.target.closest('[data-ds-drop]');
@@ -7347,6 +7401,7 @@ window.DevStudio={
   },
   _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
+    deleteTestDataObjects:deleteTestDataObjects,
     parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,copilotFeed:copilotFeed,editStreamFeed:editStreamFeed,liveFeedItems:liveFeedItems,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderRoundPanel:renderRoundPanel,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,liveCheckSteps:liveCheckSteps,testDbContext:testDbContext,generateTestData:generateTestData,buildGeneratorPrompt:buildGeneratorPrompt,renderTestDataCard:renderTestDataCard,convertTestData:convertTestData,uploadTestData:uploadTestData,renderTestEnvCard:renderTestEnvCard,liveAccountsStrip:liveAccountsStrip,testdataState:testdataState,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}
 };
 

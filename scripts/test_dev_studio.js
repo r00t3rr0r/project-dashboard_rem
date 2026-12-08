@@ -1456,6 +1456,41 @@ test('test logins and test data are grouped into labelled sections in calendar l
   assert.deepEqual(db.match(/ds-sec-title"><strong>[^<]+/g).map(item=>item.split('<strong>')[1]),['Zieldatenbank','Testdaten hinzufügen','Einspielreihenfolge','Aktueller Inhalt']);
 });
 
+test('selected test database objects require confirmation and are disabled while the server runs',async()=>{
+  const calls=[],confirmations=[];
+  let confirmed=false;
+  const data={ok:true,config:{target:'data/app.sqlite',engine:'sqlite',command:''},datasets:[],targets:[],
+    schema:{exists:true,size:8192,tables:[{name:'orders',rows:2,columns:[],foreignKeys:[]},{name:'keep',rows:1,columns:[],foreignKeys:[]}],views:['order_view']}};
+  const fetch=async(url,init)=>{
+    calls.push({url,body:init&&init.body?JSON.parse(init.body):null});
+    return {ok:true,status:200,json:async()=>url.startsWith('/api/dev/testdata?')?data:{ok:true}};
+  };
+  const {api}=load({fetch,confirm:message=>{confirmations.push(message);return confirmed;}});
+  const session=api.createSession({id:'p1',title:'Dashboard',github:{owner:'acme',repo:'dash'}});
+  api.ensureVerification(session);
+  const state=api.testdataState(session);
+  state.data=data;
+  state.selectedObjects=[{type:'table',name:'orders'},{type:'view',name:'order_view'}];
+  const html=api.renderTestDataCard(session,{runtimeEnabled:true});
+  assert.match(html,/data-object-name="orders" checked/);
+  assert.match(html,/data-object-name="order_view" checked/);
+  assert.match(html,/Auswahl löschen \(2\)/);
+  await api.deleteTestDataObjects(session);
+  assert.equal(calls.length,0);
+  assert.match(confirmations[0],/Tabelle: orders[\s\S]*View: order_view[\s\S]*Importe und Vorbereitungsskripte bleiben erhalten/);
+  session.verification.runtimeState={state:'running'};
+  assert.match(api.renderTestDataCard(session,{runtimeEnabled:true}),/Prüfserver zuerst stoppen/);
+  await api.deleteTestDataObjects(session);
+  assert.equal(calls.length,0);
+  session.verification.runtimeState={state:'stopped'};
+  confirmed=true;
+  await api.deleteTestDataObjects(session);
+  const request=calls.find(call=>call.url==='/api/dev/testdata/delete-objects');
+  assert.deepEqual(request.body.objects,[{type:'table',name:'orders'},{type:'view',name:'order_view'}]);
+  assert.equal(request.body.target,'data/app.sqlite');
+  assert.equal(state.selectedObjects.length,0);
+});
+
 test('the check step tells whether the instance uses the test database and the test plan sees its current tables',async()=>{
   const {api}=load();
   const check=(db,extra={})=>Object.fromEntries(api.liveCheckSteps(Object.assign({runtime:{startCommand:'npm start'},rt:{state:'running',phase:'running',port:4700,db},check:{},live:null,testEnv:{accounts:[]}},extra)).map(step=>[step.id,step.state+': '+step.detail])).db;

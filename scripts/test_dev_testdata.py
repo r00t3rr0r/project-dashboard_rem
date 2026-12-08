@@ -1,16 +1,21 @@
 import json
+import contextlib
+import io
 import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import dev_runtime  # noqa: E402
 import dev_testdata  # noqa: E402
+import storage_server  # noqa: E402
 
 APP = '''
 import http.server, os
@@ -67,6 +72,100 @@ class TestDataTest(unittest.TestCase):
             return connection.execute(sql).fetchall()
         finally:
             connection.close()
+
+    def test_selectively_deletes_tables_and_views_only_from_the_stopped_test_database(self):
+        sid = 'session-td01'
+        config = {'target': 'data/app.sqlite', 'engine': 'sqlite'}
+        path = os.path.join(self.work, config['target'])
+        with contextlib.closing(sqlite3.connect(path)) as connection:
+            connection.executescript('CREATE TABLE "odd name" (id INTEGER); INSERT INTO "odd name" VALUES (1);'
+                                     'CREATE TABLE keep (id INTEGER); INSERT INTO keep VALUES (2);'
+                                     'CREATE INDEX ix ON "odd name"(id);'
+                                     'CREATE VIEW v AS SELECT * FROM "odd name";')
+        schema = dev_testdata.inspect(self.work, config['target'])
+        self.assertEqual(schema['views'], ['v'])
+        selected = [{'type': 'table', 'name': 'odd name'}, {'type': 'view', 'name': 'v'}]
+        with self.assertRaises(dev_testdata.TestDataError):
+            dev_testdata.delete_objects(self.work, config, config['target'], selected + [{'type': 'table', 'name': 'missing'}])
+        self.assertEqual(self.rows('SELECT id FROM "odd name"'), [(1,)])
+        with self.assertRaises(dev_testdata.TestDataError):
+            dev_testdata.delete_objects(self.work, config, 'data/other.sqlite', selected)
+        outside = os.path.join(self.tmp.name, 'outside.sqlite')
+        with contextlib.closing(sqlite3.connect(outside)) as connection:
+            connection.execute('CREATE TABLE private_data (id INTEGER)')
+        os.symlink(outside, os.path.join(self.work, 'data', 'link.sqlite'))
+        with self.assertRaises(dev_testdata.TestDataError):
+            dev_testdata.delete_objects(self.work, {'target': 'data/link.sqlite'}, 'data/link.sqlite',
+                                        [{'type': 'table', 'name': 'private_data'}])
+        self.assertEqual(self.boot()['state'], 'running')
+        with self.assertRaises(dev_runtime.RuntimeError_):
+            with dev_runtime.stopped_session(sid):
+                dev_testdata.delete_objects(self.work, config, config['target'], selected)
+        dev_runtime.stop(sid)
+        with dev_runtime.stopped_session(sid):
+            dev_testdata.delete_objects(self.work, config, config['target'], selected)
+        self.assertEqual(self.rows('SELECT id FROM keep'), [(2,)])
+        self.assertEqual(self.rows("SELECT name FROM sqlite_master WHERE name IN ('odd name', 'v', 'ix')"), [])
+        with dev_runtime.stopped_session(sid):
+            dev_testdata.delete_objects(self.work, config, config['target'], [{'type': 'table', 'name': 'keep'}])
+        self.assertEqual(dev_testdata.inspect(self.work, config['target'])['tables'], [])
+
+    def test_stop_waits_for_in_progress_database_preparation(self):
+        started, release, stopped = threading.Event(), threading.Event(), threading.Event()
+        errors = []
+
+        def delayed_import(_runtime, _env, phase):
+            if phase == 'base':
+                started.set()
+                if not release.wait(5):
+                    raise AssertionError('Preparation was not released')
+
+        def stop():
+            try:
+                dev_runtime.stop('session-td01')
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                stopped.set()
+
+        with mock.patch.object(dev_runtime, '_import_testdata', side_effect=delayed_import):
+            dev_runtime.start('session-td01', self.work, sys.executable + ' app.py', setup_command='true')
+            self.assertTrue(started.wait(5))
+            thread = threading.Thread(target=stop)
+            thread.start()
+            try:
+                self.assertFalse(stopped.wait(0.2))
+            finally:
+                release.set()
+                thread.join(10)
+            self.assertTrue(stopped.is_set())
+            self.assertEqual(errors, [])
+            with dev_runtime.stopped_session('session-td01'):
+                self.assertEqual(dev_runtime.status('session-td01')['state'], 'stopped')
+
+    def test_delete_objects_route_uses_the_session_configuration_and_requires_admin(self):
+        sid = 'session-td01'
+        dev_testdata.configure(self.store, sid, target='data/app.sqlite')
+        path = os.path.join(self.work, 'data', 'app.sqlite')
+        with contextlib.closing(sqlite3.connect(path)) as connection:
+            connection.execute('CREATE TABLE chosen (id INTEGER)')
+        payload = {'sessionId': sid, 'target': 'data/app.sqlite', 'objects': [{'type': 'table', 'name': 'chosen'}]}
+        body = json.dumps(payload).encode()
+        handler = object.__new__(storage_server.StorageHandler)
+        handler.headers = {'Content-Length': str(len(body))}
+        handler.rfile = io.BytesIO(body)
+        with mock.patch.object(handler, '_require_admin', return_value=True), \
+                mock.patch.object(handler, '_send_json') as send, \
+                mock.patch.object(storage_server, 'DEV_TESTDATA_DIR', self.store), \
+                mock.patch.object(storage_server.dev_workspace, 'require_workspace', return_value=(self.work, {})):
+            handler._handle_dev_post('/api/dev/testdata/delete-objects')
+        self.assertEqual(send.call_args.args[0]['deleted'], payload['objects'])
+        self.assertEqual(dev_testdata.inspect(self.work, 'data/app.sqlite')['tables'], [])
+        handler.rfile = io.BytesIO(body)
+        with mock.patch.object(handler, '_require_admin', return_value=False), \
+                mock.patch.object(storage_server.dev_testdata, 'delete_objects') as delete:
+            handler._handle_dev_post('/api/dev/testdata/delete-objects')
+        delete.assert_not_called()
 
     def test_imports_uploaded_files_and_generators_into_the_test_database_without_committing_it(self):
         store, sid = self.store, 'session-td01'

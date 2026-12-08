@@ -455,7 +455,10 @@ ein Entwicklungsfenster für das Projekt. Ablauf:
    in `kv_store`), alles Übrige wird zu neuen Tabellen mit Spaltentypen, Primärschlüsseln, Untertabellen für
    verschachtelte Listen und Fremdschlüsseln; die erzeugte Datei lässt sich herunterladen. Die Daten werden bei der Vorbereitung in
    die Testdatenbank der Prüfinstanz eingespielt (Pfad der SQLite-Datei bzw. Import-Befehl für andere Datenbanken),
-   die Karte zeigt Tabellen und Zeilen und exportiert die Testdatenbank; sie wird nie committet. Ob der Prüfserver
+   die Karte zeigt Tabellen und Zeilen und exportiert die Testdatenbank; sie wird nie committet. Unter „Aktueller Inhalt“
+   können bei gestopptem Prüfserver einzelne oder alle Tabellen und Views markiert und nach Bestätigung gelöscht werden.
+   Gespeicherte Importe und Vorbereitungsskripte bleiben erhalten und können die Daten beim nächsten Start wieder anlegen.
+   Ob der Prüfserver
    wirklich die Testdatenbank nutzt, weist eine Datenbank-Sonde in der Anwendung nach (geöffnete Dateien bzw.
    Verbindungen mit Host, Port und System); andere Dateien, entfernte Datenbanken und Datenbanken außerhalb der
    Arbeitskopie werden als Fehler gemeldet. Schema und Beispielzeilen werden nach jedem Start neu gelesen und an alle
