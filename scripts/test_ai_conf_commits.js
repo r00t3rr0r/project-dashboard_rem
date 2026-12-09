@@ -398,7 +398,7 @@ for(const hostname of ['127.0.0.1','dashboard.example']){
       const suggestions=calls++===0
         ?[{note:'commit-1',titleDe:'Anmeldung',titleEn:'new:login'}]
         :[{titleDe:'Anmeldung mit verbesserter Sitzungsprüfung',titleEn:'Improved login and session handling',descriptionDe:'Anmeldung korrigiert',descriptionEn:'Fixed login'}];
-      return {ok:true,json:async()=>hostname==='127.0.0.1'?{response:JSON.stringify({taskSuggestions:suggestions})}:{draft:{taskSuggestions:suggestions}}};
+      return {ok:true,json:async()=>({response:JSON.stringify({taskSuggestions:suggestions})})};
     };
     vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../modules/local-ollama.js'),'utf8'),h.sandbox);
     const groups=await h.api.groupCommitTopics(h.project,[{sha,message:'Login fix',title:'Anmeldung',titleEn:'Login',descriptionDe:'Korrigiert',descriptionEn:'Fixed'}]);
@@ -883,12 +883,12 @@ for(const hostname of ['127.0.0.1','dashboard.example']){
     harness.sandbox.fetch=async(url,init)=>{
       const request=JSON.parse(init.body);
       requests.push({url,request});
-      const body=hostname==='127.0.0.1'?{response:JSON.stringify({taskSuggestions:[suggestion]})}:{draft:{taskSuggestions:[suggestion]}};
+      const body={response:JSON.stringify({taskSuggestions:[suggestion]})};
       return {ok:true,json:async()=>body};
     };
     vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../modules/local-ollama.js'),'utf8'),harness.sandbox);
     const result=await harness.api.translateCommitBatch(harness.project,[commit]);
-    const prompt=hostname==='127.0.0.1'?requests[0].request.prompt:requests[0].request.promptConfig.prompt;
+    const prompt=requests[0].request.prompt;
     assert(prompt.includes(commit.message.replace('\n\n','\\n\\n')));
     assert(prompt.includes(commit.sha));
     assert.equal(result[0].title,'Anmeldefehler behoben');

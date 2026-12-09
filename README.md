@@ -616,20 +616,51 @@ Die bestehende Secret- und .env-Verwaltung speichert Inhalte unverschlüsselt, a
 
 ### 1) Ollama auf jedem Besucher-Rechner
 
+„Ollama (lokal)“ prüft und nutzt ausschließlich `http://127.0.0.1:11434` beziehungsweise `http://localhost:11434` auf dem Rechner, auf dem der Browser läuft – nicht den Dashboard-Server. Der Browser ruft Ollama direkt auf und verarbeitet die Ergebnisse im Dashboard; Ollama muss dafür weder aus dem Internet noch vom Server erreichbar sein. Kein Zugriff oder eine Browser-Blockade wird als offline angezeigt; es erfolgt kein Server-Fallback.
+
+Voraussetzungen je Endgerät:
+
+1. **Dashboard über HTTPS öffnen:** `https://178.105.213.50/app.html`. Browser blockieren den Zugriff von `http://`-Seiten auf `127.0.0.1` grundsätzlich; über `http://` erscheint daher ein entsprechender Hinweis.
+2. **Zertifikat einmalig als vertrauenswürdig installieren** (siehe unten).
+3. **Browser:** Chrome, Edge oder Firefox. Beim ersten Zugriff fragt der Browser nach dem Zugriff auf Geräte im lokalen Netzwerk; diesen erlauben. Safari blockiert HTTP-Aufrufe an `127.0.0.1` von HTTPS-Seiten und wird für lokales Ollama nicht unterstützt.
+4. **Ollama mit erlaubter Dashboard-Origin starten:** `OLLAMA_ORIGINS` muss die genaue Origin enthalten (Protokoll und gegebenenfalls Port, mehrere Werte kommasepariert). Sonst lehnt Ollama die Anfragen mit 403 ab.
+
 ```bash
 ollama pull hf.co/HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4_K_M
-OLLAMA_ORIGINS="http://178.105.213.50,http://178.105.213.50:8766" ollama serve
+OLLAMA_ORIGINS="https://178.105.213.50" ollama serve
 ```
 
-`OLLAMA_ORIGINS` muss auf jedem Endgerät die genaue Origin enthalten, unter der das Dashboard geöffnet wird (einschließlich Protokoll und gegebenenfalls Port). Bei mehreren Origins werden die Werte kommasepariert angegeben. „Ollama (lokal)“ prüft und nutzt auch bei einem entfernt geöffneten Dashboard ausschließlich `http://127.0.0.1:11434` beziehungsweise `http://localhost:11434` auf dem jeweiligen Browser-Rechner, nicht auf dem Dashboard-Server. Ollama und ein geeignetes Textmodell müssen dort installiert und gestartet sein. Kein Zugriff oder eine Browser-Blockade wird als offline angezeigt; es erfolgt kein Server-Fallback.
-
-Der Browser muss den Zugriff auf Loopback und gegebenenfalls auf das lokale Netzwerk zulassen. Je nach Browser und Sicherheitsrichtlinien kann ein entferntes Dashboard daran gehindert werden; dann die Browser-Berechtigungen und `OLLAMA_ORIGINS` prüfen. Unter Windows kann `OLLAMA_ORIGINS` als Umgebungsvariable gesetzt werden; Ollama danach vollständig neu starten.
-
-Bei Verwendung der Ollama-App unter macOS muss die Variable vor dem vollstaendigen Neustart der App gesetzt werden:
+Ollama-App unter macOS (danach die App vollständig beenden und neu starten):
 
 ```bash
-launchctl setenv OLLAMA_ORIGINS "http://178.105.213.50,http://178.105.213.50:8766"
+launchctl setenv OLLAMA_ORIGINS "https://178.105.213.50"
 ```
+
+Windows (PowerShell; danach Ollama über das Tray-Symbol beenden und neu starten):
+
+```powershell
+setx OLLAMA_ORIGINS "https://178.105.213.50"
+```
+
+Die Modellkonfiguration wird zentral gespeichert. Im Routing-Modus „Automatisch nach Aufgabe“ verwendet lokales Ollama ein verfügbares Textmodell des aktuellen Endgeräts, wenn die zentral gewählten Modelle dort fehlen. Bei erzwungenem Primärmodell oder explizitem Fallback müssen die ausgewählten Modelle auf dem jeweiligen Gerät vorhanden sein.
+
+#### HTTPS mit selbst signiertem Zertifikat
+
+Auf dem Live-Server terminiert nginx HTTPS auf Port 443 (`/etc/nginx/conf.d/projekt-dashboard.conf`, gemeinsame Proxy-Regeln in `/etc/nginx/snippets/projekt-dashboard-locations.conf`); HTTP auf Port 80 und 8766 bleibt unverändert erreichbar. Das Zertifikat liegt unter `/etc/nginx/tls/` (privater Schlüssel nur für root lesbar), gilt für `178.105.213.50` und `100.115.87.89` und ist bis März 2029 gültig. Es ist ein reines Server-Zertifikat (`CA:FALSE`) und kann daher keine Zertifikate für andere Seiten ausstellen.
+
+Installation auf einem Endgerät:
+
+1. `http://178.105.213.50/projekt-dashboard.crt` herunterladen.
+2. SHA-256-Fingerprint prüfen; er muss lauten:
+   `31:5E:A7:F5:8A:3E:47:FC:34:D0:A8:D8:6D:CB:EE:87:90:AE:1C:A8:87:ED:20:6E:40:AA:0D:11:0E:32:47:CF`
+   - macOS: `openssl x509 -in ~/Downloads/projekt-dashboard.crt -noout -fingerprint -sha256`
+   - Windows (PowerShell): `(Get-PfxCertificate "$HOME\Downloads\projekt-dashboard.crt").GetCertHashString('SHA256')`
+3. Als vertrauenswürdig installieren:
+   - macOS: `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Downloads/projekt-dashboard.crt`
+   - Windows (PowerShell als Administrator): `Import-Certificate -FilePath "$HOME\Downloads\projekt-dashboard.crt" -CertStoreLocation Cert:\LocalMachine\Root`
+4. Browser vollständig neu starten und `https://178.105.213.50/app.html` öffnen; es darf keine Zertifikatswarnung erscheinen. Firefox übernimmt das Zertifikat unter macOS und Windows aus dem Systemspeicher.
+
+Eine bloß weggeklickte Zertifikatswarnung reicht nicht zuverlässig, da Browser auf Seiten mit Zertifikatsfehlern Berechtigungen einschränken können. Wird das Zertifikat erneuert, ändert sich der Fingerprint, und es muss auf allen Geräten neu installiert werden. Die Session-Cookies erhalten bei Anmeldung über HTTPS automatisch das Flag `Secure`.
 
 #### Ollama-Instanzen im Tailscale-VPN
 

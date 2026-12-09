@@ -188,7 +188,7 @@ Die Pruefung und Zusammenfuehrung erfolgen atomar: unabhaengige Objektfelder und
 
 ## Lokale KI API (Besucher-Rechner)
 
-„Ollama (lokal)“ prüft und nutzt unabhängig von der Dashboard-Adresse direkt `http://127.0.0.1:11434` beziehungsweise `http://localhost:11434` auf dem Endgerät des Browsers. Dafür muss Ollama die Dashboard-Origin über `OLLAMA_ORIGINS` erlauben und der Browser den Zugriff auf Loopback zulassen; es gibt keinen Fallback auf den Server. Ist eine Tailscale-Instanz gewählt („Ollama (Tailscale 100.68.192.31)" bzw. „Ollama (Tailscale 100.95.253.36)"), gehen alle Ollama-Anfragen (auch `GET /api/ai/health`) mit dem Header `X-Ollama-Instance: tailscale` bzw. `tailscale-2` an den Storage-Server, der sie an `OLLAMA_TAILSCALE_URLS` bzw. `OLLAMA_TAILSCALE_2_URLS` statt an `OLLAMA_BASE_URLS` weiterleitet. Claude und ChatGPT werden vom Browser direkt aufgerufen.
+„Ollama (lokal)“ prüft und nutzt unabhängig von der Dashboard-Adresse direkt `http://127.0.0.1:11434` beziehungsweise `http://localhost:11434` auf dem Endgerät des Browsers. Dafür muss das Dashboard über HTTPS geöffnet sein (Browser blockieren den Zugriff von `http://`-Seiten), Ollama die Dashboard-Origin über `OLLAMA_ORIGINS` erlauben und der Browser den Zugriff auf das lokale Netzwerk zulassen; es gibt keinen Fallback auf den Server. Ist eine Tailscale-Instanz gewählt („Ollama (Tailscale 100.68.192.31)" bzw. „Ollama (Tailscale 100.95.253.36)"), gehen alle Ollama-Anfragen (auch `GET /api/ai/health`) mit dem Header `X-Ollama-Instance: tailscale` bzw. `tailscale-2` an den Storage-Server, der sie an `OLLAMA_TAILSCALE_URLS` bzw. `OLLAMA_TAILSCALE_2_URLS` statt an `OLLAMA_BASE_URLS` weiterleitet. Claude und ChatGPT werden vom Browser direkt aufgerufen.
 
 ### `GET /api/ai/instances`
 

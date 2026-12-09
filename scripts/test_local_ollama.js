@@ -314,9 +314,58 @@ test('remote dashboard checks and uses the browser device, never the server loca
   assert.equal(health.body.models[0].name,'device-model');
   const result=await client.api.generate('/api/ai/meeting-to-concept',{});
   assert.equal(result.markdown,'Lokales Ergebnis');
-  assert.deepEqual(requests.map(request=>request.url),['http://127.0.0.1:11434/api/tags','http://127.0.0.1:11434/api/generate']);
+  assert.deepEqual(requests.map(request=>request.url),['http://127.0.0.1:11434/api/tags','http://127.0.0.1:11434/api/tags','http://127.0.0.1:11434/api/generate']);
   requests.forEach(request=>{assert.equal(request.init.credentials,'omit');assert.equal(request.init.redirect,'error');});
-  assert.equal(JSON.parse(requests[1].init.body).model,'device-model');
+  assert.equal(JSON.parse(requests[2].init.body).model,'device-model');
+});
+
+test('an insecure http dashboard explains that local Ollama needs HTTPS',async()=>{
+  const client=makeClient('178.105.213.50');
+  client.window.isSecureContext=false;
+  client.window.location.host='178.105.213.50';
+  client.window.location.pathname='/app.html';
+  client.sandbox.fetch=async()=>{throw new TypeError('Failed to fetch');};
+  await assert.rejects(client.api.health(),/https:\/\/178\.105\.213\.50\/app\.html/);
+});
+
+test('automatic local routing picks a model installed on each device when the shared choice is unavailable',async()=>{
+  for(const name of ['mac-model','windows-model']){
+    const client=makeClient('dashboard.example',{routing:'auto',primaryModel:'other-device-model'});
+    client.models.splice(0,client.models.length,{name});
+    await client.api.generate('/api/ai/meeting-to-concept',{});
+    assert.equal(client.calls[0].body.model,name);
+  }
+});
+
+test('remote dashboard streams development work from the browser device',async()=>{
+  const client=makeClient('dashboard.example');
+  const stream=stagedStream(JSON.stringify({response:'Fertig',done:true})+'\n','');
+  stream.release();
+  const urls=[];
+  client.sandbox.fetch=async(url,init)=>{
+    urls.push(url);
+    assert.equal(init.redirect,'error');
+    assert.equal(init.credentials,'omit');
+    return {ok:true,body:stream.body};
+  };
+  const result=await client.api.generate('/api/ai/dev-studio',{model:'device-model',devPrompt:'Test'});
+  assert.equal(result.text,'Fertig');
+  assert.deepEqual(urls,['http://127.0.0.1:11434/api/generate']);
+});
+
+test('local status is published even while the server status request is pending',async()=>{
+  const client=makeClient('dashboard.example');
+  let release;
+  const server=new Promise(resolve=>{release=resolve;});
+  client.sandbox.fetch=async(url)=>{
+    if(url.endsWith('/api/ai/instances'))return server;
+    return {ok:true,json:async()=>({models:[]})};
+  };
+  const pending=client.api.refreshInstanceStatus();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(client.api.instanceStatus().find(item=>item.selection==='ollama').reachable,true);
+  release({ok:true,json:async()=>({instances:[]})});
+  await pending;
 });
 
 test('local offline and server status failure are reported independently without proxy fallback',async()=>{
@@ -470,7 +519,7 @@ for(const provider of ['claude','openai']){
   });
 }
 test('a temperature supplied by the caller is not replaced by the global temperature',async()=>{
-  const client=makeClient('127.0.0.1',{primaryModel:'text-a',temperature:0.9});
+  const client=makeClient('127.0.0.1',{routing:'fixed',primaryModel:'text-a',temperature:0.9});
   client.sandbox.fetch=async(url,init)=>{
     client.calls.push(JSON.parse(init.body));
     return {ok:true,json:async()=>({response:'{"taskSuggestions":[]}'})};
@@ -521,7 +570,7 @@ test('the second Tailscale instance is routed separately and the select shows in
 
 test('dev-studio path streams raw prompts with the dev budget locally and via the server proxy',async()=>{
   for(const hostname of ['127.0.0.1','dashboard.example']){
-    const client=makeClient(hostname,{primaryModel:'text-a',providerModels:{'ollama-tailscale':{primaryModel:'text-a'}}});
+    const client=makeClient(hostname,{routing:'fixed',primaryModel:'text-a',providerModels:{'ollama-tailscale':{primaryModel:'text-a'}}});
     if(hostname==='dashboard.example')client.window.localStorage={getItem:()=> 'ollama-tailscale'};
     const requests=[];
     const line=hostname==='127.0.0.1'?JSON.stringify({response:'<think>x</think>DATEI: a.js',done:true})+'\n':

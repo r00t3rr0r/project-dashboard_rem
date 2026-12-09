@@ -192,12 +192,20 @@ function generationModels(models){
   });
 }
 
+function localConnectionError(error){
+  var detail=error&&error.message?error.message:String(error||'unbekannter Fehler');
+  var originHint=(window.location&&window.location.origin)?window.location.origin:'dieser Browser';
+  // Browsers block requests from insecure (http://) public pages to 127.0.0.1, so no Ollama setting can fix this case.
+  if(window.isSecureContext===false&&window.location&&window.location.host){
+    return new Error('Lokales Ollama ist nur erreichbar, wenn das Dashboard ueber HTTPS geoeffnet wird: https://'+window.location.host+window.location.pathname+' (Browser blockieren von http://-Seiten den Zugriff auf diesen Rechner). Details: '+detail);
+  }
+  return new Error('Lokales Ollama auf diesem Endgeraet ist nicht erreichbar oder hat die Anfrage abgelehnt. Ollama hier starten, OLLAMA_ORIGINS fuer '+originHint+' erlauben und gegebenenfalls den lokalen Netzwerkzugriff im Browser freigeben. Details: '+detail);
+}
+
 function localFetch(path,options){
   function tryBase(index,lastError){
     if(index>=OLLAMA_BASES.length){
-      var detail=lastError&&lastError.message?lastError.message:String(lastError||'unbekannter Fehler');
-      var originHint=(window.location&&window.location.origin)?window.location.origin:'dieser Browser';
-      return Promise.reject(new Error('Lokales Ollama auf diesem Endgeraet ist nicht erreichbar oder der Browser blockiert den Zugriff. Ollama hier starten, OLLAMA_ORIGINS fuer '+originHint+' erlauben und gegebenenfalls den lokalen Netzwerkzugriff im Browser freigeben. Details: '+detail));
+      return Promise.reject(localConnectionError(lastError));
     }
     return fetch(OLLAMA_BASES[index]+path,Object.assign({redirect:'error',credentials:'omit'},options||{})).then(function(response){
       return response.json().catch(function(){return {};}).then(function(body){
@@ -267,6 +275,15 @@ function resolveModels(provider){
   var fallback=String(selections.fallbackModel||'').trim();
   var configured=routing==='fixed'?[primary]:(routing==='fallback'?[primary,fallback]:[primary,fallback]);
   configured=configured.filter(function(model,index){return !!model&&configured.indexOf(model)===index;});
+  if(provider==='ollama'&&routing==='auto'){
+    return health(provider).then(function(result){
+      var available=result.body.models.map(function(item){return String(item&&(item.name||item.model)||item||'').trim();}).filter(Boolean);
+      var matching=configured.filter(function(model){return available.indexOf(model)!==-1;});
+      if(matching.length)return matching;
+      if(available.length)return [available[0]];
+      throw new Error('Kein textgenerierendes Modell fuer '+PROVIDERS.ollama.label+' verfuegbar. Bitte unter Auswahl & Fallback ein Modell auswaehlen.');
+    });
+  }
   if(configured.length)return Promise.resolve(configured);
   if(providerOf(provider)==='ollama'&&discoveredModels[provider].length)return Promise.resolve([discoveredModels[provider][0]]);
   return health(provider).then(function(){
@@ -405,7 +422,7 @@ function knowledgeStream(response,kind,onProgress){
 
 function localKnowledgeStream(requestBody,options){
   function tryBase(index,lastError){
-    if(index>=OLLAMA_BASES.length)throw lastError||new Error('Lokales Ollama ist nicht erreichbar.');
+    if(index>=OLLAMA_BASES.length)throw localConnectionError(lastError);
     var emitted=false;
     return fetch(OLLAMA_BASES[index]+'/api/generate',{
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(requestBody),signal:options.signal,redirect:'error',credentials:'omit'
@@ -558,6 +575,11 @@ function updateProviderOptionLabels(){
   });
 }
 
+function publishInstanceStatus(){
+  updateProviderOptionLabels();
+  window.dispatchEvent(new CustomEvent('ollamaInstanceStatusChanged',{detail:{instances:instanceList()}}));
+}
+
 function hasProviderSelects(){
   return typeof document!=='undefined'&&!!document.querySelector&&!!document.querySelector('[data-ai-provider-select]');
 }
@@ -591,11 +613,16 @@ function refreshInstanceStatus(){
   }).catch(function(error){
     return {id:'browser-local',reachable:false,error:String(error&&error.message||error)};
   });
-  instanceStatusPending=Promise.all([serverStatus,localStatus]).then(function(results){
-    instanceStatus=results[0];
-    instanceStatus['browser-local']=results[1];
-    updateProviderOptionLabels();
-    window.dispatchEvent(new CustomEvent('ollamaInstanceStatusChanged',{detail:{instances:instanceList()}}));
+  serverStatus=serverStatus.then(function(status){
+    instanceStatus.tailscale=status.tailscale;
+    instanceStatus['tailscale-2']=status['tailscale-2'];
+    publishInstanceStatus();
+  });
+  localStatus=localStatus.then(function(status){
+    instanceStatus['browser-local']=status;
+    publishInstanceStatus();
+  });
+  instanceStatusPending=Promise.all([serverStatus,localStatus]).then(function(){
     return instanceList();
   }).finally(function(){instanceStatusPending=null;});
   return instanceStatusPending;
