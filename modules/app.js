@@ -275,17 +275,25 @@ function updateStorageStatusLabel(status){
   var lastChecked=resolvedStatus.lastCheckedAt?new Date(resolvedStatus.lastCheckedAt):null;
   var checkedLabel=(lastChecked&&!isNaN(lastChecked.getTime()))?lastChecked.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'n/a';
 
-  if(remoteReachable){
+  if(resolvedStatus.conflicts&&resolvedStatus.conflicts.length){
+    statusEl.textContent='Daten: Speicherkonflikt – Änderungen nicht gespeichert';
+    statusEl.classList.remove('is-ok');
+    statusEl.classList.add('is-warning');
+  } else if(resolvedStatus.unsavedKeys&&resolvedStatus.unsavedKeys.length){
+    statusEl.textContent='Daten: Änderungen nicht gespeichert';
+    statusEl.classList.remove('is-ok');
+    statusEl.classList.add('is-warning');
+  } else if(remoteReachable){
     statusEl.textContent='Daten: Remote-Sync aktiv';
     statusEl.classList.remove('is-warning');
     statusEl.classList.add('is-ok');
   } else {
-    statusEl.textContent='Daten: Lokaler Fallback aktiv';
+    statusEl.textContent=resolvedStatus.localMirror?'Daten: Lokaler Fallback aktiv':'Daten: Server nicht erreichbar';
     statusEl.classList.remove('is-ok');
     statusEl.classList.add('is-warning');
   }
 
-  statusEl.title='KV-Endpunkt: '+remotePath+' | Letzte Pruefung: '+checkedLabel;
+  statusEl.title='KV-Endpunkt: '+remotePath+' | Letzte Pruefung: '+checkedLabel+(resolvedStatus.lastError?' | '+resolvedStatus.lastError:'');
 }
 
 function startStorageStatusMonitor(){

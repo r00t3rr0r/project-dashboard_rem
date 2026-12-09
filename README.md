@@ -241,7 +241,9 @@ Ohne gueltige Sitzung erscheint ausschliesslich das Loginformular. Mitarbeiter w
 - Ohne "Angemeldet bleiben" gilt das Cookie fuer die Browsersitzung, maximal acht Stunden.
 - Mit "Angemeldet bleiben" bleibt die Sitzung bis zu 30 Tage gespeichert, auch nach Browser- und Serverneustart.
 - `GET /api/auth/session` prueft eine bestehende Sitzung; `POST /api/auth/logout` widerruft sie.
+- Mehrere Geraete koennen gleichzeitig mit demselben Konto angemeldet sein; das Abmelden widerruft nur das jeweilige Sitzungscookie.
 - Passwortwechsel und deaktivierte Logins machen bestehende Sitzungen ungueltig. Die Admin-PIN entfaellt.
+- Unabhaengige gleichzeitige Datenaenderungen werden soweit eindeutig zusammengefuehrt. Bei einem Konflikt bleibt der lokale Stand nur im betroffenen Tab, wird als ungespeichert angezeigt und muss vor dem Neuladen manuell gesichert und mit dem Serverstand abgeglichen werden.
 
 Beispiel Start mit expliziten Origins:
 

@@ -39,6 +39,20 @@ test('answering preserves task assignments and records the authenticated author'
   assert.equal(guest.responses.length,0);
 });
 
+test('eine nicht dauerhaft gespeicherte Sitzung läuft nicht bereits nach einer Stunde Inaktivität ab',()=>{
+  const window={};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/auth.js'),'utf8').replace(
+    'window.AuthManager = {',
+    'window.sessionExpiredForTest=isSessionExpired; window.AuthManager = {'
+  );
+  vm.runInNewContext(source,{window,document:{readyState:'loading',addEventListener(){}},console});
+  const session={remember:false,issuedAt:new Date(Date.now()-2*60*60*1000).toISOString(),
+    lastSeenAt:new Date(Date.now()-70*60*1000).toISOString()};
+  assert.equal(window.sessionExpiredForTest(session),false);
+  session.issuedAt=new Date(Date.now()-9*60*60*1000).toISOString();
+  assert.equal(window.sessionExpiredForTest(session),true);
+});
+
 function task(employeeId='alice') {
   return {projectId:'p1',assigneeIds:['alice','bob'],
     githubCommitImport:{commits:[{employeeId}]},subtasks:[{assigneeId:employeeId}]};

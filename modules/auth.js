@@ -72,7 +72,6 @@
   var PASSWORD_PBKDF2_BYTES = 32;
   var SESSION_VERSION = 2;
   var SESSION_MAX_AGE_MS = 8 * 60 * 60 * 1000;
-  var SESSION_IDLE_TIMEOUT_MS = 60 * 60 * 1000;
   var SESSION_REMEMBER_AGE_MS = 30 * 24 * 60 * 60 * 1000;
   var serverSessionVerified = false;
   var AUTO_LOGIN_RESTORE_TIMEOUT_MS = 15000;
@@ -152,7 +151,6 @@
     var lastSeenAt = Date.parse(String(session && session.lastSeenAt || ''));
     if (isNaN(issuedAt) || isNaN(lastSeenAt)) return true;
     if ((now - issuedAt) > (session.remember ? SESSION_REMEMBER_AGE_MS : SESSION_MAX_AGE_MS)) return true;
-    if (!session.remember && (now - lastSeenAt) > SESSION_IDLE_TIMEOUT_MS) return true;
     return false;
   }
 

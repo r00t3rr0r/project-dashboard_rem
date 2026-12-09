@@ -879,6 +879,58 @@ class StorageConcurrencyTest(unittest.TestCase):
             urllib.request.urlopen(urllib.request.Request(self.base_url + '/api/kv', headers=headers), timeout=10)
         self.assertEqual(caught.exception.code, 401)
 
+    def test_independent_device_sessions_share_data_and_logout_only_one(self):
+        first = self.login_cookie(False)
+        second = self.login_cookie(True)
+        self.request_json('POST', '/api/kv', {'key': 'device-test', 'value': 'shared', 'baseValue': None}, cookie=first)
+        self.assertEqual(self.request_json('GET', '/api/kv?key=device-test', cookie=second)[1]['value'], 'shared')
+        self.request_json('POST', '/api/auth/logout', {}, cookie=first)
+        self.assertEqual(self.request_json('GET', '/api/auth/session', cookie=second)[1]['employeeId'], 'test-admin')
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.request_json('GET', '/api/auth/session', cookie=first)
+        self.assertEqual(caught.exception.code, 401)
+
+    def test_concurrent_device_writes_merge_or_reject_conflicts(self):
+        first, second = self.login_cookie(False), self.login_cookie(False)
+        key = 'device-concurrent'
+        base = json.dumps([{'id': 'a', 'title': 'original'}, {'id': 'b', 'title': 'original'}])
+        one = json.dumps([{'id': 'a', 'title': 'first'}, {'id': 'b', 'title': 'original'}])
+        two = json.dumps([{'id': 'a', 'title': 'original'}, {'id': 'b', 'title': 'second'}])
+        self.request_json('POST', '/api/kv', {'key': key, 'value': base, 'baseValue': None}, cookie=first)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(self.request_json, 'POST', '/api/kv',
+                       {'key': key, 'value': value, 'baseValue': base}, cookie)
+                       for value, cookie in ((one, first), (two, second))]
+            self.assertTrue(all(future.result()[0] == 200 for future in futures))
+        saved = self.request_json('GET', '/api/kv?key=' + key, cookie=first)[1]['value']
+        self.assertEqual(json.loads(saved), [{'id': 'a', 'title': 'first'}, {'id': 'b', 'title': 'second'}])
+        conflicting = json.dumps([{'id': 'a', 'title': 'other'}, {'id': 'b', 'title': 'original'}])
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.request_json('POST', '/api/kv', {'key': key, 'value': conflicting, 'baseValue': base}, cookie=second)
+        self.assertEqual(caught.exception.code, 409)
+        self.assertEqual(self.request_json('GET', '/api/kv?key=' + key, cookie=first)[1]['value'], saved)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.request_json('POST', '/api/kv', {'key': key, 'value': 'legacy'}, cookie=first)
+        self.assertEqual(caught.exception.code, 428)
+
+    def test_merge_rejects_delete_update_and_ambiguous_arrays(self):
+        with self.assertRaises(storage.StorageConflict):
+            storage._merge_storage_value([{'id': 'a', 'x': 1}], [], [{'id': 'a', 'x': 2}])
+        with self.assertRaises(storage.StorageConflict):
+            storage._merge_storage_value(['a'], ['a', 'b'], ['a', 'c'])
+        with self.assertRaises(storage.StorageConflict):
+            storage._merge_storage_value([{'id': 'a'}, {'id': 'b'}],
+                                         [{'id': 'b'}, {'id': 'a'}],
+                                         [{'id': 'a', 'x': 1}, {'id': 'b'}])
+        self.assertEqual(json.loads(storage._merge_storage_text(
+            None, '[{"id":"a"}]', '[{"id":"b"}]')), [{'id': 'b'}, {'id': 'a'}])
+        base = {'id': 'a'}
+        local = {'id': 'a', 'dashboardPresenceAt': '2026-12-09T10:00:00.000Z',
+                 'updatedAt': '2026-12-09T10:00:00.000Z'}
+        remote = {'id': 'a', 'dashboardPresenceAt': '2026-12-09T10:01:00.000Z',
+                  'updatedAt': '2026-12-09T10:01:00.000Z'}
+        self.assertEqual(storage._merge_storage_value(base, local, remote), remote)
+
     def test_wrong_password_and_origin_are_rejected(self):
         for headers, expected in (({}, 401), ({'Origin': 'http://untrusted.invalid'}, 403)):
             request = urllib.request.Request(self.base_url + '/api/auth/login', data=json.dumps({
@@ -908,7 +960,7 @@ class StorageConcurrencyTest(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=12) as executor:
             write_results = list(executor.map(
-                lambda item: self.request_json('POST', '/api/kv', {'key': item[0], 'value': item[1]}),
+                lambda item: self.request_json('POST', '/api/kv', {'key': item[0], 'value': item[1], 'baseValue': None}),
                 entries.items()
             ))
         self.assertTrue(all(status == 200 for status, _payload in write_results))
@@ -933,8 +985,8 @@ class StorageConcurrencyTest(unittest.TestCase):
 
     def test_targeted_read_reports_deleted_key(self):
         key = 'deleted-key'
-        self.request_json('POST', '/api/kv', {'key': key, 'value': 'temporary'})
-        self.request_json('POST', '/api/kv', {'key': key, 'value': None})
+        self.request_json('POST', '/api/kv', {'key': key, 'value': 'temporary', 'baseValue': None})
+        self.request_json('POST', '/api/kv', {'key': key, 'value': None, 'baseValue': 'temporary'})
 
         status, payload = self.request_json('GET', '/api/kv?key=' + key)
         self.assertEqual(status, 200)

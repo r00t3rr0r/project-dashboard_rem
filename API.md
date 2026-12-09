@@ -177,10 +177,12 @@ Geschuetzte Storage-Endpunkte erwarten ein gueltiges HttpOnly-Sitzungscookie. `P
 |----------|--------------|
 | `GET /api/kv` | Vollstaendiger KV-Snapshot mit ETag-/Gzip-Unterstuetzung |
 | `GET /api/kv?key=pd_tasks` | Einzelwert als `{ key, exists, value, updatedAt }` |
-| `POST /api/kv` | Wert setzen/loeschen oder Storage leeren |
+| `POST /api/kv` | Wert setzen/loeschen: `{key, value, baseValue}`; `baseValue` ist der zuletzt gelesene Wert bzw. `null`, wenn der Key fehlte. Antwort `{ok, key, value}` enthaelt den tatsaechlich gespeicherten Wert. Fehlender Ausgangsstand: HTTP 428; nicht automatisch loesbarer Konflikt: HTTP 409. `{clear:true}` leert weiterhin den gesamten Storage. |
 | `GET /api/kv/stream` | SSE-Ereignisse mit `action`, `key`, `seq` und `updatedAt` |
 
 Schnelle Ereignisfolgen werden clientseitig je Key zusammengefuehrt und geordnet abgearbeitet. `clear` und unbekannte Ereignisse fallen auf einen Vollsnapshot zurueck.
+
+Die Pruefung und Zusammenfuehrung erfolgen atomar: unabhaengige Objektfelder und Eintraege von Arrays mit eindeutiger `id` werden aus Ausgangsstand, lokalem und aktuellem Serverstand zusammengefuehrt. Widerspruechliche Aenderungen, Loeschung gegen Aenderung, konkurrierende Aenderungen an nicht eindeutig identifizierbaren Arrays und Umordnungen werden abgewiesen. Der Browser behaelt den nicht gespeicherten Stand im Tab, zeigt den Konflikt und warnt vor dem Verlassen; er muss vor dem Neuladen manuell gesichert und abgeglichen werden. Alte Clients ohne `baseValue` muessen neu geladen werden. Ausdrueckliches Leeren des gesamten Storage ist kein konfliktgeschuetztes Zusammenfuehren.
 
 ---
 

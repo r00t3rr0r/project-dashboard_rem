@@ -81,6 +81,10 @@
   var REMOTE_KV_CONFIRM_ATTEMPTS = 3;
   var remoteKvWriteQueue = Object.create(null);
   var remoteKvLastWriteFailure = Object.create(null);
+  var remoteKvBaseValues = Object.create(null);
+  var remoteKvConflicts = Object.create(null);
+  var localWriteRevision = 0;
+  var keyWriteRevisions = Object.create(null);
   var pendingLocalWritesCount = 0;
   var dirtyRemoteSyncKeys = Object.create(null);
   var DIRTY_REMOTE_SYNC_STATE_KEY = '__pd_remote_dirty_sync_v1';
@@ -152,6 +156,8 @@
       remoteOnly: REMOTE_ONLY_MODE,
       localMirror: !REMOTE_ONLY_MODE,
       fallbackActive: REMOTE_ONLY_MODE ? false : !remoteKvReachable,
+      conflicts: Object.keys(remoteKvConflicts),
+      unsavedKeys: Object.keys(dirtyRemoteSyncKeys),
       lastCheckedAt: remoteKvLastCheckedAt,
       lastError: remoteKvLastError
     };
@@ -278,6 +284,11 @@
               };
             });
           }
+          if (res.status === 409) {
+            return res.json().then(function (body) {
+              return { __conflict: true, message: String(body.error || 'Speicherkonflikt') };
+            });
+          }
           if (!res.ok) {
             lastAttemptError = 'HTTP ' + res.status + ' von ' + endpoint;
             return null;
@@ -285,6 +296,12 @@
           return res.json().catch(function () { return {}; });
         })
         .then(function (json) {
+          if (json && json.__conflict) {
+            remoteKvLastError = json.message;
+            remoteKvReachable = true;
+            emitStorageStatusChanged();
+            return { ok: false, conflict: true, error: json.message, path: endpoint };
+          }
           if (json && json.__authError) {
             window.dispatchEvent(new CustomEvent('authenticationRequired'));
             remoteKvLastCheckedAt = new Date().toISOString();
@@ -308,11 +325,8 @@
           remoteKvLastError = '';
           remoteKvReachable = true;
           remoteKvActivePath = endpoint;
-          if (isSnapshotGet) {
-            remoteKvSnapshotEtag = receivedEtag;
-          }
           emitStorageStatusChanged();
-          return { ok: true, path: endpoint, payload: json };
+          return { ok: true, path: endpoint, payload: json, etag: receivedEtag };
         })
         .catch(function (err) {
           // A timed-out write reached a slow but reachable server; re-sending it to an alias of the same server only
@@ -456,7 +470,12 @@
       } catch (_e) {}
       return true;
     }
+    if (!Object.prototype.hasOwnProperty.call(remoteKvBaseValues, normalizedKey)) {
+      remoteKvBaseValues[normalizedKey] = currentStorageValue(normalizedKey);
+    }
     var normalizedValue = normalizeStorageValue(value);
+    localWriteRevision += 1;
+    keyWriteRevisions[normalizedKey] = localWriteRevision;
     memoryStorage[normalizedKey] = normalizedValue;
     markKeyDirtyForRemoteSync(normalizedKey, 'set');
 
@@ -515,18 +534,44 @@
   function runRemoteWrite(key, entry) {
     entry.running = true;
     var value = currentStorageValue(key);
+    var appliedValue = value;
     beginLocalWrite();
-    return persistRemoteValueAsync(key, value).then(function (remoteOk) {
-      return !!remoteOk;
+    return persistRemoteValueAsync(key, value).then(function (result) {
+      if (result.ok) {
+        localWriteRevision += 1;
+        keyWriteRevisions[key] = localWriteRevision;
+        delete remoteKvConflicts[key];
+        var savedValue = Object.prototype.hasOwnProperty.call(result.payload || {}, 'value')
+          ? result.payload.value : value;
+        if (currentStorageValue(key) === value) {
+          appliedValue = savedValue;
+          remoteKvBaseValues[key] = savedValue;
+          if (savedValue === null) delete memoryStorage[key];
+          else memoryStorage[key] = normalizeStorageValue(savedValue);
+          if (savedValue !== value) {
+            var entity = hydrateCollectionForKey(key);
+            emitDataChanged('hydrate', entity);
+          }
+        } else {
+          remoteKvBaseValues[key] = value;
+        }
+      } else if (result.conflict) {
+        if (!remoteKvConflicts[key]) {
+          remoteKvConflicts[key] = true;
+          window.alert('Speicherkonflikt: Daten wurden gleichzeitig auf einem anderen Gerät geändert. Ihre Änderungen sind nur in diesem Tab vorhanden. Bitte sichern Sie diese vor dem Neuladen und gleichen Sie sie mit dem Serverstand ab.');
+        }
+      }
+      return !!result.ok;
     }, function () {
       return false;
     }).then(function (remoteOk) {
       endLocalWrite();
       entry.running = false;
-      if (remoteOk && currentStorageValue(key) === value) clearDirtyKeyForRemoteSync(key);
+      if (remoteOk && currentStorageValue(key) === appliedValue) clearDirtyKeyForRemoteSync(key);
       var next = entry.next;
       entry.next = null;
       if (next) runRemoteWrite(key, entry).then(next.resolve);
+      emitStorageStatusChanged();
       return remoteOk;
     });
   }
@@ -570,10 +615,14 @@
         var failure = remoteKvLastWriteFailure[key] || {};
         var reason = failure.error || remoteKvLastError || 'keine Antwort';
         if (failure.authRequired) return { ok: false, error: 'Anmeldung abgelaufen – bitte neu anmelden.' };
+        if (failure.conflict) return { ok: false, error: reason };
         report('Keine Bestätigung (' + reason + ') – prüfe, ob der Server den Stand bereits hat …');
         return verifyRemoteValue(key).then(function (matches) {
           if (matches) {
+            remoteKvBaseValues[key] = currentStorageValue(key);
+            delete remoteKvConflicts[key];
             clearDirtyKeyForRemoteSync(key);
+            emitStorageStatusChanged();
             report('Server hat den aktuellen Stand bereits gespeichert');
             return { ok: true, error: '' };
           }
@@ -626,6 +675,11 @@
       try { nativeStorageApi.removeItem(normalizedKey); } catch (_e) {}
       return true;
     }
+    if (!Object.prototype.hasOwnProperty.call(remoteKvBaseValues, normalizedKey)) {
+      remoteKvBaseValues[normalizedKey] = currentStorageValue(normalizedKey);
+    }
+    localWriteRevision += 1;
+    keyWriteRevisions[normalizedKey] = localWriteRevision;
     delete memoryStorage[normalizedKey];
     markKeyDirtyForRemoteSync(normalizedKey, 'deleted');
 
@@ -656,6 +710,7 @@
   }
 
   function clearStorageValues() {
+    localWriteRevision += 1;
     beginLocalWrite();
     markAllKeysDirtyForRemoteSync('deleted');
     Object.keys(memoryStorage).forEach(function (key) {
@@ -768,9 +823,9 @@
     if (!key) return Promise.resolve(false);
 
     if (REMOTE_ONLY_MODE) {
-      return persistRemoteValueAsync(key, value).then(function (remoteOk) {
-        if (remoteOk) clearDirtyKeyForRemoteSync(key);
-        return !!remoteOk;
+      return persistRemoteValueAsync(key, value).then(function (result) {
+        if (result.ok) clearDirtyKeyForRemoteSync(key);
+        return !!result.ok;
       });
     }
 
@@ -789,9 +844,9 @@
         return false;
       }
     }).then(function (localOk) {
-      return persistRemoteValueAsync(key, value).then(function (remoteOk) {
-        if (remoteOk) clearDirtyKeyForRemoteSync(key);
-        return !!(localOk || remoteOk);
+      return persistRemoteValueAsync(key, value).then(function (result) {
+        if (result.ok) clearDirtyKeyForRemoteSync(key);
+        return !!(localOk || result.ok);
       });
     });
   }
@@ -808,10 +863,10 @@
   }
 
   function persistRemoteValueAsync(key, value) {
-    return fetchRemoteKv('POST', { key: key, value: value }).then(function (result) {
+    return fetchRemoteKv('POST', { key: key, value: value, baseValue: remoteKvBaseValues[key] === undefined ? null : remoteKvBaseValues[key] }).then(function (result) {
       if (result && result.ok) delete remoteKvLastWriteFailure[key];
-      else remoteKvLastWriteFailure[key] = { error: result && result.error || '', authRequired: !!(result && result.authRequired) };
-      return !!result.ok;
+      else remoteKvLastWriteFailure[key] = { error: result && result.error || '', authRequired: !!(result && result.authRequired), conflict: !!(result && result.conflict) };
+      return result;
     });
   }
 
@@ -875,6 +930,12 @@
       var value = payload[key];
       if (value === null || value === undefined) return;
       nextStorage[normalizedKey] = normalizeStorageValue(value);
+    });
+
+    Object.keys(remoteKvBaseValues).concat(Object.keys(nextStorage)).forEach(function (key) {
+      if (!Object.prototype.hasOwnProperty.call(dirtyRemoteSyncKeys, key)) {
+        remoteKvBaseValues[key] = Object.prototype.hasOwnProperty.call(nextStorage, key) ? nextStorage[key] : null;
+      }
     });
 
     // Keep unsynced local writes authoritative until remote persistence succeeds.
@@ -966,6 +1027,7 @@
       ? memoryStorage[key]
       : null;
     var nextValue = payload.exists ? normalizeStorageValue(payload.value) : null;
+    remoteKvBaseValues[key] = nextValue;
     if (nextValue === null) delete memoryStorage[key];
     else memoryStorage[key] = nextValue;
     if (previousValue === nextValue) return false;
@@ -976,6 +1038,7 @@
   }
 
   function loadRemoteSnapshot() {
+    var startedAtRevision = localWriteRevision;
     return fetchRemoteKv('GET').then(function (result) {
       if (result && result.ok && result.notModified) {
         remoteKvReachable = true;
@@ -990,13 +1053,15 @@
 
       // While local writes are still being flushed, do not hydrate from remote
       // to avoid restoring stale server state over fresh local task changes.
-      if (hasPendingLocalWrites()) {
+      if (hasPendingLocalWrites() || startedAtRevision !== localWriteRevision) {
+        if (!hasPendingLocalWrites()) remoteStreamEventQueued = true;
         remoteKvReachable = true;
         emitStorageStatusChanged();
         return { ok: true, changed: false, deferred: true, authRequired: false };
       }
 
       var payload = result.payload;
+      remoteKvSnapshotEtag = result.etag || '';
       var changedEntities = applyRemoteSnapshotPayload(payload);
       var changed = changedEntities.length > 0;
       remoteKvReachable = true;
@@ -1100,8 +1165,13 @@
     }
 
     remoteSyncInFlight = true;
+    var startedAtRevision = keyWriteRevisions[key] || 0;
     return fetchRemoteKv('GET', undefined, 'key=' + encodeURIComponent(key)).then(function (result) {
       if (!result || !result.ok || !result.payload) return false;
+      if (startedAtRevision !== (keyWriteRevisions[key] || 0)) {
+        remoteStreamQueuedKeys[key] = true;
+        return false;
+      }
       return applyRemoteKeyPayload(result.payload);
     }).catch(function () {
       remoteStreamEventQueued = true;
@@ -1240,7 +1310,13 @@
     });
 
     window.addEventListener('focus', runRemoteSyncTick);
-    window.addEventListener('beforeunload', closeRemoteKvStream);
+    window.addEventListener('beforeunload', function (event) {
+      closeRemoteKvStream();
+      if (Object.keys(dirtyRemoteSyncKeys).length) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    });
   }
 
   function removeValueAsync(key) {

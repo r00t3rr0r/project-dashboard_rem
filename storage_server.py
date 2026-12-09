@@ -657,6 +657,76 @@ def _restart_server_later():
     threading.Thread(target=restart, daemon=True).start()
 
 
+class StorageConflict(Exception):
+    pass
+
+
+_MISSING = object()
+
+
+def _merge_storage_value(base, local, remote):
+    if local == base:
+        return remote
+    if remote == base or local == remote:
+        return local
+    if all(isinstance(item, dict) for item in (base, local, remote)):
+        result = {}
+        for key in base.keys() | local.keys() | remote.keys():
+            values = (base.get(key, _MISSING), local.get(key, _MISSING), remote.get(key, _MISSING))
+            if key in ('dashboardPresenceAt', 'updatedAt') and all(isinstance(value, str) and re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z', value) for value in values[1:]):
+                value = max(values[1:])
+            else:
+                value = _merge_storage_value(*values)
+            if value is not _MISSING:
+                result[key] = value
+        return result
+    if all(isinstance(item, list) for item in (base, local, remote)):
+        def keyed(items):
+            if not all(isinstance(item, dict) and isinstance(item.get('id'), (str, int)) and not isinstance(item.get('id'), bool) for item in items):
+                return None
+            result = {str(item['id']): item for item in items}
+            return result if len(result) == len(items) else None
+
+        maps = [keyed(items) for items in (base, local, remote)]
+        if all(item is not None for item in maps):
+            base_map, local_map, remote_map = maps
+            base_order = list(base_map)
+            for current in (local_map, remote_map):
+                if [key for key in current if key in base_map] != [key for key in base_order if key in current]:
+                    raise StorageConflict()
+            result = []
+            order = list(remote_map) + [key for key in local_map if key not in remote_map]
+            for key in order:
+                value = _merge_storage_value(base_map.get(key, _MISSING), local_map.get(key, _MISSING), remote_map.get(key, _MISSING))
+                if value is not _MISSING:
+                    result.append(value)
+            return result
+    raise StorageConflict()
+
+
+def _merge_storage_text(base, local, remote):
+    if local == base:
+        return remote
+    if remote == base or local == remote:
+        return local
+    if local is None or remote is None:
+        raise StorageConflict()
+    try:
+        local_value, remote_value = json.loads(local), json.loads(remote)
+        if base is None:
+            if isinstance(local_value, list) and isinstance(remote_value, list):
+                base_value = []
+            elif isinstance(local_value, dict) and isinstance(remote_value, dict):
+                base_value = {}
+            else:
+                raise StorageConflict()
+        else:
+            base_value = json.loads(base)
+    except (ValueError, TypeError):
+        raise StorageConflict()
+    return json.dumps(_merge_storage_value(base_value, local_value, remote_value), ensure_ascii=False, separators=(',', ':'))
+
+
 class StorageHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         ensure_daily_backup()
@@ -1096,14 +1166,26 @@ class StorageHandler(BaseHTTPRequestHandler):
             self._send_json({'error': 'Missing key'}, status=400)
             return
 
+        if 'baseValue' not in payload:
+            self._send_json({'error': 'Ausgangsstand fehlt. Bitte die Anwendung neu laden.'}, status=428)
+            return
+        if 'baseValue' in payload and (payload['baseValue'] is not None and not isinstance(payload['baseValue'], str)):
+            self._send_json({'error': 'Ungueltiger Ausgangsstand.'}, status=400)
+            return
+        if 'baseValue' in payload and value is not None and not isinstance(value, str):
+            self._send_json({'error': 'Ungueltiger Speicherwert.'}, status=400)
+            return
         try:
-            self._write_value(key, value)
+            saved_value = self._write_value(key, value, payload['baseValue'], True)
+        except StorageConflict:
+            self._send_json({'error': 'Speicherkonflikt: Die Daten wurden auf einem anderen Geraet geaendert.'}, status=409)
+            return
         except Exception as exc:
             print('[Storage] Durable write failed for key {key}: {error}'.format(key=key, error=exc))
             self._send_json({'error': 'Serverseitige Speicherung fehlgeschlagen.'}, status=500)
             return
-        _next_kv_stream_event('delete' if value is None else 'set', key)
-        self._send_json({'ok': True, 'key': key})
+        _next_kv_stream_event('delete' if saved_value is None else 'set', key)
+        self._send_json({'ok': True, 'key': key, 'value': saved_value})
 
     def _send_dashboard_updates(self):
         try:
@@ -4176,10 +4258,13 @@ class StorageHandler(BaseHTTPRequestHandler):
             KV_SNAPSHOT_REVISION += 1
             KV_SNAPSHOT_METADATA = None
 
-    def _write_value(self, key, value):
+    def _write_value(self, key, value, base_value=None, check_base=False):
         with STORAGE_LOCK:
             conn = open_db_connection(DB_PATH)
             try:
+                if check_base:
+                    row = conn.execute('SELECT value FROM kv_store WHERE key = ?', (key,)).fetchone()
+                    value = _merge_storage_text(base_value, value, row[0] if row else None)
                 if value is None:
                     conn.execute('DELETE FROM kv_store WHERE key = ?', (key,))
                 else:
@@ -4192,6 +4277,7 @@ class StorageHandler(BaseHTTPRequestHandler):
                 conn.close()
         self._invalidate_kv_snapshot()
         schedule_full_backup()
+        return value
 
     def _clear_all_values(self):
         with STORAGE_LOCK:
