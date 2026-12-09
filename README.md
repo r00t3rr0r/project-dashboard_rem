@@ -618,6 +618,8 @@ Die bestehende Secret- und .env-Verwaltung speichert Inhalte unverschlüsselt, a
 
 „Ollama (lokal)“ prüft und nutzt ausschließlich `http://127.0.0.1:11434` beziehungsweise `http://localhost:11434` auf dem Rechner, auf dem der Browser läuft – nicht den Dashboard-Server. Der Browser ruft Ollama direkt auf und verarbeitet die Ergebnisse im Dashboard; Ollama muss dafür weder aus dem Internet noch vom Server erreichbar sein. Kein Zugriff oder eine Browser-Blockade wird als offline angezeigt; es erfolgt kein Server-Fallback.
 
+Das Fragezeichen neben „KI-Schnittstelle“ (bei „Ollama (lokal)“) bzw. „Einrichtung & Prüfung“ in AI Conf öffnet den Dialog „Lokales Ollama einrichten“. Er prüft die folgenden Voraussetzungen automatisch auf dem aktuellen Gerät, kann die Browser-Berechtigung (erneut) anfragen und zeigt die Anleitung für `OLLAMA_ORIGINS` passend zum Betriebssystem mit der aktuellen Dashboard-Adresse.
+
 Voraussetzungen je Endgerät:
 
 1. **Dashboard über HTTPS öffnen:** `https://178.105.213.50/app.html`. Browser blockieren den Zugriff von `http://`-Seiten auf `127.0.0.1` grundsätzlich; über `http://` erscheint daher ein entsprechender Hinweis.

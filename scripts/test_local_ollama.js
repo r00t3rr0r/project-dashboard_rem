@@ -566,6 +566,9 @@ test('the second Tailscale instance is routed separately and the select shows in
   assert.match(html,/Ollama \(Tailscale 100\.68\.192\.31\) – belegt \(2 aktiv\)/);
   assert.match(html,/value="ollama-tailscale-2" selected>Ollama \(Tailscale 100\.95\.253\.36\) – frei/);
   assert.match(html,/>Ollama \(lokal\) – erreichbar</);
+  assert.match(html,/data-ollama-setup[^>]* hidden>/);
+  client.window.localStorage={getItem:()=>'ollama'};
+  assert.doesNotMatch(client.api.providerSelectHtml('y'),/data-ollama-setup[^>]* hidden>/);
 });
 
 test('dev-studio path streams raw prompts with the dev budget locally and via the server proxy',async()=>{

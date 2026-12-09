@@ -199,7 +199,7 @@ function localConnectionError(error){
   if(window.isSecureContext===false&&window.location&&window.location.host){
     return new Error('Lokales Ollama ist nur erreichbar, wenn das Dashboard ueber HTTPS geoeffnet wird: https://'+window.location.host+window.location.pathname+' (Browser blockieren von http://-Seiten den Zugriff auf diesen Rechner). Details: '+detail);
   }
-  return new Error('Lokales Ollama auf diesem Endgeraet ist nicht erreichbar oder hat die Anfrage abgelehnt. Ollama hier starten, OLLAMA_ORIGINS fuer '+originHint+' erlauben und gegebenenfalls den lokalen Netzwerkzugriff im Browser freigeben. Details: '+detail);
+  return new Error('Lokales Ollama auf diesem Endgeraet ist nicht erreichbar oder hat die Anfrage abgelehnt. Ollama hier starten, OLLAMA_ORIGINS fuer '+originHint+' erlauben und gegebenenfalls den lokalen Netzwerkzugriff im Browser freigeben. Pruefung und Anleitung: Fragezeichen neben „KI-Schnittstelle“. Details: '+detail);
 }
 
 function localFetch(path,options){
@@ -648,15 +648,23 @@ function ensureInstanceStatusPolling(){
 function providerSelectHtml(id){
   var current=getSelection();
   ensureInstanceStatusPolling();
-  return '<label class="form-group ai-provider-select"><span>KI-Schnittstelle</span><select id="'+id+'" data-ai-provider-select>'
+  return '<label class="form-group ai-provider-select"><span>KI-Schnittstelle</span><span class="ai-provider-select-row"><select id="'+id+'" data-ai-provider-select>'
     +Object.keys(PROVIDERS).map(function(key){return '<option value="'+key+'"'+(key===current?' selected':'')+'>'+providerOptionLabel(key)+'</option>';}).join('')
-    +'</select></label>';
+    +'</select><button type="button" class="toolbar-icon-btn ai-provider-setup" data-ollama-setup title="Lokales Ollama einrichten und prüfen" aria-label="Lokales Ollama einrichten und prüfen"'+(current==='ollama'?'':' hidden')+'><span class="material-symbols-rounded" aria-hidden="true">help</span></button></span></label>';
+}
+
+function syncSetupButtons(root,selection){
+  Array.prototype.forEach.call((root||document).querySelectorAll('[data-ai-provider-select]'),function(select){
+    var button=select.parentNode&&select.parentNode.querySelector?select.parentNode.querySelector('[data-ollama-setup]'):null;
+    if(button)button.hidden=(selection||select.value)!=='ollama';
+  });
 }
 
 function bindProviderSelect(root){
   Array.prototype.forEach.call((root||document).querySelectorAll('[data-ai-provider-select]'),function(select){
     select.value=getSelection();
   });
+  syncSetupButtons(root,getSelection());
   ensureInstanceStatusPolling();
 }
 
@@ -669,6 +677,7 @@ if(typeof document!=='undefined'&&window.addEventListener)window.addEventListene
   var detail=event&&event.detail||{};
   var selection=detail.selection||detail.provider;
   Array.prototype.forEach.call(document.querySelectorAll('[data-ai-provider-select]'),function(select){select.value=selection;});
+  syncSetupButtons(document,selection);
 });
 
 function missingKeyError(provider){
