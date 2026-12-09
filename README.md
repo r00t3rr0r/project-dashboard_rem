@@ -621,23 +621,9 @@ ollama pull hf.co/HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4_K_M
 OLLAMA_ORIGINS="http://178.105.213.50,http://178.105.213.50:8766" ollama serve
 ```
 
-`OLLAMA_ORIGINS` muss die Origin enthalten, unter der das Dashboard geoeffnet wird. Bei mehreren Origins werden die Werte kommasepariert angegeben. Das Frontend spricht ausschliesslich `http://127.0.0.1:11434` beziehungsweise `http://localhost:11434` auf dem Rechner des Besuchers an, sofern die App lokal geoeffnet wird.
+`OLLAMA_ORIGINS` muss auf jedem Endgerät die genaue Origin enthalten, unter der das Dashboard geöffnet wird (einschließlich Protokoll und gegebenenfalls Port). Bei mehreren Origins werden die Werte kommasepariert angegeben. „Ollama (lokal)“ prüft und nutzt auch bei einem entfernt geöffneten Dashboard ausschließlich `http://127.0.0.1:11434` beziehungsweise `http://localhost:11434` auf dem jeweiligen Browser-Rechner, nicht auf dem Dashboard-Server. Ollama und ein geeignetes Textmodell müssen dort installiert und gestartet sein. Kein Zugriff oder eine Browser-Blockade wird als offline angezeigt; es erfolgt kein Server-Fallback.
 
-Wichtig: Das ist ein Browser-zu-Localhost-Pattern. Der Browser kann nur auf die Ollama-Instanz des eigenen Rechners zugreifen. Wenn die App z.B. via `http://178.105.213.50` geoeffnet wird, kann sie nicht auf das lokale Ollama eines anderen Mitarbeiters auf dessen Rechner zugreifen. Für dieses Szenario muss der Live-Server den AI-Request an die Ollama-Instanz des Mitarbeiters weiterleiten. Dazu setzt der Server `OLLAMA_BASE_URL` auf die interne URL des Mitarbeiters, z.B. `http://192.168.1.42:11434`, und der Browser ruft die KI-Endpunkte auf derselben Origin des Live-Servers auf. Der Server leitet dann weiter an den Mitarbeiter-Rechner.
-
-Beispiel: 
-
-```bash
-export OLLAMA_BASE_URL="http://192.168.1.42:11434"
-export PROJECT_DASHBOARD_STORAGE_PORT="8766"
-python3 storage_server.py
-```
-
-Auf dem Mitarbeiter-Rechner muss Ollama ebenfalls so gestartet werden, dass die Live-Server-Origin erlaubt ist:
-
-```bash
-OLLAMA_ORIGINS="http://178.105.213.50,http://178.105.213.50:8766" ollama serve
-```
+Der Browser muss den Zugriff auf Loopback und gegebenenfalls auf das lokale Netzwerk zulassen. Je nach Browser und Sicherheitsrichtlinien kann ein entferntes Dashboard daran gehindert werden; dann die Browser-Berechtigungen und `OLLAMA_ORIGINS` prüfen. Unter Windows kann `OLLAMA_ORIGINS` als Umgebungsvariable gesetzt werden; Ollama danach vollständig neu starten.
 
 Bei Verwendung der Ollama-App unter macOS muss die Variable vor dem vollstaendigen Neustart der App gesetzt werden:
 
@@ -649,7 +635,7 @@ launchctl setenv OLLAMA_ORIGINS "http://178.105.213.50,http://178.105.213.50:876
 
 Unter „KI-Schnittstelle" (AI Conf, Projektkarte, Aufgabendialog) können zusätzlich „Ollama (Tailscale 100.68.192.31)" und „Ollama (Tailscale 100.95.253.36)" gewählt werden. KI-Aufgaben laufen dann immer über den Storage-Server (Header `X-Ollama-Instance: tailscale` bzw. `tailscale-2`), der sie an `OLLAMA_TAILSCALE_URLS` (Standard `http://100.68.192.31:11434`) bzw. `OLLAMA_TAILSCALE_2_URLS` (Standard `http://100.95.253.36:11434`) weiterleitet (jeweils kommasepariert für Fallbacks). Voraussetzungen: Der Server-Rechner ist im Tailscale-Netz, und Ollama auf den Tailscale-Maschinen lauscht nicht nur auf Loopback (`OLLAMA_HOST=0.0.0.0:11434 ollama serve`). Modelle werden unter AI Conf je Instanz getrennt ausgewählt.
 
-Die Auswahllisten und AI Conf zeigen alle 15 Sekunden je Instanz „frei", „belegt (n aktiv)" oder „offline"; AI Conf nennt zusätzlich die geladenen Modelle. „Belegt" zählt die KI-Anfragen, die der Storage-Server gerade an die Instanz weiterleitet. Anfragen, die nicht über diesen Server laufen (z. B. direkt in Ollama oder über einen anderen Dashboard-Server), sind darin nicht enthalten.
+Die Auswahllisten und AI Conf prüfen die Instanzen alle 15 Sekunden. Die lokale Instanz zeigt „erreichbar“ oder „offline“, die Tailscale-Instanzen „frei“, „belegt (n aktiv)“ oder „offline“; AI Conf nennt zusätzlich, soweit abrufbar, die geladenen Modelle. „Belegt“ zählt die KI-Anfragen, die der Storage-Server gerade an die Tailscale-Instanz weiterleitet. Anfragen, die nicht über diesen Server laufen (z. B. direkt in Ollama oder über einen anderen Dashboard-Server), sind darin nicht enthalten.
 ### 2) Storage-Server starten
 
 ```bash

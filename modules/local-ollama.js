@@ -118,19 +118,6 @@ function globalConfig(){
   return {};
 }
 
-function isLocalBrowserHost(){
-  try{
-    var hostname=(window.location&&window.location.hostname)?String(window.location.hostname).toLowerCase():'';
-    return hostname==='localhost'||hostname==='127.0.0.1'||hostname==='::1'||hostname==='[::1]';
-  }catch(_err){
-    return false;
-  }
-}
-
-function isRemoteProxyMode(){
-  return !!(window.location&&window.location.origin)&&!isLocalBrowserHost();
-}
-
 function configFrom(payload){
   var config=payload&&payload.promptConfig&&typeof payload.promptConfig==='object'?payload.promptConfig:{};
   var temperature=Number(config.temperature);
@@ -210,9 +197,9 @@ function localFetch(path,options){
     if(index>=OLLAMA_BASES.length){
       var detail=lastError&&lastError.message?lastError.message:String(lastError||'unbekannter Fehler');
       var originHint=(window.location&&window.location.origin)?window.location.origin:'dieser Browser';
-      return Promise.reject(new Error('Lokales Ollama ist nicht erreichbar. Das KI-Feature nutzt nur die Ollama-Instanz auf dem gleichen Rechner, auf dem der Browser laeuft. Ollama auf diesem Rechner starten und OLLAMA_ORIGINS fuer '+originHint+' erlauben. Wenn die App via http://178.105.213.50 geoeffnet wird, kann der Browser nicht auf die lokale localhost-Instanz eines anderen Rechners zugreifen. Dann muss die App lokal auf dem Mitarbeiter-Rechner gestartet werden. Details: '+detail));
+      return Promise.reject(new Error('Lokales Ollama auf diesem Endgeraet ist nicht erreichbar oder der Browser blockiert den Zugriff. Ollama hier starten, OLLAMA_ORIGINS fuer '+originHint+' erlauben und gegebenenfalls den lokalen Netzwerkzugriff im Browser freigeben. Details: '+detail));
     }
-    return fetch(OLLAMA_BASES[index]+path,options).then(function(response){
+    return fetch(OLLAMA_BASES[index]+path,Object.assign({redirect:'error',credentials:'omit'},options||{})).then(function(response){
       return response.json().catch(function(){return {};}).then(function(body){
         if(!response.ok)throw new Error(body&&body.error?body.error:'HTTP '+response.status);
         return {body:body,endpoint:OLLAMA_BASES[index]+path};
@@ -421,7 +408,7 @@ function localKnowledgeStream(requestBody,options){
     if(index>=OLLAMA_BASES.length)throw lastError||new Error('Lokales Ollama ist nicht erreichbar.');
     var emitted=false;
     return fetch(OLLAMA_BASES[index]+'/api/generate',{
-      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(requestBody),signal:options.signal
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(requestBody),signal:options.signal,redirect:'error',credentials:'omit'
     }).then(function(response){
       if(!response.ok)return response.json().then(function(body){throw new Error(body.error||'HTTP '+response.status);});
       return knowledgeStream(response,'ollama',function(text){emitted=true;options.onProgress(text);});
@@ -526,7 +513,7 @@ function ollamaInstance(selection){
 }
 
 function usesServerProxy(selection){
-  return isRemoteProxyMode()||ollamaInstance(selection)!=='local';
+  return ollamaInstance(selection)!=='local';
 }
 
 function setProvider(selection){
@@ -547,13 +534,14 @@ function statusInstanceFor(key){
   var entry=PROVIDERS[key];
   if(!entry||entry.keyField)return '';
   if(entry.instance)return entry.instance;
-  return isRemoteProxyMode()?'local':'';
+  return 'browser-local';
 }
 
 function instanceStatusText(key){
   var status=instanceStatus[statusInstanceFor(key)];
   if(!status)return '';
   if(!status.reachable)return 'offline';
+  if(key==='ollama')return 'erreichbar';
   if(status.busy)return 'belegt ('+status.activeRequests+' aktiv)';
   return 'frei';
 }
@@ -577,16 +565,38 @@ function hasProviderSelects(){
 function refreshInstanceStatus(){
   if(instanceStatusPending)return instanceStatusPending;
   var origin=window.location&&window.location.origin?window.location.origin:'';
-  instanceStatusPending=fetch(origin+'/api/ai/instances',{method:'GET',credentials:'same-origin'}).then(function(response){
+  var serverStatus=fetch(origin+'/api/ai/instances',{method:'GET',credentials:'same-origin'}).then(function(response){
     return response.json().then(function(body){
       if(!response.ok)throw new Error(body&&body.error||'HTTP '+response.status);
+      if(!Array.isArray(body.instances))throw new Error('Ungueltige Instanzliste.');
       var next={};
-      (Array.isArray(body.instances)?body.instances:[]).forEach(function(item){if(item&&item.id)next[item.id]=item;});
-      instanceStatus=next;
-      updateProviderOptionLabels();
-      window.dispatchEvent(new CustomEvent('ollamaInstanceStatusChanged',{detail:{instances:instanceList()}}));
-      return instanceList();
+      body.instances.forEach(function(item){if(item&&item.id&&item.id!=='local')next[item.id]=item;});
+      return next;
     });
+  }).catch(function(error){
+    var message='Instanzstatus nicht verfuegbar: '+String(error&&error.message||error);
+    return {tailscale:{id:'tailscale',reachable:false,error:message},'tailscale-2':{id:'tailscale-2',reachable:false,error:message}};
+  });
+  var localStatus=localFetch('/api/tags',{method:'GET'}).then(function(result){
+    if(!Array.isArray(result.body.models))throw new Error('Ollama hat keine gueltige Modellliste geliefert.');
+    var status={id:'browser-local',reachable:true};
+    return localFetch('/api/ps',{method:'GET'}).then(function(running){
+      if(!Array.isArray(running.body.models))throw new Error('Ungueltige Liste geladener Modelle.');
+      status.loadedModels=running.body.models.map(function(model){return String(model.name||model.model||'');}).filter(Boolean);
+      return status;
+    }).catch(function(error){
+      status.loadedModelsError='Geladene Modelle nicht verfuegbar: '+String(error&&error.message||error);
+      return status;
+    });
+  }).catch(function(error){
+    return {id:'browser-local',reachable:false,error:String(error&&error.message||error)};
+  });
+  instanceStatusPending=Promise.all([serverStatus,localStatus]).then(function(results){
+    instanceStatus=results[0];
+    instanceStatus['browser-local']=results[1];
+    updateProviderOptionLabels();
+    window.dispatchEvent(new CustomEvent('ollamaInstanceStatusChanged',{detail:{instances:instanceList()}}));
+    return instanceList();
   }).finally(function(){instanceStatusPending=null;});
   return instanceStatusPending;
 }

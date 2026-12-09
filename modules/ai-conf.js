@@ -1252,7 +1252,7 @@ function instancesHtml(){
   return list.map(function(item){
     var state=!item.id?'is-checking':!item.reachable?'is-error':item.busy?'is-warning':'is-ready';
     var text=item.statusText||'wird geprueft';
-    var models=Array.isArray(item.loadedModels)&&item.loadedModels.length?'Geladen: '+item.loadedModels.join(', '):(item.reachable?'Kein Modell geladen':(item.error||''));
+    var models=Array.isArray(item.loadedModels)?(item.loadedModels.length?'Geladen: '+item.loadedModels.join(', '):'Kein Modell geladen'):(item.loadedModelsError||(item.reachable?'Geladene Modelle nicht verfuegbar':(item.error||'')));
     return '<div class="ai-conf-instance'+(item.selection===activeModelProvider?' is-selected':'')+'"><strong>'+escapeHtml(item.label)+'</strong><small>'+escapeHtml(models)+'</small><span class="ai-conf-state '+state+'">'+escapeHtml(text)+'</span></div>';
   }).join('');
 }

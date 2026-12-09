@@ -16,7 +16,7 @@ function makeClient(hostname,config={}){
       calls.push({url,body});
       if(body.model==='missing')return {ok:false,status:404,json:async()=>({error:'model missing not found'})};
       if(body.model==='incompatible')return {ok:false,status:400,json:async()=>({error:'model incompatible does not support generate'})};
-      return {ok:true,json:async()=>hostname==='127.0.0.1'?{response:'Hallo'}:{markdown:'Hallo',model:body.model}};
+      return {ok:true,json:async()=>({response:'Hallo'})};
     }
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../modules/local-ollama.js'),'utf8'),sandbox);
@@ -50,6 +50,7 @@ for(const provider of ['ollama','remote','openai','claude']){
   test(provider+': streamed truncation reports the retryable limit error',async()=>{
     const client=makeClient(provider==='remote'?'dashboard.example':'127.0.0.1',
       {providerModels:{openai:{primaryModel:'gpt-test'},claude:{primaryModel:'claude-test'}}});
+    if(provider==='remote')client.window.localStorage={getItem:()=> 'ollama-tailscale'};
     if(provider==='openai'||provider==='claude')client.window.AuthManager={getCurrentUser:()=>({aiKeys:{[provider]:'key'}})};
     const data=provider==='ollama'?{response:'Teil',done:true,done_reason:'length'}:
       provider==='remote'?{type:'error',error:'abgeschnitten',code:'AI_OUTPUT_TRUNCATED'}:
@@ -68,6 +69,7 @@ for(const provider of ['ollama','remote','openai','claude']){
   test(provider+': knowledge streams output before completion and hides reasoning',async()=>{
     const client=makeClient(provider==='remote'?'dashboard.example':'127.0.0.1',
       {providerModels:{openai:{primaryModel:'gpt-test'},claude:{primaryModel:'claude-test'}}});
+    if(provider==='remote')client.window.localStorage={getItem:()=> 'ollama-tailscale'};
     if(provider==='openai'||provider==='claude'){
       client.window.localStorage={getItem:()=>provider};
       client.window.AuthManager={getCurrentUser:()=>({aiKeys:{[provider]:'test-key'}})};
@@ -103,6 +105,7 @@ for(const provider of ['ollama','remote','openai','claude']){
   test(provider+': incomplete streamed knowledge is rejected',async()=>{
     const client=makeClient(provider==='remote'?'dashboard.example':'127.0.0.1',
       {providerModels:{openai:{primaryModel:'gpt-test'},claude:{primaryModel:'claude-test'}}});
+    if(provider==='remote')client.window.localStorage={getItem:()=> 'ollama-tailscale'};
     if(provider==='openai'||provider==='claude')client.window.AuthManager={getCurrentUser:()=>({aiKeys:{[provider]:'key'}})};
     const item=provider==='ollama'?{response:'Teil'}:
       provider==='remote'?{type:'delta',text:'Teil'}:
@@ -131,19 +134,15 @@ for(const hostname of ['127.0.0.1','178.105.213.50']){
     await client.api.generate('/api/ai/meeting-to-concept',{});
     assert.equal(client.calls.length,1);
     assert.equal(client.calls[0].body.model,'text-b');
-    if(hostname!=='127.0.0.1'){
-      assert.equal(client.calls[0].body.promptConfig.model,'text-b');
-      assert.equal(client.calls[0].url,'http://178.105.213.50/api/ai/meeting-to-concept');
-    }
+    assert.equal(client.calls[0].url,'http://127.0.0.1:11434/api/generate');
   });
 
   for(const primaryModel of ['missing','incompatible']){
     test(hostname+': configured fallback handles '+primaryModel+' primary',async()=>{
       const client=makeClient(hostname,{routing:'fallback',primaryModel,fallbackModel:'text-b'});
       await client.api.generate('/api/ai/meeting-to-concept',{});
-      const expected=hostname==='127.0.0.1'?client.api.bases.map(()=>primaryModel).concat('text-b'):[primaryModel,'text-b'];
+      const expected=client.api.bases.map(()=>primaryModel).concat('text-b');
       assert.equal(client.calls.map(call=>call.body.model).join(','),expected.join(','));
-      if(hostname!=='127.0.0.1')assert.equal(client.calls.at(-1).body.promptConfig.model,'text-b');
     });
   }
 
@@ -296,10 +295,58 @@ for(const provider of ['claude','openai']){
 
 test('remote Ollama health errors and malformed model lists are explicit',async()=>{
   const client=makeClient('178.105.213.50');
+  client.window.localStorage={getItem:()=> 'ollama-tailscale'};
   client.sandbox.fetch=async()=>({ok:true,json:async()=>({status:'error',error:'Ollama offline'})});
   await assert.rejects(client.api.health(),/Ollama offline/);
   client.sandbox.fetch=async()=>({ok:true,json:async()=>({status:'ok'})});
   await assert.rejects(client.api.health(),/Modellliste/);
+});
+
+test('remote dashboard checks and uses the browser device, never the server local instance',async()=>{
+  const client=makeClient('dashboard.example');
+  const requests=[];
+  client.sandbox.fetch=async(url,init)=>{
+    requests.push({url,init});
+    if(url.endsWith('/api/tags'))return {ok:true,json:async()=>({models:[{name:'device-model'}]})};
+    return {ok:true,json:async()=>({response:'Lokales Ergebnis'})};
+  };
+  const health=await client.api.health();
+  assert.equal(health.body.models[0].name,'device-model');
+  const result=await client.api.generate('/api/ai/meeting-to-concept',{});
+  assert.equal(result.markdown,'Lokales Ergebnis');
+  assert.deepEqual(requests.map(request=>request.url),['http://127.0.0.1:11434/api/tags','http://127.0.0.1:11434/api/generate']);
+  requests.forEach(request=>{assert.equal(request.init.credentials,'omit');assert.equal(request.init.redirect,'error');});
+  assert.equal(JSON.parse(requests[1].init.body).model,'device-model');
+});
+
+test('local offline and server status failure are reported independently without proxy fallback',async()=>{
+  const client=makeClient('dashboard.example');
+  const urls=[];
+  client.sandbox.fetch=async(url)=>{
+    urls.push(url);
+    if(url.endsWith('/api/ai/instances'))return {ok:true,json:async()=>({instances:[
+      {id:'local',reachable:true},{id:'tailscale',reachable:true,busy:false},{id:'tailscale-2',reachable:false}]})};
+    throw new TypeError('Failed to fetch');
+  };
+  await client.api.refreshInstanceStatus();
+  let local=client.api.instanceStatus().find(item=>item.selection==='ollama');
+  assert.equal(local.reachable,false);
+  assert.match(local.error,/OLLAMA_ORIGINS/);
+  assert.match(client.api.providerSelectHtml('x'),/Ollama \(lokal\) – offline/);
+  await assert.rejects(client.api.health(),/Endgeraet/);
+  assert(!urls.some(url=>url.endsWith('/api/ai/health')));
+
+  client.sandbox.fetch=async(url)=>{
+    if(url.endsWith('/api/ai/instances'))throw new Error('Server offline');
+    return {ok:true,json:async()=>({models:url.endsWith('/api/ps')?[{name:'device-model'}]:[]})};
+  };
+  await client.api.refreshInstanceStatus();
+  local=client.api.instanceStatus().find(item=>item.selection==='ollama');
+  assert.equal(local.reachable,true);
+  assert.deepEqual(Array.from(local.loadedModels),['device-model']);
+  const tailscale=client.api.instanceStatus().find(item=>item.selection==='ollama-tailscale');
+  assert.equal(tailscale.reachable,false);
+  assert.match(tailscale.error,/Server offline/);
 });
 
 test('private analysis forces local model resolution without remote fallback',async()=>{
@@ -346,6 +393,7 @@ test('project knowledge preserves the selected Ollama model and rejects truncate
 
 test('remote Ollama project knowledge sends the requested section to the backend',async()=>{
   const client=makeClient('178.105.213.50',{routing:'fixed',primaryModel:'text-b'});
+  client.window.localStorage={getItem:()=> 'ollama-tailscale'};
   let url,request;
   client.sandbox.fetch=async(target,init)=>{
     url=target;request=JSON.parse(init.body);
@@ -375,23 +423,19 @@ for(const hostname of ['127.0.0.1','178.105.213.50']){
     let request;
     client.sandbox.fetch=async(url,init)=>{
       request=JSON.parse(init.body);
-      return {ok:true,json:async()=>hostname==='127.0.0.1'?{response:'Wissen'}:{markdown:'Wissen'}};
+      return {ok:true,json:async()=>({response:'Wissen'})};
     };
     await client.api.generate('/api/ai/project-knowledge',{model:'test',knowledgePrompt:'Abschnitt',
       promptConfig:{maxTokens:4096,temperature:0.2,contextTokens:8192}});
-    if(hostname==='127.0.0.1'){
-      assert.equal(request.options.num_predict,4096);
-      assert.equal(request.options.num_ctx,8192);
-      assert.equal(request.options.temperature,0.2);
-    }else{
-      assert.equal(request.promptConfig.maxTokens,4096);
-      assert.equal(request.promptConfig.contextTokens,8192);
-    }
+    assert.equal(request.options.num_predict,4096);
+    assert.equal(request.options.num_ctx,8192);
+    assert.equal(request.options.temperature,0.2);
   });
 }
 
 test('remote knowledge retains structured context limit errors',async()=>{
   const client=makeClient('178.105.213.50');
+  client.window.localStorage={getItem:()=> 'ollama-tailscale'};
   client.sandbox.fetch=async()=>({ok:false,status:400,json:async()=>({error:'Kontextlimit',code:'AI_CONTEXT_LIMIT'})});
   await assert.rejects(client.api.generate('/api/ai/project-knowledge',{model:'test',knowledgePrompt:'Abschnitt'}),{code:'AI_CONTEXT_LIMIT'});
 });
@@ -462,6 +506,7 @@ test('the second Tailscale instance is routed separately and the select shows in
       {id:'tailscale',reachable:true,busy:true,activeRequests:2},
       {id:'tailscale-2',reachable:true,busy:false,activeRequests:0},
       {id:'local',reachable:false,busy:false,activeRequests:0}]})};
+    if(url.endsWith('/api/tags')||url.endsWith('/api/ps'))return {ok:true,json:async()=>({models:[]})};
     return {ok:true,json:async()=>({markdown:'# Plan',model:'ts2-model'})};
   };
   await client.api.generate('/api/ai/concept-to-plan',{notes:'x'});
@@ -471,12 +516,13 @@ test('the second Tailscale instance is routed separately and the select shows in
   const html=client.api.providerSelectHtml('x');
   assert.match(html,/Ollama \(Tailscale 100\.68\.192\.31\) – belegt \(2 aktiv\)/);
   assert.match(html,/value="ollama-tailscale-2" selected>Ollama \(Tailscale 100\.95\.253\.36\) – frei/);
-  assert.match(html,/>Ollama \(lokal\)</);
+  assert.match(html,/>Ollama \(lokal\) – erreichbar</);
 });
 
 test('dev-studio path streams raw prompts with the dev budget locally and via the server proxy',async()=>{
   for(const hostname of ['127.0.0.1','dashboard.example']){
-    const client=makeClient(hostname,{primaryModel:'text-a'});
+    const client=makeClient(hostname,{primaryModel:'text-a',providerModels:{'ollama-tailscale':{primaryModel:'text-a'}}});
+    if(hostname==='dashboard.example')client.window.localStorage={getItem:()=> 'ollama-tailscale'};
     const requests=[];
     const line=hostname==='127.0.0.1'?JSON.stringify({response:'<think>x</think>DATEI: a.js',done:true})+'\n':
       JSON.stringify({type:'delta',text:'DATEI: a.js'})+'\n'+JSON.stringify({type:'done',model:'text-a'})+'\n';
