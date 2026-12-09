@@ -9575,3 +9575,30 @@ body.dl-resizing .dl-screen, body.dl-resizing .ds-main, body.dl-resizing .ds-sid
   flex: none;
   padding: 0;
 }
+.sidebar-status.sidebar-session-status {
+  display: block;
+  font-size: 0.78rem;
+}
+
+.sidebar-session-status details { min-width: 0; }
+.sidebar-session-status summary { cursor: pointer; font-weight: 600; }
+.sidebar-session-status .session-list {
+  list-style: none;
+  max-height: 240px;
+  overflow-y: auto;
+  margin-top: 0.6rem;
+}
+.sidebar-session-status .session-item {
+  display: grid;
+  gap: 0.22rem;
+  padding: 0.55rem 0;
+  border-top: 1px solid var(--border-color);
+  overflow-wrap: anywhere;
+}
+.sidebar-session-status .session-item strong { color: var(--text-primary); }
+.sidebar-session-status .session-ip { font-family: var(--font-mono, monospace); }
+.sidebar-session-status .session-state { color: var(--text-muted); }
+.sidebar-session-status .is-ai { color: var(--accent-purple); }
+.sidebar-session-status .session-sync { margin-top: 0.5rem; color: var(--accent-green); }
+.sidebar-session-status .is-warning,
+.sidebar-session-status .session-error { color: var(--accent-yellow); }

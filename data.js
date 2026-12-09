@@ -570,7 +570,10 @@
       if (remoteOk && currentStorageValue(key) === appliedValue) clearDirtyKeyForRemoteSync(key);
       var next = entry.next;
       entry.next = null;
-      if (next) runRemoteWrite(key, entry).then(next.resolve);
+      if (next) {
+        if (remoteKvConflicts[key]) next.resolve(false);
+        else runRemoteWrite(key, entry).then(next.resolve);
+      }
       emitStorageStatusChanged();
       return remoteOk;
     });
@@ -610,8 +613,8 @@
       var pending = pendingStorageWrites[key];
       var wait = pending || Promise.resolve(!dirtyRemoteSyncKeys[key]);
       return wait.then(function (saved) {
-        if (saved) return { ok: true, error: '' };
         if (pendingStorageWrites[key] && pendingStorageWrites[key] !== pending) return check(attempt);
+        if (saved && !dirtyRemoteSyncKeys[key]) return { ok: true, error: '' };
         var failure = remoteKvLastWriteFailure[key] || {};
         var reason = failure.error || remoteKvLastError || 'keine Antwort';
         if (failure.authRequired) return { ok: false, error: 'Anmeldung abgelaufen – bitte neu anmelden.' };

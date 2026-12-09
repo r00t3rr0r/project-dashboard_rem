@@ -6,6 +6,7 @@ import re
 import hmac
 import hashlib
 import secrets
+import ipaddress
 from http.cookies import SimpleCookie
 from contextlib import contextmanager
 import queue
@@ -58,6 +59,9 @@ PORT = int(os.environ.get('PROJECT_DASHBOARD_STORAGE_PORT', '8766'))
 AUTH_COOKIE = 'pd_session'
 AUTH_ATTEMPTS = {}
 AUTH_LOCK = threading.RLock()
+SESSION_AI_REQUESTS = {}
+SESSION_COPILOT_JOBS = {}
+SESSION_ONLINE_SECONDS = 90
 KNOWLEDGE_RUN_LOCK = threading.Lock()
 KNOWLEDGE_RUNS = {}
 KNOWLEDGE_RUN_TTL = 120
@@ -759,6 +763,9 @@ class StorageHandler(BaseHTTPRequestHandler):
             session = self._verified_session
             self._send_json({'ok': True, 'employeeId': session[0], 'remember': session[1]})
             return
+        if parsed.path == '/api/auth/sessions':
+            self._send_sessions()
+            return
         if parsed.path == '/api/kv':
             if 'key' in parse_qs(parsed.query or '', keep_blank_values=True):
                 self._send_kv_value(parsed)
@@ -870,10 +877,15 @@ class StorageHandler(BaseHTTPRequestHandler):
         if parsed.path == '/api/auth/logout':
             with self._auth_connection() as connection:
                 connection.execute('DELETE FROM auth_sessions WHERE token = ?', (self._session_token(),))
+                connection.execute('DELETE FROM auth_session_details WHERE token = ?', (self._session_token(),))
+                connection.execute('DELETE FROM auth_session_clients WHERE token = ?', (self._session_token(),))
             self._auth_cookie = AUTH_COOKIE + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'
             self._send_json({'ok': True})
             return
         if not self._require_session(parsed.path):
+            return
+        if parsed.path == '/api/auth/presence':
+            self._handle_session_presence()
             return
         if parsed.path == '/api/task-attachments':
             self._handle_task_attachment_post()
@@ -3591,13 +3603,16 @@ class StorageHandler(BaseHTTPRequestHandler):
             # Shell commands and the browser tool execute project code, so they follow the same switch as checks
             # and verification; the dashboard's own port stays closed to the browser tool.
             allow_shell = DEV_CHECKS_ENABLED and payload.get('allowShell') is True
-            return dev_copilot.run(session_id, workspace, payload.get('prompt'), payload.get('model') or '',
+            result = dev_copilot.run(session_id, workspace, payload.get('prompt'), payload.get('model') or '',
                                    allow_shell=allow_shell, follow_up=payload.get('followUp') is True,
                                    mode='verify' if payload.get('mode') == 'verify' else 'implement',
                                    scratch_root=DEV_SCRATCH_DIR,
                                    browser=allow_shell and payload.get('browser') is not False and dev_browser.available(),
                                    blocked_ports=(PORT,), role=str(payload.get('role') or ''),
                                    agents=payload.get('agents') is not False)
+            with AUTH_LOCK:
+                SESSION_COPILOT_JOBS[session_id] = self._session_token()
+            return result
         if path == '/api/dev/copilot/abort':
             return dev_copilot.abort(session_id)
         if path == '/api/dev/copilot/close':
@@ -3786,7 +3801,8 @@ class StorageHandler(BaseHTTPRequestHandler):
         with OLLAMA_ACTIVE_LOCK:
             OLLAMA_ACTIVE_REQUESTS[instance] = OLLAMA_ACTIVE_REQUESTS.get(instance, 0) + 1
         try:
-            return self._generate_ollama(model, prompt, **kwargs)
+            with self._session_ai_activity():
+                return self._generate_ollama(model, prompt, **kwargs)
         finally:
             with OLLAMA_ACTIVE_LOCK:
                 OLLAMA_ACTIVE_REQUESTS[instance] = max(0, OLLAMA_ACTIVE_REQUESTS.get(instance, 0) - 1)
@@ -3954,6 +3970,12 @@ class StorageHandler(BaseHTTPRequestHandler):
         connection = open_db_connection()
         try:
             connection.execute('CREATE TABLE IF NOT EXISTS auth_sessions (token TEXT PRIMARY KEY, employee_id TEXT, password_tag TEXT, expires REAL, remember INTEGER)')
+            connection.execute('''CREATE TABLE IF NOT EXISTS auth_session_details (
+                token TEXT PRIMARY KEY, id TEXT NOT NULL, ip TEXT NOT NULL, user_agent TEXT NOT NULL,
+                created REAL NOT NULL, last_seen REAL NOT NULL)''')
+            connection.execute('''CREATE TABLE IF NOT EXISTS auth_session_clients (
+                token TEXT NOT NULL, client_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+                ai_active INTEGER NOT NULL, last_seen REAL NOT NULL, PRIMARY KEY (token, client_id))''')
             yield connection
             connection.commit()
         except Exception:
@@ -3983,8 +4005,100 @@ class StorageHandler(BaseHTTPRequestHandler):
                     login = employee.get('auth', {}).get('login', {})
                     tag = hashlib.sha256(str(login.get('passwordHash', '')).encode()).hexdigest()
                     if str(employee.get('id')) == row[0] and login.get('enabled') and hmac.compare_digest(tag, row[2]):
+                        self._touch_auth_session(connection, self._session_token(), time.time())
                         return row
         return None
+
+    def _client_ip(self):
+        address = self.client_address[0]
+        # Only the local reverse proxy may supply a client address; nginx appends the actual peer on the right.
+        if ipaddress.ip_address(address).is_loopback:
+            forwarded = self.headers.get('X-Forwarded-For', '').split(',')[-1].strip()
+            if forwarded:
+                try:
+                    return str(ipaddress.ip_address(forwarded))
+                except ValueError:
+                    pass
+        return address
+
+    def _touch_auth_session(self, connection, token, now):
+        connection.execute('''INSERT INTO auth_session_details VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(token) DO UPDATE SET ip=excluded.ip, user_agent=excluded.user_agent,
+            last_seen=excluded.last_seen WHERE auth_session_details.last_seen < excluded.last_seen - 15''',
+            (token, uuid.uuid4().hex, self._client_ip(), self.headers.get('User-Agent', '')[:512], now, now))
+
+    @contextmanager
+    def _session_ai_activity(self):
+        token = self._session_token() if getattr(self, '_verified_session', None) else ''
+        if token:
+            with AUTH_LOCK:
+                SESSION_AI_REQUESTS[token] = SESSION_AI_REQUESTS.get(token, 0) + 1
+        try:
+            yield
+        finally:
+            if token:
+                with AUTH_LOCK:
+                    remaining = SESSION_AI_REQUESTS[token] - 1
+                    if remaining:
+                        SESSION_AI_REQUESTS[token] = remaining
+                    else:
+                        del SESSION_AI_REQUESTS[token]
+
+    def _send_sessions(self):
+        now = time.time()
+        with self._auth_connection() as connection:
+            connection.execute('DELETE FROM auth_sessions WHERE expires <= ?', (now,))
+            connection.execute('DELETE FROM auth_session_details WHERE token NOT IN (SELECT token FROM auth_sessions)')
+            connection.execute('DELETE FROM auth_session_clients WHERE last_seen < ? OR token NOT IN (SELECT token FROM auth_sessions)',
+                               (now - SESSION_ONLINE_SECONDS,))
+            connection.execute('''INSERT OR IGNORE INTO auth_session_details
+                SELECT token, lower(hex(randomblob(16))), '', '', expires - CASE WHEN remember THEN 2592000 ELSE 28800 END, 0
+                FROM auth_sessions WHERE employee_id=?''', (self._verified_session[0],))
+            rows = connection.execute('''SELECT s.token, d.id, d.ip, d.user_agent, d.created, d.last_seen, s.expires,
+                EXISTS (SELECT 1 FROM auth_session_clients c WHERE c.token=s.token AND c.ai_active=1 AND c.last_seen>=?)
+                FROM auth_sessions s JOIN auth_session_details d ON d.token=s.token
+                WHERE s.employee_id=? AND s.password_tag=? ORDER BY d.last_seen DESC''',
+                (now - SESSION_ONLINE_SECONDS, self._verified_session[0], self._verified_session[2])).fetchall()
+        with AUTH_LOCK:
+            active = dict(SESSION_AI_REQUESTS)
+            jobs = list(SESSION_COPILOT_JOBS.items())
+        for job_id, token in jobs:
+            with AUTH_LOCK:
+                if SESSION_COPILOT_JOBS.get(job_id) != token:
+                    continue
+                if dev_copilot.poll(job_id).get('status') in ('starting', 'running'):
+                    active[token] = active.get(token, 0) + 1
+                else:
+                    SESSION_COPILOT_JOBS.pop(job_id, None)
+
+        def iso(stamp):
+            return datetime.fromtimestamp(stamp, timezone.utc).isoformat().replace('+00:00', 'Z') if stamp else None
+
+        self._send_json({'sessions': [{
+            'id': public_id, 'current': token == self._session_token(), 'ip': ip,
+            'userAgent': ua, 'createdAt': iso(created), 'lastSeenAt': iso(seen), 'expiresAt': iso(expires),
+            'online': now - seen <= SESSION_ONLINE_SECONDS or bool(active.get(token)) or bool(client_ai),
+            'aiActive': bool(active.get(token)) or bool(client_ai)
+        } for token, public_id, ip, ua, created, seen, expires, client_ai in rows]})
+
+    def _handle_session_presence(self):
+        payload, error = self._read_json_payload()
+        if error:
+            self._send_json({'error': error}, status=400)
+            return
+        client_id, sequence = payload.get('clientId'), payload.get('sequence')
+        if (not isinstance(client_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,80}', client_id)
+                or not isinstance(sequence, int) or isinstance(sequence, bool) or not 1 <= sequence <= 2 ** 53 - 1
+                or not isinstance(payload.get('aiActive'), bool)):
+            self._send_json({'error': 'Ungueltige Sitzungsaktivitaet.'}, status=400)
+            return
+        with self._auth_connection() as connection:
+            connection.execute('''INSERT INTO auth_session_clients VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(token, client_id) DO UPDATE SET sequence=excluded.sequence,
+                ai_active=excluded.ai_active, last_seen=excluded.last_seen
+                WHERE auth_session_clients.sequence < excluded.sequence''',
+                (self._session_token(), client_id, sequence, int(payload['aiActive']), time.time()))
+        self._send_sessions()
 
     def _session_employee_name(self):
         session = getattr(self, '_verified_session', None)
@@ -4091,9 +4205,11 @@ class StorageHandler(BaseHTTPRequestHandler):
                 lifetime = 30 * 86400 if remember else 8 * 3600
                 token = secrets.token_urlsafe(32)
                 connection.execute('DELETE FROM auth_sessions WHERE expires <= ?', (now,))
+                connection.execute('DELETE FROM auth_session_details WHERE token NOT IN (SELECT token FROM auth_sessions)')
                 connection.execute('INSERT INTO auth_sessions VALUES (?, ?, ?, ?, ?)', (
                     hashlib.sha256(token.encode()).hexdigest(), str(employee['id']),
                     hashlib.sha256(stored.encode()).hexdigest(), now + lifetime, int(remember)))
+                self._touch_auth_session(connection, hashlib.sha256(token.encode()).hexdigest(), now)
                 self._auth_cookie = AUTH_COOKIE + '=' + token + '; Path=/; HttpOnly; SameSite=Lax'
                 if remember:
                     self._auth_cookie += '; Max-Age=' + str(lifetime)
@@ -4262,6 +4378,7 @@ class StorageHandler(BaseHTTPRequestHandler):
         with STORAGE_LOCK:
             conn = open_db_connection(DB_PATH)
             try:
+                conn.execute('BEGIN IMMEDIATE')
                 if check_base:
                     row = conn.execute('SELECT value FROM kv_store WHERE key = ?', (key,)).fetchone()
                     value = _merge_storage_text(base_value, value, row[0] if row else None)

@@ -224,7 +224,7 @@ class StorageConcurrencyTest(unittest.TestCase):
             return response.status, json.loads(response.read().decode('utf-8'))
 
     def test_authentication_required_and_pin_removed(self):
-        for path in ('/api/kv', '/api/kv/stream?pin=1337', '/api/auth/session',
+        for path in ('/api/kv', '/api/kv/stream?pin=1337', '/api/auth/session', '/api/auth/sessions',
                      '/api/hosting/checks', '/api/hosting/screenshot?projectId=p1',
                      '/api/ai/project-knowledge?projectId=p1', '/api/project-knowledge/runs?details=1',
                      '/api/project-knowledge/history?dashboard=1&projectId=p1'):
@@ -889,6 +889,107 @@ class StorageConcurrencyTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             self.request_json('GET', '/api/auth/session', cookie=first)
         self.assertEqual(caught.exception.code, 401)
+
+    def test_device_session_metadata_is_private_persistent_and_removed_on_logout(self):
+        ua = 'Mozilla/5.0 (Windows NT 10.0) Firefox/143.0'
+        request = urllib.request.Request(self.base_url + '/api/auth/login', data=json.dumps({
+            'username': 'test.admin', 'password': 'test-password'
+        }).encode(), headers={'Content-Type': 'application/json', 'User-Agent': ua,
+                             'X-Forwarded-For': '198.51.100.9, 203.0.113.7'})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            cookie = response.headers['Set-Cookie']
+        token = hashlib.sha256(cookie.split(';')[0].split('=', 1)[1].encode()).hexdigest()
+        with storage.open_db_connection() as connection:
+            row = connection.execute('SELECT id, ip, user_agent, created FROM auth_session_details WHERE token=?', (token,)).fetchone()
+            connection.execute('INSERT INTO auth_sessions VALUES (?, ?, ?, ?, ?)',
+                               ('foreign-token', 'another-account', 'tag', storage.time.time() + 300, 0))
+            connection.execute('INSERT INTO auth_session_details VALUES (?, ?, ?, ?, ?, ?)',
+                               ('foreign-token', 'foreign-id', 'private-ip', 'private-browser', 1, storage.time.time()))
+        sessions = self.request_json('GET', '/api/auth/sessions', cookie=cookie)[1]['sessions']
+        current = next(session for session in sessions if session['current'])
+        self.assertEqual((row[1], row[2]), ('203.0.113.7', ua))
+        self.assertEqual((current['id'], current['ip'], current['userAgent']), (row[0], row[1], row[2]))
+        self.assertTrue(current['online'])
+        self.assertFalse(current['aiActive'])
+        self.assertEqual(sum(session['current'] for session in sessions), 1)
+        self.assertNotIn('foreign-id', json.dumps(sessions))
+        self.assertNotIn(token, json.dumps(sessions))
+        self.assertNotIn('password', json.dumps(sessions))
+        self.request_json('POST', '/api/auth/logout', {}, cookie=cookie)
+        remaining = self.request_json('GET', '/api/auth/sessions')[1]['sessions']
+        self.assertNotIn(row[0], [session['id'] for session in remaining])
+
+    def test_client_address_only_trusts_local_proxy(self):
+        handler = object.__new__(storage.StorageHandler)
+        handler.headers = {'X-Forwarded-For': '203.0.113.7'}
+        handler.client_address = ('198.51.100.1', 1234)
+        self.assertEqual(handler._client_ip(), '198.51.100.1')
+        handler.client_address = ('::1', 1234)
+        self.assertEqual(handler._client_ip(), '203.0.113.7')
+        handler.headers = {'X-Forwarded-For': 'invalid'}
+        self.assertEqual(handler._client_ip(), '::1')
+
+    def test_browser_ai_presence_is_ordered_tab_scoped_and_expires(self):
+        cookie = self.login_cookie(False)
+        token = hashlib.sha256(cookie.split(';')[0].split('=', 1)[1].encode()).hexdigest()
+
+        def presence(client, sequence, active):
+            payload = {'clientId': client, 'sequence': sequence, 'aiActive': active}
+            sessions = self.request_json('POST', '/api/auth/presence', payload, cookie=cookie)[1]['sessions']
+            return next(session for session in sessions if session['current'])
+
+        self.assertTrue(presence('browser-tab-one', 2, True)['aiActive'])
+        self.assertTrue(presence('browser-tab-one', 1, False)['aiActive'])
+        self.assertTrue(presence('browser-tab-two', 1, False)['aiActive'])
+        self.assertFalse(presence('browser-tab-one', 3, False)['aiActive'])
+        public_id = presence('browser-tab-two', 2, True)['id']
+        with storage.open_db_connection() as connection:
+            connection.execute('UPDATE auth_session_clients SET last_seen=0 WHERE token=?', (token,))
+            connection.execute('UPDATE auth_session_details SET last_seen=0 WHERE token=?', (token,))
+        sessions = self.request_json('GET', '/api/auth/sessions')[1]['sessions']
+        expired = next(session for session in sessions if session['id'] == public_id)
+        self.assertFalse(expired['aiActive'])
+        self.assertFalse(expired['online'])
+        for payload in ({'clientId': 'short', 'sequence': 1, 'aiActive': True},
+                        {'clientId': 'browser-tab-one', 'sequence': True, 'aiActive': True},
+                        {'clientId': 'browser-tab-one', 'sequence': 4, 'aiActive': 'yes'}):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.request_json('POST', '/api/auth/presence', payload, cookie=cookie)
+            self.assertEqual(caught.exception.code, 400)
+
+    def test_server_ai_activity_counts_concurrent_work_and_cleans_up_errors(self):
+        cookie = self.login_cookie(False)
+        handler = object.__new__(storage.StorageHandler)
+        handler.headers = {'Cookie': cookie.split(';')[0]}
+        handler._verified_session = ('test-admin', False, '')
+
+        def current():
+            return next(session for session in self.request_json('GET', '/api/auth/sessions', cookie=cookie)[1]['sessions']
+                        if session['current'])
+
+        with mock.patch.object(handler, '_generate_ollama', return_value=('ok', [])):
+            with handler._session_ai_activity():
+                self.assertEqual(handler._call_ollama('model', 'prompt')[0], 'ok')
+                self.assertTrue(current()['aiActive'])
+            self.assertFalse(current()['aiActive'])
+        with mock.patch.object(handler, '_generate_ollama', side_effect=RuntimeError('AI failed')):
+            with self.assertRaisesRegex(RuntimeError, 'AI failed'):
+                handler._call_ollama('model', 'prompt')
+            self.assertFalse(current()['aiActive'])
+
+    def test_async_copilot_activity_outlives_start_request(self):
+        cookie = self.login_cookie(False)
+        handler = object.__new__(storage.StorageHandler)
+        handler.headers = {'Cookie': cookie.split(';')[0]}
+        with mock.patch.object(storage.dev_workspace, 'require_workspace', return_value=('/tmp/workspace', {})), \
+                mock.patch.object(storage.dev_copilot, 'run', return_value={'ok': True, 'status': 'starting'}), \
+                mock.patch.object(storage.dev_copilot, 'poll', return_value={'status': 'running'}) as poll:
+            handler._handle_dev_copilot('/api/dev/copilot/run', {'sessionId': 'session-presence-test', 'prompt': 'test'})
+            sessions = self.request_json('GET', '/api/auth/sessions', cookie=cookie)[1]['sessions']
+            self.assertTrue(next(session for session in sessions if session['current'])['aiActive'])
+            poll.return_value = {'status': 'done'}
+            sessions = self.request_json('GET', '/api/auth/sessions', cookie=cookie)[1]['sessions']
+            self.assertFalse(next(session for session in sessions if session['current'])['aiActive'])
 
     def test_concurrent_device_writes_merge_or_reject_conflicts(self):
         first, second = self.login_cookie(False), self.login_cookie(False)

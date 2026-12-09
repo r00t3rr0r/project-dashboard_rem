@@ -152,3 +152,62 @@ test('ein vor dem Speichern gestarteter Snapshot überschreibt den neuen Stand n
   await data.refreshFromRemote();
   assert.equal(headers[1]['If-None-Match'],undefined);
 });
+
+test('Server-Merges bleiben bei weiteren Änderungen während eines laufenden Schreibens erhalten',async()=>{
+  let releaseFirst;
+  const posts=[];
+  const data=makeDataLayer((url,options)=>{
+    const body=JSON.parse(options.body);
+    posts.push(body);
+    if(posts.length===1)return new Promise(resolve=>{releaseFirst=()=>resolve({
+      ok:true,status:200,headers:{get:()=>''},
+      json:()=>Promise.resolve({value:JSON.stringify([...JSON.parse(body.value),{id:'p2',title:'Anderes Gerät'}])})
+    });});
+    const saved=JSON.stringify([...JSON.parse(body.value),{id:'p2',title:'Anderes Gerät'}]);
+    return response(200,{value:saved});
+  });
+  data.createProject({id:'p1',title:'A'});
+  data.updateProject({...data.getProjectById('p1'),title:'B'});
+  releaseFirst();
+  assert.equal((await data.confirmProjectSave()).ok,true);
+  assert.equal(posts[1].baseValue,posts[0].value);
+  assert.equal(data.getProjectById('p1').title,'B');
+  assert.equal(data.getProjectById('p2').title,'Anderes Gerät');
+});
+
+test('eine Speicherbestätigung wartet auch auf zwischenzeitlich hinzugekommene Änderungen',async()=>{
+  const releases=[];
+  const data=makeDataLayer((url,options)=>new Promise(resolve=>{
+    const body=JSON.parse(options.body);
+    releases.push(()=>resolve({ok:true,status:200,headers:{get:()=>''},json:()=>Promise.resolve({value:body.value})}));
+  }));
+  data.createProject({id:'p1',title:'A'});
+  let confirmed=false;
+  const confirmation=data.confirmProjectSave().then(result=>{confirmed=true;return result;});
+  data.updateProject({...data.getProjectById('p1'),title:'B'});
+  releases[0]();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(confirmed,false);
+  releases[1]();
+  assert.equal((await confirmation).ok,true);
+  assert.equal(data.getStorageStatus().unsavedKeys.length,0);
+});
+
+test('ein Konflikt stoppt auch bereits vorgemerkte Folgeschreibvorgänge',async()=>{
+  let release;
+  let posts=0;
+  const data=makeDataLayer((url,options)=>{
+    posts++;
+    return new Promise(resolve=>{release=()=>resolve({
+      ok:false,status:409,headers:{get:()=>''},json:()=>Promise.resolve({error:'Speicherkonflikt'})
+    });});
+  });
+  data.createProject({id:'p1',title:'A'});
+  data.updateProject({...data.getProjectById('p1'),title:'B'});
+  const confirmation=data.confirmProjectSave({retryDelayMs:0});
+  release();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(posts,1);
+  assert.equal((await confirmation).ok,false);
+  assert.equal(data.getProjectById('p1').title,'B');
+});

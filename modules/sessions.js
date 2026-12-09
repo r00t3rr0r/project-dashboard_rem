@@ -1,0 +1,132 @@
+(function () {
+  'use strict';
+
+  var sessions = [];
+  var error = '';
+  var controller = null;
+  var generation = 0;
+  var syncStatus = {};
+  var clientId = 'tab-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+  var sequence = 0;
+  var aiActive = false;
+  var refreshQueued = false;
+
+  function browserLabel(ua) {
+    var browser = /Edg(?:e|A|iOS)?\//.test(ua) ? 'Edge'
+      : /OPR\/|Opera\//.test(ua) ? 'Opera'
+      : /Firefox\/|FxiOS\//.test(ua) ? 'Firefox'
+      : /Chrome\/|CriOS\//.test(ua) ? 'Chrome'
+      : /Safari\//.test(ua) ? 'Safari' : 'Browser unbekannt';
+    var system = /iPhone|iPad/.test(ua) ? 'iOS'
+      : /Android/.test(ua) ? 'Android'
+      : /Windows/.test(ua) ? 'Windows'
+      : /Macintosh|Mac OS X/.test(ua) ? 'macOS'
+      : /Linux/.test(ua) ? 'Linux' : '';
+    return browser + (system ? ' / ' + system : '');
+  }
+
+  function node(tag, className, text) {
+    var element = document.createElement(tag);
+    element.className = className;
+    if (text) element.textContent = text;
+    return element;
+  }
+
+  function render() {
+    var root = document.getElementById('sidebar-sessions');
+    if (!root) return;
+    var summary = root.querySelector('summary');
+    var list = root.querySelector('.session-list');
+    var online = sessions.filter(function (session) { return session.online; }).length;
+    var ai = sessions.filter(function (session) { return session.aiActive; }).length;
+    summary.textContent = 'Sitzungen (' + online + ' online / ' + sessions.length + ')';
+    if (ai) summary.textContent += ' \u00b7 ' + ai + ' KI aktiv';
+    list.replaceChildren();
+    sessions.forEach(function (session) {
+      var item = node('li', 'session-item');
+      item.appendChild(node('strong', '', browserLabel(session.userAgent || '')));
+      item.appendChild(node('span', 'session-ip', session.ip || 'IP unbekannt'));
+      var label = session.current ? 'Dieses Ger\u00e4t' : 'Anderes Ger\u00e4t';
+      label += session.aiActive ? ' \u00b7 KI aktiv' : session.online ? ' \u00b7 Online' : ' \u00b7 Inaktiv';
+      item.appendChild(node('span', session.aiActive ? 'session-state is-ai' : 'session-state', label));
+      var date = new Date(session.lastSeenAt || NaN);
+      var seen = !isNaN(date.getTime()) ? date.toLocaleString('de-DE') : 'unbekannt';
+      item.title = 'Zuletzt gesehen: ' + seen;
+      if (!session.online) item.appendChild(node('small', '', 'Zuletzt: ' + seen));
+      list.appendChild(item);
+    });
+    var message = root.querySelector('.session-error');
+    message.textContent = error;
+    message.hidden = !error;
+    var sync = root.querySelector('.session-sync');
+    var conflicts = (syncStatus.conflicts || []).length;
+    var pending = (syncStatus.unsavedKeys || []).length;
+    sync.textContent = conflicts ? 'Speicherkonflikt \u2013 lokale \u00c4nderungen sichern!'
+      : pending ? '\u00c4nderungen noch nicht gespeichert (' + pending + ')'
+      : syncStatus.remoteReachable ? 'Daten synchronisiert' : 'Synchronisation nicht erreichbar';
+    sync.classList.toggle('is-warning', !!conflicts || !!pending || !syncStatus.remoteReachable);
+  }
+
+  function refresh() {
+    if (!window.AuthManager || !window.AuthManager.getCurrentUser()) return;
+    if (controller) { refreshQueued = true; return; }
+    var requestGeneration = generation;
+    var request = new AbortController();
+    controller = request;
+    var timeout = setTimeout(function () { request.abort(); }, 10000);
+    return fetch('/api/auth/presence', {
+      method: 'POST', cache: 'no-store', credentials: 'same-origin', signal: request.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: clientId, sequence: ++sequence, aiActive: aiActive })
+    })
+      .then(function (response) {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.json();
+      }).then(function (payload) {
+        if (!Array.isArray(payload.sessions)) throw new Error('Ung\u00fcltige Sitzungsdaten');
+        if (requestGeneration !== generation) return;
+        sessions = payload.sessions;
+        error = '';
+        render();
+      }).catch(function (err) {
+        if (requestGeneration !== generation) return;
+        error = 'Sitzungsstatus nicht erreichbar. Anzeige eventuell veraltet.';
+        console.warn('[Sessions]', err);
+        render();
+      }).finally(function () {
+        clearTimeout(timeout);
+        if (controller === request) {
+          controller = null;
+          if (refreshQueued) { refreshQueued = false; refresh(); }
+        }
+      });
+  }
+
+  function init() {
+    if (window.DataLayer) {
+      syncStatus = window.DataLayer.getStorageStatus();
+      window.DataLayer.on('storageStatusChanged', function (status) { syncStatus = status; render(); });
+    }
+    if (window.LocalOllama) aiActive = window.LocalOllama.getStatus().activeCount > 0;
+    window.addEventListener('localOllamaStatusChanged', function (event) {
+      var active = !!(event.detail && event.detail.activeCount > 0);
+      if (active !== aiActive) { aiActive = active; refresh(); }
+    });
+    window.addEventListener('authChanged', function () {
+      generation += 1;
+      if (controller) controller.abort();
+      controller = null;
+      refreshQueued = false;
+      sessions = [];
+      error = '';
+      render();
+      refresh();
+    });
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) refresh(); });
+    window.setInterval(refresh, 15000);
+    render();
+    refresh();
+  }
+
+  document.addEventListener('DOMContentLoaded', init);
+})();

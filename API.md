@@ -1,7 +1,44 @@
 # Projekt-Dashboard — Public API Referenz
 
-Alle öffentlichen APIs sind über `window.DataLayer` erreichbar.  
-Jede Funktion nutzt localStorage als Persistenzschicht.
+Die öffentlichen Datenfunktionen sind über `window.DataLayer` erreichbar.
+Der localStorage-kompatible Wrapper speichert Änderungen asynchron auf dem Server in SQLite;
+im Remote-only-Modus ist der Browser keine dauerhafte Datenkopie.
+
+## Gerätesitzungen und Synchronisation
+
+Die Seitenleiste zeigt ausschließlich Sitzungen des angemeldeten Kontos, einschließlich
+Browser/Betriebssystem, IP, letztem Kontakt, aktuellem Gerät und KI-Aktivität.
+
+| HTTP-Endpunkt | Beschreibung |
+|---------------|--------------|
+| `GET /api/auth/sessions` | Cookie-authentifizierte Liste gültiger Sitzungen desselben Kontos; keine Tokens oder Passwortdaten |
+| `POST /api/auth/presence` | Heartbeat mit `{clientId, sequence, aiActive}`; liefert dieselbe Sitzungsliste |
+| `POST /api/auth/logout` | Widerruft nur die aktuelle Browsersitzung und entfernt deren Aktivitätsdaten |
+
+Die Liste enthält `id` (öffentliche Kennung, kein Anmeldetoken), `current`, `ip`, `userAgent`,
+`createdAt`, `lastSeenAt`, `expiresAt`, `online` und `aiActive`. Vor dem Update bestehende
+Sitzungen haben bis zum nächsten Kontakt unbekannte Geräteinformationen; `lastSeenAt` ist dann `null`.
+Browser und Betriebssystem werden aus dem User-Agent abgeleitet und sind kein Identitätsnachweis.
+IP-Adressen stammen vom Verbindungspartner; `X-Forwarded-For` wird nur bei einem lokalen
+Loopback-Reverse-Proxy akzeptiert (rechtester, von nginx angehängter Eintrag).
+
+Das Frontend aktualisiert alle 15 Sekunden und bei KI-Statuswechseln. Pro Tab werden Heartbeats
+serialisiert und anhand aufsteigender Sequenznummern gegen verspätete Meldungen abgesichert.
+Browserseitig gemeldete KI-Aktivität läuft nach 90 Sekunden ohne Heartbeat ab; mehrere Tabs werden
+zusammengefasst. Serverseitige Ollama-Anfragen werden bis zum tatsächlichen Ende gezählt,
+asynchrone Copilot-Aufträge anhand ihres Jobstatus. Lokale und Cloud-KI melden ihren Zustand über
+das vorhandene `localOllamaStatusChanged`-Ereignis. Die Anzeige ist eine Aktivitätsinformation,
+keine garantierte Echtzeit-Geräteerkennung.
+
+KV-Schreibzugriffe enthalten den Ausgangsstand (`baseValue`). Lesen, Drei-Wege-Abgleich und
+Schreiben laufen in einer SQLite-Schreibtransaktion. Unabhängige Änderungen werden zusammengeführt;
+inkompatible Änderungen liefern HTTP 409, fehlende Ausgangsstände HTTP 428. Echtzeit-Ereignisse
+und regelmäßige Abfragen aktualisieren andere Sitzungen, ohne ungespeicherte lokale Änderungen
+zu überschreiben. Ein Konflikt stoppt vorgemerkte Folgeschreibvorgänge für diesen Schlüssel.
+Speicherbestätigungen warten auch auf Änderungen, die während einer laufenden Anfrage hinzukommen.
+Die Seitenleiste zeigt ausstehende Änderungen und Konflikte ausdrücklich an.
+Nicht bestätigte Änderungen sind noch nicht dauerhaft gespeichert: Bei Konflikten lokale Änderungen
+vor einem Neuladen sichern; die Anwendung warnt beim Verlassen mit ungespeicherten Daten.
 
 ---
 
