@@ -558,7 +558,6 @@
       } else if (result.conflict) {
         if (!remoteKvConflicts[key]) {
           remoteKvConflicts[key] = true;
-          window.alert('Speicherkonflikt: Daten wurden gleichzeitig auf einem anderen Gerät geändert. Ihre Änderungen sind nur in diesem Tab vorhanden. Bitte sichern Sie diese vor dem Neuladen und gleichen Sie sie mit dem Serverstand ab.');
         }
       }
       return !!result.ok;

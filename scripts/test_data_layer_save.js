@@ -6,17 +6,19 @@ const {test} = require('node:test');
 
 function makeDataLayer(server) {
   const storage = new Map();
+  const alerts=[];
   const window = {
     localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,String(value)),
       removeItem:key=>storage.delete(key),clear:()=>storage.clear(),key:index=>Array.from(storage.keys())[index]??null,get length(){return storage.size;}},
     location:{hostname:'dashboard.example',origin:'https://dashboard.example'},
-    dispatchEvent(){},addEventListener(){},alert(){}
+    dispatchEvent(){},addEventListener(){},alert:message=>alerts.push(message)
   };
   let source = fs.readFileSync(path.join(__dirname,'../data.js'),'utf8');
   source = source.replace('window.DataLayer.ready = runStartupHydration();','window.DataLayer.ready = Promise.resolve();');
   source = source.replace(/runStartupHydration\(\)\.finally\(function \(\) \{\s*startRemoteSyncLoop\(\);\s*startRemoteKvStream\(\);\s*\}\);/, '');
   const fetch = (url,options={})=>server(url,options);
   vm.runInNewContext(source,{window,console,URL,Promise,fetch,setTimeout,clearTimeout,AbortController,CustomEvent:class{}});
+  window.DataLayer.testAlerts=alerts;
   return window.DataLayer;
 }
 
@@ -132,6 +134,7 @@ test('Konflikte werden nicht erneut gesendet oder als gespeichert bestätigt',as
   assert.equal(posts,1);
   assert.deepEqual(Array.from(data.getStorageStatus().conflicts),['pd_projects']);
   assert.equal(data.getProjectById('p1').title,'Lokal');
+  assert.deepEqual(Array.from(data.testAlerts),[]);
 });
 
 test('ein vor dem Speichern gestarteter Snapshot überschreibt den neuen Stand nicht und setzt keinen ETag',async()=>{
