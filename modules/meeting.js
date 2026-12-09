@@ -12,6 +12,7 @@ var MEETING_PROTOCOL_DEFAULT_STATUS='open';
 var AI_BACKEND_URL=(window.location&&/^https?:/i.test(window.location.origin||''))?window.location.origin.replace(/\/$/,''):'';
 var DEFAULT_LABELS=['Entscheidung','Offen','Technisch','Budget'];
 
+var projectLoadSequence=0;
 var state={
   projectId:'',
   draftProjectId:'',
@@ -920,6 +921,10 @@ function cancelAiAction(){
 function setBusy(stage,isBusy){
   state.busy=!!isBusy;
   state.activeStage=isBusy?stage:'';
+  ['meeting-project-select','meeting-draft-project-select'].forEach(function(id){
+    var select=byId(id);
+    if(select)select.disabled=state.busy;
+  });
   var root=byId('meeting-root');
   if(root){
     root.classList.toggle('is-busy',state.busy);
@@ -2303,7 +2308,13 @@ function saveMeetingState(){
 }
 
 function loadStateForProject(projectId){
+  if(state.busy&&projectId!==state.projectId){
+    notify('Bitte den laufenden KI-Ablauf zuerst abschließen oder abbrechen.',true);
+    return;
+  }
+  var sequence=++projectLoadSequence;
   state.projectId=projectId||'';
+  var selectedProject=state.projectId;
   state.draftProjectId=state.projectId;
   writeActiveProjectId(state.projectId);
   state.entries=readEntriesFromLocal(state.projectId);
@@ -2313,11 +2324,13 @@ function loadStateForProject(projectId){
   state.tasksSummary=flow.tasksSummary||'';
   state.taskItems=normalizeTaskItems(flow.taskItems||[]);
   state.taskDraft=flow.taskDraft?normalizeTaskDraft(flow.taskDraft,{createSubtasks:true,splitIntoMultiple:true,scheduleMode:'none',eventType:'meeting'}):null;
+  var initialEntries=JSON.stringify(state.entries);
 
-  fetchEntriesFromServer(state.projectId).then(function(serverNotes){
+  fetchEntriesFromServer(selectedProject).then(function(serverNotes){
+    if(sequence!==projectLoadSequence||state.projectId!==selectedProject||JSON.stringify(state.entries)!==initialEntries)return;
     if(serverNotes.length>=state.entries.length){
       state.entries=serverNotes;
-      writeEntriesToLocal(state.projectId,state.entries);
+      writeEntriesToLocal(selectedProject,state.entries);
       renderEntries();
     }
   });
@@ -2434,8 +2447,12 @@ function openPromptAdapter(stageKey,stageTitle,presetKey){
   if(!window.PromptConfig||typeof window.PromptConfig.open!=='function'){
     return Promise.reject(new Error('PromptConfig Modul ist nicht geladen.'));
   }
+  function checkProject(){
+    if(state.projectId!==project.id)throw Object.assign(new Error('Das Meeting-Projekt wurde gewechselt.'),{name:'AbortError'});
+  }
 
   return window.KIWorkflow.listAvailableModels().then(function(models){
+    checkProject();
     return window.PromptConfig.open({
       stageKey:stageKey,
       stageTitle:stageTitle,
@@ -2448,6 +2465,9 @@ function openPromptAdapter(stageKey,stageTitle,presetKey){
       existingData:buildExistingDataSummary(project),
       language:'DE'
     });
+  }).then(function(config){
+    checkProject();
+    return config;
   });
 }
 

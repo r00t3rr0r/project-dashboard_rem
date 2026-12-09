@@ -1,0 +1,64 @@
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const vm=require('node:vm');
+const {test}=require('node:test');
+
+function harness(){
+  const pending={},storage=new Map(),messages=[];
+  const window={location:{origin:'http://localhost'},DataLayer:{getProjectById:id=>({id})},
+    QuickTaskModule:{showToast:message=>messages.push(message)},
+    localStorage:{getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,value)}};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/meeting.js'),'utf8').replace(
+    'window[NAMESPACE]={',
+    'window[NAMESPACE]={_test:{load:loadStateForProject,state:state,prompt:openPromptAdapter,setFetch:function(fn){fetchEntriesFromServer=fn;}},');
+  vm.runInNewContext(source,{window,console,document:{readyState:'loading',addEventListener(){},getElementById:()=>null}});
+  const api=window.MeetingModule._test;
+  api.setFetch(id=>new Promise(resolve=>{pending[id]=resolve;}));
+  return {api,window,pending,storage,messages};
+}
+
+test('late meeting notes cannot be written into another project',async()=>{
+  const h=harness();
+  h.api.load('first');
+  h.api.load('second');
+  h.pending.first([{id:'first-note',text:'From first'}]);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.api.state.projectId,'second');
+  assert.equal(h.api.state.entries.length,0);
+  h.pending.second([{id:'second-note',text:'From second'}]);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.api.state.entries[0].id,'second-note');
+});
+
+test('a late notes response does not overwrite edits made while loading',async()=>{
+  const h=harness();
+  h.api.load('first');
+  h.api.state.entries.push({id:'local-note',text:'New note'});
+  h.pending.first([{id:'old-note',text:'Old note'}]);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.api.state.entries[0].id,'local-note');
+});
+
+test('a running meeting AI action prevents switching its project',()=>{
+  const h=harness();
+  h.api.load('first');
+  h.api.state.busy=true;
+  h.api.load('second');
+  assert.equal(h.api.state.projectId,'first');
+  assert.equal(h.pending.second,undefined);
+  assert.equal(h.messages.length,1);
+});
+
+test('a project change invalidates pending prompt preparation',async()=>{
+  const h=harness();
+  h.api.load('first');
+  let release,opened=false;
+  h.window.KIWorkflow={listAvailableModels:()=>new Promise(resolve=>{release=resolve;})};
+  h.window.PromptConfig={open:()=>{opened=true;}};
+  const pending=h.api.prompt('concept','Concept','creative');
+  h.api.load('second');
+  release([]);
+  await assert.rejects(pending,{name:'AbortError'});
+  assert.equal(opened,false);
+});

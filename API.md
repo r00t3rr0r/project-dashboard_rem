@@ -241,6 +241,12 @@ Entwicklungs- und Commit-Abläufe reichen diesen Snapshot als `selection` weiter
 Ein Kontowechsel bricht aktive KI-Anfragen ab. Der Commit-Assistent bricht beim Stoppen
 nur seinen eigenen Ablauf ab, nicht andere KI-Funktionen desselben Tabs.
 
+Meeting-Notizen aus verspäteten Ladeantworten werden weder einem inzwischen anderen
+Projekt zugeordnet noch über währenddessen bearbeitete Notizen geschrieben. Während
+eines Meeting-KI-Laufs bleibt die Projektauswahl gesperrt; ein Projektwechsel während
+des vorgeschalteten Prompt-Dialogs verwirft dessen Ergebnis. KI-Aufgaben werden erst
+nach bestätigter Aufgaben-/Kalenderspeicherung als erfolgreich importiert gemeldet.
+
 ### `GET /api/ai/instances`
 
 Liefert den Belegungsstatus aller Ollama-Instanzen des Storage-Servers (`local`, `tailscale`, `tailscale-2`). `activeRequests` zählt die KI-Anfragen, die dieser Server gerade an die Instanz weiterleitet; `loadedModels` stammt aus Ollamas `GET /api/ps`.
