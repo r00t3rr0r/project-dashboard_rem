@@ -67,6 +67,10 @@ function dragSeparator(handle,event,apply,done){
 
 async function request(method,path,body){
   var init={method:method,headers:{'Content-Type':'application/json'},credentials:'same-origin'};
+  if(window.DevStudio){
+    init.headers['X-Dev-Client']=window.DevStudio.clientId;
+    if(body&&body.sessionId)init.headers['X-Dev-Lease']=window.DevStudio.leaseId(body.sessionId);
+  }
   if(body!==undefined)init.body=JSON.stringify(body);
   var response=await fetch(path,init);
   var data={};

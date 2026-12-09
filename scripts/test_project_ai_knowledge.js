@@ -2128,6 +2128,7 @@ test('mehrere KI-Dokumente werden parallel gesichert und mit einem Projekt-Schre
     alongside:new Promise(resolve=>setTimeout(()=>{alongsideDone=true;resolve();},5)),
     beforeSave:(project,items)=>{project.aiKnowledge={filePath:'x'};assert.equal(items.length,2);}
   });
+
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(history.length,2);
   assert.equal(history[0].previousMarkdown,'# Alt');
@@ -2144,4 +2145,27 @@ test('mehrere KI-Dokumente werden parallel gesichert und mit einem Projekt-Schre
   assert.ok(phases.some(entry=>/^history:2\/2:Versionen gesichert: 2 von 2/.test(entry)));
   assert.ok(phases.some(entry=>/^project:/.test(entry)));
   assert.ok(phases.some(entry=>/^save:.*12 KB/.test(entry)));
+});
+
+test('KI-Dokumente weisen veraltete Generierung und Änderungen während der Sicherung ab',async()=>{
+  const h=harness('ollama',{tree:[]});
+  const attachment={id:'d1',kind:'ki-dokument',name:'Architektur.md',size:10,
+    dataUrl:'data:text/markdown;charset=utf-8,'+encodeURIComponent('# Aktuell')};
+  h.project.infoHub={attachments:[attachment]};
+  let writes=0,release;
+  h.window.DataLayer.updateProject=()=>{writes++;return true;};
+  await assert.rejects(h.window.ProjectsModule.saveKnowledgeDocuments('p1',[
+    {documentId:'d1',name:'Architektur.md',markdown:'# KI',expectedMarkdown:'# Veraltet'}
+  ]),/während der KI-Verarbeitung geändert/);
+  assert.equal(writes,0);
+  h.window.testOverrides.postBackendJson=()=>new Promise(resolve=>{release=resolve;});
+  const pending=h.window.ProjectsModule.saveKnowledgeDocuments('p1',[
+    {documentId:'d1',name:'Architektur.md',markdown:'# KI',expectedMarkdown:'# Aktuell'}
+  ]);
+  await new Promise(resolve=>setImmediate(resolve));
+  attachment.dataUrl='data:text/markdown;charset=utf-8,'+encodeURIComponent('# Anderes Gerät');
+  release({ok:true});
+  await assert.rejects(pending,/zwischenzeitlich geändert oder entfernt/);
+  assert.equal(writes,0);
+  assert.match(decodeURIComponent(attachment.dataUrl),/# Anderes Gerät/);
 });

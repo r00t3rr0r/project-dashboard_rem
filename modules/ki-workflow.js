@@ -141,10 +141,16 @@ function listAvailableModels(){
 }
 
 function processStage(path,payload){
-  return requestJson(path,'POST',payload,{signal:activeRequestController?activeRequestController.signal:null}).then(function(result){
+  var controller=activeRequestController;
+  var user=window.AuthManager&&window.AuthManager.getCurrentUser?window.AuthManager.getCurrentUser():null;
+  var employeeId=String(user&&user.id||'');
+  return requestJson(path,'POST',payload,{signal:controller?controller.signal:null}).then(function(result){
+    var current=window.AuthManager&&window.AuthManager.getCurrentUser?window.AuthManager.getCurrentUser():null;
+    if((controller&&controller.signal.aborted)||String(current&&current.id||'')!==employeeId)
+      throw Object.assign(new Error('KI-Ablauf wurde abgebrochen oder das Konto gewechselt.'),{name:'AbortError'});
     return result.body||{};
   }).finally(function(){
-    clearActiveRequest();
+    if(activeRequestController===controller)clearActiveRequest();
   });
 }
 
@@ -328,9 +334,12 @@ function runTasks(project,meetingEntries,conceptMarkdown,planMarkdown,promptConf
 
   return processStage('/api/ai/plan-to-tasks',payload).then(function(result){
     var createdTasks=importTasks(project,result.tasks||[]);
-    notify(createdTasks.length+' Aufgaben aus KI-Plan erstellt.',false);
-    result.createdTasks=createdTasks;
-    return result;
+    return Promise.resolve(window.DataLayer.waitForTaskAndCalendarSave()).then(function(saved){
+      if(!saved)throw new Error('Die KI-Aufgaben konnten nicht auf dem Server bestätigt werden.');
+      notify(createdTasks.length+' Aufgaben aus KI-Plan erstellt.',false);
+      result.createdTasks=createdTasks;
+      return result;
+    });
   });
 }
 

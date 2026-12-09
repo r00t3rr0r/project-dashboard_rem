@@ -67,6 +67,8 @@ KNOWLEDGE_RUNS = {}
 KNOWLEDGE_RUN_TTL = 120
 DEV_RUN_LOCK = threading.Lock()
 DEV_RUNS = {}
+DEV_SESSION_LEASES = {}
+DEV_SESSION_LEASE_LOCK = threading.Lock()
 DEV_RUN_STATUSES = ('pending', 'running', 'active', 'done', 'skipped', 'failed', 'error')
 OLLAMA_BASE_URL = os.environ.get('OLLAMA_BASE_URL', 'http://127.0.0.1:11434').rstrip('/')
 OLLAMA_BASE_URLS = tuple(
@@ -85,6 +87,8 @@ OLLAMA_INSTANCE_IDS = ('local', 'tailscale', 'tailscale-2')
 # Counts AI requests this server is currently proxying per instance; Ollama itself exposes no in-flight request count.
 OLLAMA_ACTIVE_REQUESTS = {instance: 0 for instance in OLLAMA_INSTANCE_IDS}
 OLLAMA_ACTIVE_LOCK = threading.Lock()
+OLLAMA_STATUS_LOCK = threading.Lock()
+OLLAMA_STATUS_CACHE = {}
 
 
 def ollama_instance_urls(instance):
@@ -668,6 +672,29 @@ class StorageConflict(Exception):
 _MISSING = object()
 
 
+def _commit_import_owners(value):
+    owners = {}
+    tasks = json.loads(value or '[]')
+    if not isinstance(tasks, list):
+        return owners
+    for task in tasks:
+        source = task.get('githubCommitImport') if isinstance(task, dict) else None
+        if not isinstance(source, dict) or not source.get('repository'):
+            continue
+        project_ids = task.get('projectIds')
+        projects = set(str(item) for item in project_ids if isinstance(item, (str, int))) if isinstance(project_ids, list) else set()
+        if task.get('projectId'):
+            projects.add(str(task['projectId']))
+        raw_shas, commits = source.get('shas'), source.get('commits')
+        shas = set(sha.strip().lower() for sha in raw_shas if isinstance(sha, str) and sha.strip()) if isinstance(raw_shas, list) else set()
+        shas.update(item['sha'].strip().lower() for item in (commits if isinstance(commits, list) else [])
+                    if isinstance(item, dict) and isinstance(item.get('sha'), str))
+        for project in projects:
+            for sha in shas:
+                owners.setdefault((project, str(source['repository']).strip().lower(), sha), set()).add(str(task.get('id')))
+    return owners
+
+
 def _merge_storage_value(base, local, remote):
     if local == base:
         return remote
@@ -1189,8 +1216,8 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         try:
             saved_value = self._write_value(key, value, payload['baseValue'], True)
-        except StorageConflict:
-            self._send_json({'error': 'Speicherkonflikt: Die Daten wurden auf einem anderen Geraet geaendert.'}, status=409)
+        except StorageConflict as exc:
+            self._send_json({'error': str(exc) or 'Speicherkonflikt: Die Daten wurden auf einem anderen Geraet geaendert.'}, status=409)
             return
         except Exception as exc:
             print('[Storage] Durable write failed for key {key}: {error}'.format(key=key, error=exc))
@@ -1424,8 +1451,11 @@ class StorageHandler(BaseHTTPRequestHandler):
             'bytes': len(document.encode('utf-8'))
         })
 
-    def _knowledge_draft_path(self, project_id):
-        name = hashlib.sha256(project_id.encode('utf-8')).hexdigest()[:32] + '.json'
+    def _knowledge_draft_path(self, project_id, scope=''):
+        name = hashlib.sha256(project_id.encode('utf-8')).hexdigest()[:32]
+        if scope:
+            name += '-' + hashlib.sha256(scope.encode('utf-8')).hexdigest()[:32]
+        name += '.json'
         return os.path.join(KNOWLEDGE_DRAFT_DIR, name)
 
     def _knowledge_resume_path(self, project_id):
@@ -1437,7 +1467,11 @@ class StorageHandler(BaseHTTPRequestHandler):
                 stored = json.load(handle)
         except (OSError, ValueError):
             return None
-        return stored if isinstance(stored, dict) else None
+        if not isinstance(stored, dict):
+            return None
+        stored.setdefault('checkpointId', hashlib.sha256(json.dumps(
+            {key: value for key, value in stored.items() if key != 'splits'}, sort_keys=True).encode()).hexdigest())
+        return stored
 
     def _handle_project_knowledge_resume_get(self, parsed):
         if not self._require_admin():
@@ -1465,6 +1499,11 @@ class StorageHandler(BaseHTTPRequestHandler):
         path = self._knowledge_resume_path(project_id)
         try:
             with STORAGE_LOCK:
+                previous = self._read_knowledge_resume(path)
+                if payload.get('clear') is True or payload.get('split') is not None:
+                    if previous is not None and payload.get('checkpointId') != previous.get('checkpointId'):
+                        self._send_json({'error': 'Der Fortsetzungsstand gehoert zu einem anderen KI-Lauf.'}, status=409)
+                        return
                 if payload.get('clear') is True:
                     try:
                         os.remove(path)
@@ -1490,6 +1529,11 @@ class StorageHandler(BaseHTTPRequestHandler):
                     if not isinstance(checkpoint, dict) or not isinstance(checkpoint.get('scope'), str):
                         self._send_json({'error': 'checkpoint is required.'}, status=400)
                         return
+                    checkpoint.setdefault('checkpointId', hashlib.sha256(json.dumps(
+                        {key: value for key, value in checkpoint.items() if key != 'splits'}, sort_keys=True).encode()).hexdigest())
+                    if previous is not None and previous != checkpoint:
+                        self._send_json({'error': 'Ein anderer Fortsetzungsstand ist bereits vorhanden. Bitte neu laden.'}, status=409)
+                        return
                 document = json.dumps(checkpoint, ensure_ascii=False)
                 if len(document.encode('utf-8')) > 32 * 1024 * 1024:
                     self._send_json({'error': 'Zwischenstand ist groesser als 32 MB.'}, status=400)
@@ -1510,7 +1554,7 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         try:
             with STORAGE_LOCK:
-                conn = self._open_knowledge_draft(project_id)
+                conn = self._open_knowledge_draft(project_id, scope)
                 try:
                     stored_scope = conn.execute('SELECT scope FROM meta WHERE id=1').fetchone()[0]
                     rows = conn.execute('SELECT key, text, model FROM items').fetchall() if stored_scope == scope else []
@@ -1522,8 +1566,10 @@ class StorageHandler(BaseHTTPRequestHandler):
         self._send_json({'ok': True, 'scope': scope,
                          'items': {key: {'text': text, 'model': model} for key, text, model in rows}})
 
-    def _open_knowledge_draft(self, project_id):
-        path = self._knowledge_draft_path(project_id)
+    def _open_knowledge_draft(self, project_id, scope=''):
+        path = self._knowledge_draft_path(project_id, scope)
+        legacy_path = self._knowledge_draft_path(project_id)
+        migrated_json = ''
         conn = open_db_connection(path + '.sqlite')
         try:
             with conn:
@@ -1532,11 +1578,24 @@ class StorageHandler(BaseHTTPRequestHandler):
                 if conn.execute('SELECT 1 FROM meta WHERE id=1').fetchone() is None:
                     stored = {}
                     try:
-                        with open(path, 'r', encoding='utf-8') as handle:
-                            stored = json.load(handle)
+                        with open(legacy_path, 'r', encoding='utf-8') as handle:
+                            candidate = json.load(handle)
+                        if isinstance(candidate, dict) and (not scope or candidate.get('scope') == scope):
+                            stored = candidate
+                            migrated_json = legacy_path
                     except FileNotFoundError:
                         pass
-                    scope = stored.get('scope', '') if isinstance(stored, dict) else ''
+                    if not stored and scope and os.path.isfile(legacy_path + '.sqlite'):
+                        legacy = open_db_connection(legacy_path + '.sqlite')
+                        try:
+                            legacy_scope = legacy.execute('SELECT scope FROM meta WHERE id=1').fetchone()
+                            if legacy_scope and legacy_scope[0] == scope:
+                                stored = {'scope': scope, 'items': {
+                                    key: {'text': text, 'model': model}
+                                    for key, text, model in legacy.execute('SELECT key, text, model FROM items')}}
+                        finally:
+                            legacy.close()
+                    stored_scope = stored.get('scope', scope) if isinstance(stored, dict) else scope
                     items = stored.get('items', {}) if isinstance(stored, dict) else {}
                     total = 0
                     count = 0
@@ -1548,11 +1607,9 @@ class StorageHandler(BaseHTTPRequestHandler):
                                 conn.execute('INSERT INTO items VALUES (?, ?, ?, ?)', (key, item['text'], model, size))
                                 total += size
                                 count += 1
-                    conn.execute('INSERT INTO meta VALUES (1, ?, ?, ?)', (str(scope), total, count))
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
+                    conn.execute('INSERT INTO meta VALUES (1, ?, ?, ?)', (str(stored_scope), total, count))
+            if migrated_json:
+                os.remove(migrated_json)
             return conn
         except Exception:
             conn.close()
@@ -1573,13 +1630,19 @@ class StorageHandler(BaseHTTPRequestHandler):
             with STORAGE_LOCK:
                 scope = str(payload.get('scope') or '')
                 items = payload.get('items')
-                if not payload.get('clear') and (not scope or not isinstance(items, dict)):
+                if not scope or (not payload.get('clear') and not isinstance(items, dict)):
                     self._send_json({'error': 'scope and items are required.'}, status=400)
                     return
-                conn = self._open_knowledge_draft(project_id)
+                conn = self._open_knowledge_draft(project_id, scope)
                 try:
+                    conn.execute('BEGIN IMMEDIATE')
                     with conn:
                         old_scope, total, count = conn.execute('SELECT scope, bytes, count FROM meta WHERE id=1').fetchone()
+                        if payload.get('clear') or payload.get('replace') is True:
+                            actual = {key: {'text': text, 'model': model}
+                                      for key, text, model in conn.execute('SELECT key, text, model FROM items')}
+                            if payload.get('expectedItems') != actual:
+                                raise StorageConflict('Der KI-Zwischenstand wurde in einer anderen Sitzung geaendert.')
                         if payload.get('clear') or payload.get('replace') is True or old_scope != scope:
                             conn.execute('DELETE FROM items')
                             total = 0
@@ -1588,7 +1651,9 @@ class StorageHandler(BaseHTTPRequestHandler):
                             if isinstance(key, str) and isinstance(item, dict) and isinstance(item.get('text'), str) and item['text'].strip():
                                 model = str(item.get('model') or '')
                                 size = len(json.dumps({key: {'text': item['text'], 'model': model}}, ensure_ascii=False).encode('utf-8'))
-                                previous = conn.execute('SELECT bytes FROM items WHERE key=?', (key,)).fetchone()
+                                previous = conn.execute('SELECT bytes, text, model FROM items WHERE key=?', (key,)).fetchone()
+                                if previous and (previous[1], previous[2]) != (item['text'], model):
+                                    raise StorageConflict('Dieser KI-Abschnitt wurde bereits von einer anderen Sitzung gespeichert.')
                                 total += size - (previous[0] if previous else 0)
                                 if not previous:
                                     count += 1
@@ -1598,6 +1663,9 @@ class StorageHandler(BaseHTTPRequestHandler):
                         conn.execute('UPDATE meta SET scope=?, bytes=?, count=? WHERE id=1', (scope, total, count))
                 finally:
                     conn.close()
+        except StorageConflict as exc:
+            self._send_json({'error': str(exc)}, status=409)
+            return
         except (OSError, sqlite3.Error, ValueError) as exc:
             self._send_json({'error': 'Zwischenstand konnte nicht gespeichert werden: ' + str(exc)}, status=500)
             return
@@ -3126,7 +3194,7 @@ class StorageHandler(BaseHTTPRequestHandler):
         self._apply_cors_headers()
         self._apply_security_headers()
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-GitHub-Token, X-Ollama-Instance')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-GitHub-Token, X-Ollama-Instance, X-Dev-Client, X-Dev-Lease')
         self.send_header('Access-Control-Max-Age', '600')
         self.end_headers()
 
@@ -3439,8 +3507,10 @@ class StorageHandler(BaseHTTPRequestHandler):
 
         def param(name):
             return str((params.get(name) or [''])[0]).strip()
+        request_lease = None
         try:
             session_id = dev_workspace.validate_session_id(param('sessionId'))
+            request_lease = self._dev_session_lease(session_id, active_request=True)
             length = int(self.headers.get('Content-Length', '0') or 0)
             if length > dev_testdata.MAX_UPLOAD_BYTES:
                 raise dev_testdata.TestDataError('Die Datei ist größer als ' + str(dev_testdata.MAX_UPLOAD_BYTES // (1024 * 1024)) + ' MB.', status=413)
@@ -3453,6 +3523,10 @@ class StorageHandler(BaseHTTPRequestHandler):
         except (OSError, ValueError) as exc:
             self._send_json({'error': 'Upload fehlgeschlagen: ' + str(exc)}, status=500)
             return
+        finally:
+            if request_lease is not None:
+                with DEV_SESSION_LEASE_LOCK:
+                    request_lease['requests'] -= 1
         self._send_json(result)
 
     def _send_file_download(self, content, name):
@@ -3477,7 +3551,15 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         token = self._read_github_token_header()
         session_id = payload.get('sessionId')
+        if path == '/api/dev/session' and isinstance(payload.get('session'), dict):
+            session_id = payload['session'].get('id')
+        request_lease = None
         try:
+            if path == '/api/dev/lease':
+                self._send_json(self._dev_session_lease(session_id, payload.get('action'), payload.get('leaseId')))
+                return
+            if session_id:
+                request_lease = self._dev_session_lease(session_id, active_request=True)
             if path == '/api/dev/run':
                 result = self._store_dev_run(payload)
             elif path == '/api/dev/session':
@@ -3563,7 +3645,51 @@ class StorageHandler(BaseHTTPRequestHandler):
             print('[DevStudio] ' + path + ': ' + str(exc))
             self._send_json({'error': 'KI-Entwicklung: ' + str(exc)}, status=500)
             return
+        finally:
+            if request_lease is not None:
+                with DEV_SESSION_LEASE_LOCK:
+                    request_lease['requests'] -= 1
         self._send_json(result, status=200 if result.get('ok', True) else 422)
+
+    def _dev_session_lease(self, session_id, action=None, lease_id=None, active_request=False):
+        session_id = dev_workspace.validate_session_id(session_id)
+        client = str(self.headers.get('X-Dev-Client') or '')[:120]
+        owner = (self._session_token(), client)
+        request_lease = str(self.headers.get('X-Dev-Lease') or '')
+        with DEV_SESSION_LEASE_LOCK:
+            now = time.monotonic()
+            lease = DEV_SESSION_LEASES.get(session_id)
+            active = lease is not None and lease['expires'] > now
+            if action == 'release':
+                if lease and lease['owner'] == owner and lease['id'] == lease_id:
+                    lease['expires'] = now
+                return {'ok': True}
+            occupied = lease is not None and (active or lease.get('requests', 0) > 0)
+            if occupied and (lease['owner'] != owner or (action is None and request_lease and lease['id'] != request_lease)):
+                raise dev_workspace.DevWorkspaceError('Diese Entwicklungssitzung wird bereits in einer anderen Sitzung bearbeitet.', status=409)
+            if action in ('acquire', 'renew'):
+                if not client or not isinstance(lease_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,100}', lease_id):
+                    raise dev_workspace.DevWorkspaceError('Ungueltige Laufkennung.', status=400)
+                if action == 'renew' and (not active or lease['owner'] != owner or lease['id'] != lease_id):
+                    raise dev_workspace.DevWorkspaceError('Die Reservierung der Entwicklungssitzung ist abgelaufen.', status=409)
+                if action == 'acquire' and not active and dev_copilot.poll(session_id, since=2 ** 53)['status'] in ('starting', 'running'):
+                    raise dev_workspace.DevWorkspaceError('In dieser Entwicklungssitzung arbeitet noch ein Copilot-Auftrag.', status=409)
+                if active and lease['owner'] == owner and lease['id'] == lease_id:
+                    lease['expires'] = now + 90
+                else:
+                    for key, entry in list(DEV_SESSION_LEASES.items()):
+                        if entry['expires'] <= now and not entry.get('requests', 0):
+                            del DEV_SESSION_LEASES[key]
+                    DEV_SESSION_LEASES[session_id] = {'owner': owner, 'id': lease_id, 'expires': now + 90, 'requests': 0}
+                return {'ok': True, 'leaseSeconds': 90}
+            if action is not None:
+                raise dev_workspace.DevWorkspaceError('Unbekannte Reservierungsaktion.', status=400)
+            if request_lease and (not active or lease['id'] != request_lease):
+                raise dev_workspace.DevWorkspaceError('Die Reservierung der Entwicklungssitzung ist abgelaufen.', status=409)
+            if active_request and active:
+                lease['requests'] = lease.get('requests', 0) + 1
+                return lease
+        return None
 
     def _store_dev_run(self, payload):
         session_id = dev_workspace.validate_session_id(payload.get('sessionId'))
@@ -3657,7 +3783,9 @@ class StorageHandler(BaseHTTPRequestHandler):
         if not self._require_admin():
             return
         params = parse_qs(parsed.query or '')
+        request_lease = None
         try:
+            request_lease = self._dev_session_lease(str((params.get('sessionId') or [''])[0]).strip(), active_request=True)
             dev_live.stop(str((params.get('sessionId') or [''])[0]).strip())
             dev_runtime.stop(str((params.get('sessionId') or [''])[0]).strip())
             dev_copilot.close(str((params.get('sessionId') or [''])[0]).strip())
@@ -3669,6 +3797,10 @@ class StorageHandler(BaseHTTPRequestHandler):
         except dev_workspace.DevWorkspaceError as exc:
             self._send_json({'error': str(exc)}, status=exc.status)
             return
+        finally:
+            if request_lease is not None:
+                with DEV_SESSION_LEASE_LOCK:
+                    request_lease['requests'] -= 1
         self._send_json(result)
 
     def _handle_dev_generate_post(self):
@@ -3912,8 +4044,19 @@ class StorageHandler(BaseHTTPRequestHandler):
             status['error'] = '; '.join(errors) or 'nicht konfiguriert'
             return status
 
-        with ThreadPoolExecutor(max_workers=len(OLLAMA_INSTANCE_IDS)) as executor:
-            return {'instances': list(executor.map(probe, OLLAMA_INSTANCE_IDS))}
+        configuration = tuple((instance, tuple(ollama_instance_urls(instance))) for instance in OLLAMA_INSTANCE_IDS)
+        with OLLAMA_STATUS_LOCK:
+            if (OLLAMA_STATUS_CACHE.get('configuration') != configuration
+                    or time.monotonic() - OLLAMA_STATUS_CACHE.get('time', -float('inf')) >= 3):
+                with ThreadPoolExecutor(max_workers=len(OLLAMA_INSTANCE_IDS)) as executor:
+                    instances = list(executor.map(probe, OLLAMA_INSTANCE_IDS))
+                OLLAMA_STATUS_CACHE.update(configuration=configuration, time=time.monotonic(), instances=instances)
+            instances = [dict(instance) for instance in OLLAMA_STATUS_CACHE['instances']]
+        with OLLAMA_ACTIVE_LOCK:
+            for instance in instances:
+                instance['activeRequests'] = OLLAMA_ACTIVE_REQUESTS.get(instance['id'], 0)
+                instance['busy'] = instance['activeRequests'] > 0
+        return {'instances': instances}
 
     def _check_ai_health(self):
         errors = []
@@ -4382,6 +4525,11 @@ class StorageHandler(BaseHTTPRequestHandler):
                 if check_base:
                     row = conn.execute('SELECT value FROM kv_store WHERE key = ?', (key,)).fetchone()
                     value = _merge_storage_text(base_value, value, row[0] if row else None)
+                    if key == 'pd_tasks' and value is not None:
+                        previous_owners = _commit_import_owners(row[0] if row else None)
+                        for commit, owners in _commit_import_owners(value).items():
+                            if len(owners) > 1 and not owners.issubset(previous_owners.get(commit, set())):
+                                raise StorageConflict('Ein GitHub-Commit wurde inzwischen bereits als Aufgabe dokumentiert. Bitte Aufgaben neu laden.')
                 if value is None:
                     conn.execute('DELETE FROM kv_store WHERE key = ?', (key,))
                 else:

@@ -153,6 +153,19 @@ class DevWorkspaceTest(unittest.TestCase):
         with self.assertRaises(DevError):
             dev_workspace.load_session(self.sessions, 'p1', 'session-0002')
 
+    def test_session_revision_rejects_stale_device_writes(self):
+        first = {'id': 'revision-session', 'projectId': 'p1', 'notes': 'Original'}
+        created = dev_workspace.save_session(self.sessions, 'p1', first)
+        self.assertEqual(created['revision'], 1)
+        current = dev_workspace.load_session(self.sessions, 'p1', first['id'])
+        updated = dev_workspace.save_session(self.sessions, 'p1', dict(current, notes='New'))
+        self.assertEqual(updated['revision'], 2)
+        with self.assertRaises(DevError) as caught:
+            dev_workspace.save_session(self.sessions, 'p1', dict(current, notes='Stale'))
+        self.assertEqual(caught.exception.status, 409)
+        saved = dev_workspace.load_session(self.sessions, 'p1', first['id'])
+        self.assertEqual((saved['notes'], saved['revision']), ('New', 2))
+
 
 class ApplyPrecisionTest(unittest.TestCase):
     CODE = 'def total(items):\n    result = 0\n    for item in items:\n        result += item.price\n    return result\n'

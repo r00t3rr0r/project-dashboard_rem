@@ -7553,7 +7553,9 @@ function knowledgeSaveError(what,result){
 // options.beforeSave(project,item) may change the project in the same server write (e.g. the buildout progress).
 function upsertKnowledgeDocument(projectId,documentId,name,markdown,onPhase,options){
   var opts=options||{};
-  return saveKnowledgeDocuments(projectId,[{documentId:documentId,name:name,markdown:markdown}],
+  var document={documentId:documentId,name:name,markdown:markdown,createId:opts.createId};
+  if(Object.prototype.hasOwnProperty.call(opts,'expectedMarkdown'))document.expectedMarkdown=opts.expectedMarkdown;
+  return saveKnowledgeDocuments(projectId,[document],
     onPhase?function(phase,info){onPhase(phase,info.message);}:null,
     {beforeSave:opts.beforeSave?function(project,items){opts.beforeSave(project,items[0]);}:null}
   ).then(function(saved){return saved[0];});
@@ -7583,7 +7585,11 @@ function saveKnowledgeDocuments(projectId,documents,onPhase,options){
       if(existing){
         try{previous=decodeKnowledgeDataUrl(existing.dataUrl);}catch(_errDecode){previous=null;}
       }
-      return {existing:existing,id:existing?existing.id:window.DataLayer.generateId(),fileName:fileName,size:size,previous:previous,markdown:doc.markdown};
+      if(doc.documentId&&!existing)throw new Error('Das Dokument wurde zwischenzeitlich entfernt. Bitte neu laden.');
+      if(Object.prototype.hasOwnProperty.call(doc,'expectedMarkdown')&&doc.expectedMarkdown!==previous)
+        throw new Error('Das Dokument wurde während der KI-Verarbeitung geändert. Bitte neu laden.');
+      return {existing:existing,id:existing?existing.id:(doc.createId||window.DataLayer.generateId()),fileName:fileName,size:size,
+        previous:previous,original:existing?existing.dataUrl:null,markdown:doc.markdown};
     });
   }catch(error){return Promise.reject(error);}
   var addedSize=prepared.reduce(function(sum,doc){return sum+doc.size;},0);
@@ -7611,22 +7617,25 @@ function saveKnowledgeDocuments(projectId,documents,onPhase,options){
     var items=prepared.map(function(doc){
       var item=latestHub.attachments.find(function(entry){return entry.id===doc.id;});
       if(!doc.existing&&item)throw new Error('Die Dokumentkennung ist bereits vergeben.');
+      if(doc.existing&&(!item||item.dataUrl!==doc.original))
+        throw new Error('Das Dokument wurde zwischenzeitlich geändert oder entfernt. Bitte neu laden.');
       return item||null;
     });
     if(withoutItems(latestHub.attachments,items)+addedSize>MAX_TOTAL_ATTACHMENT_SIZE)throw new Error('Anhang-Limit pro Projekt erreicht.');
     var now=new Date().toISOString();
     items=prepared.map(function(doc,index){
-      var item=items[index];
-      if(!item){
-        item={id:doc.id,kind:'ki-dokument',name:doc.fileName,type:'text/markdown'};
-        latestHub.attachments.push(item);
-      }
+      var item=Object.assign({},items[index]||{id:doc.id,kind:'ki-dokument',name:doc.fileName,type:'text/markdown'});
       item.size=doc.size;
       item.uploadedAt=now;
       item.dataUrl='data:text/markdown;charset=utf-8,'+encodeURIComponent(doc.markdown);
       return item;
     });
     if(opts.beforeSave)opts.beforeSave(latest,items);
+    items.forEach(function(item){
+      var index=latestHub.attachments.findIndex(function(entry){return entry.id===item.id;});
+      if(index===-1)latestHub.attachments.push(item);
+      else latestHub.attachments[index]=item;
+    });
     if(!window.DataLayer.updateProject(latest))throw new Error('Projekt konnte nicht aktualisiert werden.');
     return confirmKnowledgeProjectSave(function(message){report('save',{message:message,done:total,total:total});});
   }).then(function(result){
@@ -7851,6 +7860,8 @@ function openProjectKnowledgeEditor(projectId,options){
   state.insights=[];
   state.documentId='';
   function setBusy(busy){
+    if(busy&&window.LocalOllama)
+      state.workbenchProvider=window.LocalOllama.getSelection?window.LocalOllama.getSelection():window.LocalOllama.getProvider();
     state.busy=busy;
     generateButton.disabled=busy;
     saveButton.disabled=busy||state.mode!=='raw'||!state.rawReady;
@@ -7969,6 +7980,7 @@ function openProjectKnowledgeEditor(projectId,options){
     var controller=new AbortController();
     state.controller=controller;
     setBusy(true);
+    var providerSelection=state.workbenchProvider;
     chatStop.hidden=false;
     function requestAnswer(sources,status){
       var payload={projectId:project.id,projectTitle:getProjectTitle(project),analysisOnly:true,
@@ -7978,7 +7990,7 @@ function openProjectKnowledgeEditor(projectId,options){
       function attempt(retry){
         if(controller.signal.aborted)return Promise.reject(Object.assign(new Error('Abgebrochen'),{name:'AbortError'}));
         if(retry){chatStatus.textContent=status+' Quellenangaben werden erneut angefordert …';payload.promptConfig.temperature=0;}
-        return Promise.resolve(window.LocalOllama.generate('/api/ai/project-knowledge',payload,{provider:provider,signal:controller.signal})).then(function(result){
+        return Promise.resolve(window.LocalOllama.generate('/api/ai/project-knowledge',payload,{selection:providerSelection,provider:provider,signal:controller.signal})).then(function(result){
           if(controller.signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});
           try{return parseKnowledgeChatAnswer(result&&result.markdown,sources);}
           catch(error){
@@ -8213,9 +8225,13 @@ function openProjectKnowledgeEditor(projectId,options){
       catch(error){throw new Error('"'+source.label+'": '+String(error&&error.message||error));}
     });
   }
-  function currentProvider(){return window.LocalOllama.getProvider();}
+  function currentProvider(){
+    var selection=state.busy&&state.workbenchProvider;
+    return selection?(/^ollama/.test(selection)?'ollama':selection):window.LocalOllama.getProvider();
+  }
   function requestKnowledgeAi(prompt,temperature,onProgress){
     var provider=currentProvider();
+    var selection=state.workbenchProvider||provider;
     var modelInput=byId('ai-model-'+projectId);
     var model=modelInput&&modelInput.value?modelInput.value.trim():aiState.preferredModel;
     var payload={projectId:project.id,projectTitle:getProjectTitle(project),analysisOnly:true,knowledgePrompt:prompt,
@@ -8223,7 +8239,7 @@ function openProjectKnowledgeEditor(projectId,options){
     if(provider==='ollama'&&model)payload.model=model;
     var signal=state.controller.signal;
     return Promise.resolve().then(function(){
-      var aiOptions={provider:provider,signal:signal};
+      var aiOptions={selection:selection,provider:selection,signal:signal};
       if(typeof onProgress==='function')aiOptions.onProgress=onProgress;
       return window.LocalOllama.generate('/api/ai/project-knowledge',payload,aiOptions);
     }).then(function(result){
@@ -8233,6 +8249,7 @@ function openProjectKnowledgeEditor(projectId,options){
   }
   function startWorkbenchJob(){
     state.controller=new AbortController();
+    state.workbenchProvider=typeof window.LocalOllama.getSelection==='function'?window.LocalOllama.getSelection():currentProvider();
     setBusy(true);
     workbench.stop.hidden=false;
   }
@@ -8470,6 +8487,9 @@ function openProjectKnowledgeEditor(projectId,options){
     stop:dialog.querySelector('[data-knowledge-editor-action="buildout-stop"]')
   };
   state.buildout=ensureKnowledgeBuildout({buildout:JSON.parse(JSON.stringify(aiState.buildout||{}))});
+  var buildoutExpected=JSON.stringify(aiState.buildout||{});
+  var initialBuildoutIndex=findKnowledgeDocument(state.buildout.indexDocumentId);
+  var buildoutIndexExpected=initialBuildoutIndex?decodeKnowledgeDataUrl(initialBuildoutIndex.dataUrl):null;
   state.buildoutStep=(KNOWLEDGE_BUILDOUT_STEPS.some(function(step){return step.id===state.buildout.currentStep;})?state.buildout.currentStep:'')
     ||(nextKnowledgeBuildoutStep(state.buildout)||KNOWLEDGE_BUILDOUT_STEPS[0]).id;
   state.buildoutAuto=true;
@@ -8818,11 +8838,17 @@ function openProjectKnowledgeEditor(projectId,options){
       }).join('')+'</ol>';
   }
   function updateBuildoutIndex(onPhase,beforeSave){
+    var markdown=renderKnowledgeBuildoutIndex(currentProject(),state.buildout);
     return upsertKnowledgeDocument(projectId,state.buildout.indexDocumentId,'Wissensbasis-00-Index.md',
-      renderKnowledgeBuildoutIndex(currentProject(),state.buildout),onPhase,{beforeSave:beforeSave}).then(function(doc){state.buildout.indexDocumentId=doc.id;});
+      markdown,onPhase,{beforeSave:beforeSave,expectedMarkdown:buildoutIndexExpected,
+        createId:'knowledge-buildout-index'}).then(function(doc){
+          state.buildout.indexDocumentId=doc.id;buildoutIndexExpected=markdown;
+        });
   }
   // Index document and buildout progress go to the server in one project write instead of two.
   function persistBuildout(tracked){
+    if(JSON.stringify(ensureProjectAiKnowledge(currentProject()).buildout||{})!==buildoutExpected)
+      return Promise.reject(new Error('Der Wissensaufbau wurde in einer anderen Sitzung geändert. Bitte den Wissenseditor neu öffnen.'));
     if(tracked)setBuildoutPhase('index','active','Wissensbasis-00-Index.md wird erstellt …');
     return updateBuildoutIndex(tracked?function(phase,message){
       if(phase==='history'){setBuildoutPhase('index','active',message);return;}
@@ -8833,9 +8859,13 @@ function openProjectKnowledgeEditor(projectId,options){
       }
       setBuildoutPhase('progress','active',message);
     }:null,function(project,indexItem){
+      if(JSON.stringify(ensureProjectAiKnowledge(project).buildout||{})!==buildoutExpected)
+        throw new Error('Der Wissensaufbau wurde während des Speicherns geändert. Bitte neu öffnen.');
       state.buildout.indexDocumentId=indexItem.id;
       ensureProjectAiKnowledge(project).buildout=JSON.parse(JSON.stringify(state.buildout));
     }).then(function(){
+      buildoutExpected=JSON.stringify(ensureProjectAiKnowledge(currentProject()).buildout||{});
+      state.buildout=ensureKnowledgeBuildout({buildout:JSON.parse(buildoutExpected)});
       if(tracked)setBuildoutPhase('progress','done','Vom Server bestätigt – der Modus setzt beim nächsten Öffnen hier fort');
       renderDocuments();
     });
@@ -9185,7 +9215,7 @@ function openProjectKnowledgeEditor(projectId,options){
           return;
         }
         setBuildoutPhase('document','active',message);
-      })).then(function(saved){
+      },{expectedMarkdown:doc?stepDocument:null,createId:'knowledge-buildout-'+step.id})).then(function(saved){
         if(!unchanged)setBuildoutPhase('document','done',saved.name+' ('+formatBytes(knowledgeBytes(finalDocument))+')');
         item.documentId=saved.id;
         item.fileName=saved.name;
@@ -10699,7 +10729,8 @@ function saveKnowledgeCacheItem(projectId,cache,prompt,item){
 }
 
 function compactKnowledgeCache(projectId,cache,items){
-  return postBackendJson('/api/project-knowledge/draft',{projectId:projectId,scope:cache.scope,items:items,replace:true});
+  return postBackendJson('/api/project-knowledge/draft',{projectId:projectId,scope:cache.scope,items:items,replace:true,
+    expectedItems:cache.items});
 }
 
 // Prepared inputs of an unfinished generation: a resume continues with the AI sections instead of loading the tree,
@@ -10787,6 +10818,7 @@ function generateAiKnowledgeForProject(projectId){
   var model=modelInput&&modelInput.value?modelInput.value.trim():aiState.preferredModel;
   if(!model)model=DEFAULT_OLLAMA_MODEL;
   var provider=window.LocalOllama.getProvider();
+  var providerSelection=typeof window.LocalOllama.getSelection==='function'?window.LocalOllama.getSelection():provider;
   var run={startedAt:Date.now(),message:'Repository wird untersucht',preview:'',logs:[],completed:0,total:0,
     finished:false,saved:false,controller:new AbortController()};
   run.provider=provider;
@@ -10840,7 +10872,7 @@ function generateAiKnowledgeForProject(projectId){
     var cacheModels=provider==='ollama'?Promise.resolve([model]):window.LocalOllama.resolveModels(provider);
     return cacheModels.then(function(models){
       checkKnowledgeAbort(run);
-      scope=provider+'|'+JSON.stringify(models)+'|'+repoScope;
+      scope=providerSelection+'|'+JSON.stringify(models)+'|'+repoScope;
       return loadKnowledgeResume(projectId,repoScope);
     });
   }).then(function(saved){
@@ -10914,7 +10946,7 @@ function generateAiKnowledgeForProject(projectId){
         var found=areaBuild.areas[id];
         areas[id]={sources:found.sources,found:found.found,bytes:found.bytes,chunks:found.chunks};
       });
-      checkpoint={version:KNOWLEDGE_RESUME_VERSION,scope:scope,createdAt:new Date().toISOString(),commit:tree.commit,branch:tree.branch,
+      checkpoint={version:KNOWLEDGE_RESUME_VERSION,checkpointId:run.statusId,scope:scope,createdAt:new Date().toISOString(),commit:tree.commit,branch:tree.branch,
         entries:tree.entries,commitCount:commitCount,repoFiles:repoFiles.map(function(file){return file.path;}),sections:sections,areas:areas,splits:[]};
     }
     var splitKeys={};
@@ -10983,7 +11015,7 @@ function generateAiKnowledgeForProject(projectId){
           projectId:project.id,projectTitle:getProjectTitle(project),github:project.github,
           model:model,analysisOnly:true,knowledgePrompt:prompt,
           promptConfig:{temperature:0.2,maxTokens:4096,contextTokens:8192}
-        },{provider:provider,signal:run.controller.signal,onProgress:function(text){
+        },{selection:providerSelection,provider:provider,signal:run.controller.signal,onProgress:function(text){
           if(!run.controller.signal.aborted)updateKnowledgeProgress(projectId,null,text?previewPart(section,text,false):previewBase);
         }}).then(function(result){
           checkKnowledgeAbort(run);
@@ -11008,7 +11040,7 @@ function generateAiKnowledgeForProject(projectId){
           var halves=splitKnowledgeSection(section);
           if(!halves)throw error;
           splitKeys[cacheKey]=true;
-          return saveKnowledgeResume(projectId,{split:cacheKey}).then(function(){
+          return saveKnowledgeResume(projectId,{split:cacheKey,checkpointId:checkpoint.checkpointId}).then(function(){
             updateKnowledgeProgress(projectId,'Antwort-/Kontextlimit: Chunk wird halbiert und erneut verarbeitet (Tiefe '+(section.depth+1)+').');
             return processSplit(section,halves);
           });
@@ -11070,7 +11102,7 @@ function generateAiKnowledgeForProject(projectId){
           return compactKnowledgeCache(projectId,cache,usedCache).catch(function(error){
             notify('Projektwissen gespeichert, aber der KI-Zwischenstand konnte nicht aktualisiert werden: '+(error.message||String(error)),'error');
           }).then(function(){
-            return saveKnowledgeResume(projectId,{clear:true}).catch(function(error){
+            return saveKnowledgeResume(projectId,{clear:true,checkpointId:checkpoint.checkpointId}).catch(function(error){
               notify('Projektwissen gespeichert, aber der Fortsetzungsstand konnte nicht entfernt werden: '+(error.message||String(error)),'error');
             });
           }).then(function(){

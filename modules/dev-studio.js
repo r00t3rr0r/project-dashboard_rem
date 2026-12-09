@@ -81,6 +81,8 @@ var DEFAULT_SETTINGS={
 var sessions={};
 var runners={};
 var saveTimers={};
+var saveQueues={};
+var devClientId=uid();
 var ui={open:false,minimized:false,maximized:false,view:'session',sessionId:'',projectId:'',stageView:'',
   logFilter:'all',verbose:false,expandedSteps:{},savedAt:{},listCache:{},listLoading:false,branches:{},feedOpen:{},runtimeChecked:{},testdata:{}};
 var capabilities=null;
@@ -227,6 +229,19 @@ function decodeDataUrl(dataUrl){
 async function api(method,path,body,options){
   var opts=options||{};
   var headers={'Content-Type':'application/json'};
+  headers['X-Dev-Client']=devClientId;
+  var sessionId=body&&(body.sessionId||(body.session&&body.session.id));
+  var runner=sessionId&&runners[sessionId];
+  if(runner&&path!=='/api/dev/lease'){
+    var cancelling=/\/(?:abort|close|stop)$/.test(path);
+    if(!cancelling){
+      await runner.ready;
+      if(runner.leaseError)throw runner.leaseError;
+      if(String((currentUser()||{}).id||'')!==runner.employeeId)
+        throw Object.assign(new Error('Das angemeldete Konto wurde gewechselt.'),{name:'AbortError'});
+    }
+    if(!cancelling||!runner.leaseError)headers['X-Dev-Lease']=runner.leaseId;
+  }
   var token=githubToken();
   if(token)headers['X-GitHub-Token']=token;
   var init={method:method,headers:headers,credentials:'same-origin'};
@@ -314,16 +329,7 @@ function normalizeSession(session){
   session.notes=String(session.notes||'');
   if(session.plan)session.plan=normalizePlan(session.plan,true);
   session.live=null;
-  if(!runners[session.id]&&(session.status==='planning'))session.status='plan-failed';
-  var lastRound=session.verification&&Array.isArray(session.verification.rounds)?session.verification.rounds[session.verification.rounds.length-1]:null;
-  if(lastRound&&lastRound.status==='running'&&!runners[session.id]){
-    lastRound.status='failed';lastRound.error='Prüfrunde wurde unterbrochen.';
-    (lastRound.phases||[]).forEach(function(phase){if(phase.status==='active')phase.status='error';});
-  }
   if(session.verification)session.verification.runtimeState={state:'unknown'};
-  if(session.knowledgeReview&&session.knowledgeReview.status==='running'&&!runners[session.id]){
-    session.knowledgeReview.status='error';session.knowledgeReview.error='Prüfung wurde unterbrochen.';
-  }
   return session;
 }
 
@@ -366,21 +372,45 @@ function scheduleSave(session,immediate){
   saveTimers[session.id]=setTimeout(function(){saveSession(session).catch(function(){});},immediate?0:SAVE_DELAY_MS);
 }
 
-async function saveSession(session,manual){
+function saveSession(session,manual){
   clearTimeout(saveTimers[session.id]);
-  session.updatedAt=nowIso();
-  try{
-    await api('POST','/api/dev/session',{projectId:session.projectId,session:serializeSession(session)});
+  var queue=saveQueues[session.id];
+  if(queue&&queue.error&&queue.session!==session){delete saveQueues[session.id];queue=null;}
+  if(queue){
+    if(queue.session!==session)return Promise.reject(new Error('Die Sitzung wurde zwischenzeitlich neu geladen.'));
+    if(queue.error)return Promise.reject(queue.error);
+    queue.pending=true;
+    return queue.promise;
+  }
+  queue={session:session,pending:true,error:null,promise:null};
+  saveQueues[session.id]=queue;
+  queue.promise=Promise.resolve().then(async function(){
+    while(queue.pending){
+      queue.pending=false;
+      session.updatedAt=nowIso();
+      var result=await api('POST','/api/dev/session',{projectId:session.projectId,session:serializeSession(session)});
+      if(Number.isInteger(result.revision))session.revision=result.revision;
+    }
+    delete saveQueues[session.id];
     ui.savedAt[session.id]=nowIso();
     delete ui.listCache[session.projectId];
     updateSaveIndicator(session);
     if(manual)toast('KI-Entwicklung gespeichert.');
-  }catch(error){
+  }).catch(function(error){
+    queue.error=error;
+    var runner=runners[session.id];
+    if(error.status===409&&runner){
+      runner.leaseError=error;
+      if(runner.controller)runner.controller.abort();
+    }
     ui.savedAt[session.id]='';
     updateSaveIndicator(session,error);
     if(manual)toast('Speichern fehlgeschlagen: '+error.message,true);
     throw error;
-  }
+  }).finally(function(){
+    if(saveQueues[session.id]===queue&&(!queue.error||queue.error.status!==409))delete saveQueues[session.id];
+  });
+  return queue.promise;
 }
 
 /* ---------- logging ---------- */
@@ -1470,8 +1500,22 @@ async function generateStepEdits(session,step,context,label,repair,temperature){
 
 function startRunner(session,kind){
   if(runners[session.id])throw new Error('Für diese Sitzung läuft bereits ein Vorgang.');
-  var runner={kind:kind,controller:typeof AbortController!=='undefined'?new AbortController():null,pauseRequested:false,startedAt:Date.now()};
+  var runner={kind:kind,controller:typeof AbortController!=='undefined'?new AbortController():null,pauseRequested:false,startedAt:Date.now(),leaseId:uid()};
+  runner.employeeId=String((currentUser()||{}).id||'');
+  runner.selection=window.LocalOllama&&window.LocalOllama.getSelection?window.LocalOllama.getSelection():undefined;
   runners[session.id]=runner;
+  runner.ready=api('POST','/api/dev/lease',{sessionId:session.id,action:'acquire',leaseId:runner.leaseId});
+  function leaseFailed(error){
+    runner.leaseError=error;
+    if(runner.controller)runner.controller.abort();
+    toast('Entwicklungssitzung: '+error.message,true);
+  }
+  runner.ready.catch(leaseFailed);
+  if(typeof setInterval==='function'&&typeof document!=='undefined'){
+    runner.leaseTimer=setInterval(function(){
+      runner.ready.then(function(){return api('POST','/api/dev/lease',{sessionId:session.id,action:'renew',leaseId:runner.leaseId});}).catch(leaseFailed);
+    },20000);
+  }
   if(typeof document!=='undefined'&&!clockTimer)clockTimer=setInterval(tickClock,1000);
   if(kind!=='ai'&&typeof setInterval==='function'&&typeof document!=='undefined'){
     runner.publishTimer=setInterval(function(){publishRun(session,false);},RUN_PUBLISH_MS);
@@ -1483,6 +1527,14 @@ function startRunner(session,kind){
 function endRunner(session){
   var runner=runners[session.id];
   if(runner&&runner.publishTimer){clearInterval(runner.publishTimer);publishRun(session,true);}
+  if(runner){
+    if(runner.leaseTimer)clearInterval(runner.leaseTimer);
+    runner.ready.then(function(){return saveSession(session);}).catch(function(error){
+      toast('Entwicklungssitzung nicht gespeichert: '+error.message,true);
+    }).then(function(){
+      return api('POST','/api/dev/lease',{sessionId:session.id,action:'release',leaseId:runner.leaseId});
+    }).catch(function(error){toast('Reservierung konnte nicht freigegeben werden: '+error.message,true);});
+  }
   delete runners[session.id];
   if(session.live)session.live.done=true;
   renderDock();
@@ -1544,6 +1596,9 @@ async function ai(session,purpose,prompt,options){
   if(!window.LocalOllama||typeof window.LocalOllama.generate!=='function')throw new Error('Keine KI-Schnittstelle geladen.');
   checkAbort(session);
   var runner=runners[session.id];
+  if(runner){await runner.ready;if(runner.leaseError)throw runner.leaseError;}
+  if(runner&&String((currentUser()||{}).id||'')!==runner.employeeId)
+    throw Object.assign(new Error('Das angemeldete Konto wurde gewechselt.'),{name:'AbortError'});
   var started=Date.now();
   var budget=aiBudget(session,opts.maxTokens);
   var fitted=fitPromptToBudget(prompt,Math.min(budget.promptChars,opts.promptChars||Infinity));
@@ -1570,6 +1625,7 @@ async function ai(session,purpose,prompt,options){
       contextTokens:budget.contextTokens,
       temperature:opts.temperature===undefined?0.2:opts.temperature
     },{
+      selection:runner&&runner.selection,
       signal:call?call.signal:undefined,
       onProgress:function(text){
         if(!session.live)return;
@@ -3582,7 +3638,7 @@ async function uploadTestData(session,file){
   state.busy='Lädt „'+file.name+'“ hoch …';render();
   try{
     var response=await fetch('/api/dev/testdata/upload?sessionId='+encodeURIComponent(session.id)+'&name='+encodeURIComponent(file.name)+'&mode='+encodeURIComponent(state.mode),
-      {method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/octet-stream'},body:file});
+      {method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/octet-stream','X-Dev-Client':devClientId},body:file});
     var data={};try{data=await response.json();}catch(_err){}
     if(!response.ok)throw new Error(data.error||'HTTP '+response.status);
     var item=data.dataset;
@@ -7423,12 +7479,14 @@ if(typeof document!=='undefined'){
 }
 
 window.DevStudio={
+  clientId:devClientId,
+  leaseId:function(sessionId){return runners[sessionId]&&runners[sessionId].leaseId||'';},
   open:open,
   isRunning:function(projectId){return Object.keys(runners).some(function(id){return sessions[id]&&(!projectId||sessions[id].projectId===String(projectId));});},
   buttonHtml:function(projectId,label){
     return '<button type="button" class="btn btn-secondary ds-open-btn" data-dev-studio-open="'+esc(projectId)+'" title="Projekt mit KI weiterentwickeln">'+icon('smart_toy')+esc(label||'KI-Entwicklung')+'</button>';
   },
-  _test:{parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
+  _test:{saveSession:saveSession,normalizeSession:normalizeSession,parseEditBlocks:parseEditBlocks,normalizePlan:normalizePlan,digestDocument:digestDocument,buildStepPrompt:buildStepPrompt,
     buildCommitMessage:buildCommitMessage,computeProgress:computeProgress,stepSearchTerms:stepSearchTerms,treeForPrompt:treeForPrompt,
     deleteTestDataObjects:deleteTestDataObjects,bindRoot:bindRoot,
     parseJsonLoose:parseJsonLoose,defaultWorkBranch:defaultWorkBranch,createSession:createSession,runExecution:runExecution,runPlanning:runPlanning,completeWithoutChanges:completeWithoutChanges,detectRepetition:detectRepetition,buildStepPrompt:buildStepPrompt,buildRepairPrompt:buildRepairPrompt,buildFormatFixPrompt:buildFormatFixPrompt,generateStepEdits:generateStepEdits,executeStep:executeStep,buildReport:buildReport,buildCopilotPrompt:buildCopilotPrompt,implementWithCopilot:implementWithCopilot,copilotFeed:copilotFeed,editStreamFeed:editStreamFeed,liveFeedItems:liveFeedItems,selectKnowledge:selectKnowledge,knowledgeSectionsFromDocuments:knowledgeSectionsFromDocuments,stepKnowledge:stepKnowledge,relevanceTerms:relevanceTerms,fitPromptToBudget:fitPromptToBudget,aiBudget:aiBudget,planStepParts:planStepParts,generateEditsChunked:generateEditsChunked,mergeEdits:mergeEdits,evaluateExpectations:evaluateExpectations,parseFindings:parseFindings,normalizeTestPlan:normalizeTestPlan,browserStepsHtml:browserStepsHtml,renderRoundPanel:renderRoundPanel,runVerificationRound:runVerificationRound,applyFindings:applyFindings,requestMarkFixes:requestMarkFixes,openLiveVerification:openLiveVerification,liveCheckSteps:liveCheckSteps,testDbContext:testDbContext,generateTestData:generateTestData,buildGeneratorPrompt:buildGeneratorPrompt,renderTestDataCard:renderTestDataCard,convertTestData:convertTestData,uploadTestData:uploadTestData,renderTestEnvCard:renderTestEnvCard,liveAccountsStrip:liveAccountsStrip,testdataState:testdataState,ensureVerification:ensureVerification,stageReachable:stageReachable,sanitizeRuntime:sanitizeRuntime,guessRuntime:guessRuntime,fullProjectStart:fullProjectStart,entryEnvPrefix:entryEnvPrefix,loadProjectFacts:loadProjectFacts,sessions:sessions,aiJson:aiJson,syncTask:syncTask,runSnapshot:runSnapshot,normalizeKnowledgeProposals:normalizeKnowledgeProposals,applyKnowledgeProposal:applyKnowledgeProposal,applyKnowledgeDecisions:applyKnowledgeDecisions,ui:ui}

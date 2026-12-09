@@ -221,15 +221,33 @@ Schnelle Ereignisfolgen werden clientseitig je Key zusammengefuehrt und geordnet
 
 Die Pruefung und Zusammenfuehrung erfolgen atomar: unabhaengige Objektfelder und Eintraege von Arrays mit eindeutiger `id` werden aus Ausgangsstand, lokalem und aktuellem Serverstand zusammengefuehrt. Widerspruechliche Aenderungen, Loeschung gegen Aenderung, konkurrierende Aenderungen an nicht eindeutig identifizierbaren Arrays und Umordnungen werden abgewiesen. Der Browser behaelt den nicht gespeicherten Stand im Tab, zeigt den Konflikt und warnt vor dem Verlassen; er muss vor dem Neuladen manuell gesichert und abgeglichen werden. Alte Clients ohne `baseValue` muessen neu geladen werden. Ausdrueckliches Leeren des gesamten Storage ist kein konfliktgeschuetztes Zusammenfuehren.
 
+Für `pd_tasks` wird außerdem innerhalb derselben SQLite-Transaktion geprüft, ob ein
+GitHub-Commit (`githubCommitImport`, vollständiger SHA) neu mehreren Aufgaben desselben
+Projekts und Repositorys zugeordnet wird. Das wird mit HTTP 409 abgewiesen, auch wenn
+beide Geräte unterschiedliche Aufgaben-IDs erzeugt haben. Andere Projekte/Repositorys
+bleiben unabhängig; bereits vorhandene Doppelzuordnungen dürfen weiter bearbeitet,
+aber nicht um zusätzliche Aufgaben erweitert werden.
+
 ---
 
 ## Lokale KI API (Besucher-Rechner)
 
 „Ollama (lokal)“ prüft und nutzt unabhängig von der Dashboard-Adresse direkt `http://127.0.0.1:11434` beziehungsweise `http://localhost:11434` auf dem Endgerät des Browsers. Dafür muss das Dashboard über HTTPS geöffnet sein (Browser blockieren den Zugriff von `http://`-Seiten), Ollama die Dashboard-Origin über `OLLAMA_ORIGINS` erlauben und der Browser den Zugriff auf das lokale Netzwerk zulassen; es gibt keinen Fallback auf den Server. Ist eine Tailscale-Instanz gewählt („Ollama (Tailscale 100.68.192.31)" bzw. „Ollama (Tailscale 100.95.253.36)"), gehen alle Ollama-Anfragen (auch `GET /api/ai/health`) mit dem Header `X-Ollama-Instance: tailscale` bzw. `tailscale-2` an den Storage-Server, der sie an `OLLAMA_TAILSCALE_URLS` bzw. `OLLAMA_TAILSCALE_2_URLS` statt an `OLLAMA_BASE_URLS` weiterleitet. Claude und ChatGPT werden vom Browser direkt aufgerufen.
 
+Die Schnittstellenauswahl liegt ausschließlich im `sessionStorage` des jeweiligen Tabs,
+nicht im synchronisierten Kontospeicher. Neue Tabs beginnen ohne eigene Auswahl lokal.
+Jede Anfrage hält ihre konkrete Auswahl bis zum Abschluss fest; längere Wissens-,
+Entwicklungs- und Commit-Abläufe reichen diesen Snapshot als `selection` weiter.
+Ein Kontowechsel bricht aktive KI-Anfragen ab. Der Commit-Assistent bricht beim Stoppen
+nur seinen eigenen Ablauf ab, nicht andere KI-Funktionen desselben Tabs.
+
 ### `GET /api/ai/instances`
 
 Liefert den Belegungsstatus aller Ollama-Instanzen des Storage-Servers (`local`, `tailscale`, `tailscale-2`). `activeRequests` zählt die KI-Anfragen, die dieser Server gerade an die Instanz weiterleitet; `loadedModels` stammt aus Ollamas `GET /api/ps`.
+
+Gleichzeitige Abfragen teilen sich einen Prüfzyklus. Erreichbarkeit und Modellliste werden
+pro Konfiguration höchstens drei Sekunden zwischengespeichert; die lokalen Zähler für
+aktive Anfragen werden trotzdem für jede Antwort neu gelesen.
 
 ```json
 {"instances":[{"id":"tailscale","urls":["http://100.68.192.31:11434"],"baseUrl":"http://100.68.192.31:11434","reachable":true,"activeRequests":1,"busy":true,"loadedModels":["qwen3:8b"],"error":""}]}
@@ -277,9 +295,16 @@ Jeder Eintrag in `GET /api/project-knowledge/runs` enthält `employeeId` und `em
 
 Für den Dashboard-Zeilenvergleich sind `GET /api/project-knowledge/history?dashboard=1&projectId=...` und `GET /api/project-knowledge/document-history?dashboard=1&projectId=...` für alle angemeldeten Nutzer lesbar, solange für das Projekt eine aktuelle Erzeugung oder ein Wissensaufbau gemeldet ist. Über diesen Zugriff sind auch archivierte Versionen des aktiven Projekts lesbar. Ohne `dashboard=1` bleiben die Historien-APIs Admins vorbehalten.
 
-Die Endpunkte `POST /api/project-knowledge`, `GET /api/ai/project-knowledge?projectId=...`, `POST /api/ai/project-knowledge` und `POST /api/ai/project-context` erfordern eine angemeldete Admin-Sitzung. `POST /api/project-knowledge` speichert `{projectId, projectTitle, markdown}` als Markdown und liefert `{ok, filePath, bytes}`. Der Inhalt darf nicht leer und höchstens 10 MiB groß sein. `GET /api/ai/project-knowledge` liest die im Projekt hinterlegte Datei. `GET /api/project-knowledge/draft?projectId=...&scope=...` und `POST /api/project-knowledge/draft` (Admin) speichern den Zwischenstand der KI-Erstellung serverseitig (`{projectId, scope, items}` bzw. `{projectId, clear:true}`). Unveränderte Abschnitte werden auch nach erfolgreichen Läufen wiederverwendet. `scope` besteht aus Anbieter, Modell und Repository; nach erfolgreichem Speichern ersetzt `{projectId, scope, items, replace:true}` den Zwischenstand durch die aktuell verwendeten Abschnitte. Abschnitte werden einzeln in SQLite unter `data/project-knowledge-drafts/` gespeichert; ältere JSON-Zwischenstände werden beim ersten Zugriff übernommen. Dieses Verzeichnis muss für geräteübergreifende Fortsetzung erhalten und separat gesichert werden.
+Die Endpunkte `POST /api/project-knowledge`, `GET /api/ai/project-knowledge?projectId=...`, `POST /api/ai/project-knowledge` und `POST /api/ai/project-context` erfordern eine angemeldete Admin-Sitzung. `POST /api/project-knowledge` speichert `{projectId, projectTitle, markdown, expectedMarkdown}` als Markdown und liefert `{ok, filePath, bytes}`; die Oberfläche sendet immer den ursprünglichen Inhalt zur Konfliktprüfung. Der Inhalt darf nicht leer und höchstens 10 MiB groß sein. `GET /api/ai/project-knowledge` liest die im Projekt hinterlegte Datei. `GET /api/project-knowledge/draft?projectId=...&scope=...` und `POST /api/project-knowledge/draft` (Admin) speichern den Zwischenstand der KI-Erstellung serverseitig (`{projectId, scope, items}`). Unveränderte Abschnitte werden auch nach erfolgreichen Läufen wiederverwendet. `scope` besteht aus konkreter Schnittstelle einschließlich Ollama-Instanz, Modell und Repository; jeder Scope hat eine eigene SQLite-Datei unter `data/project-knowledge-drafts/`. Verschiedene Scopes verdrängen einander nicht. Ein bereits gespeicherter Prompt-Schlüssel darf nur mit identischem Text und Modell erneut geschrieben werden (sonst HTTP 409). Ersetzen und Leeren erfordern zusätzlich `expectedItems` mit dem vollständig gelesenen Ausgangsstand: `{projectId, scope, items, replace:true, expectedItems}` bzw. `{projectId, scope, clear:true, expectedItems}`. Eine zwischenzeitliche Änderung führt zu HTTP 409 statt zum Löschen neuer Abschnitte. Passende ältere JSON-/SQLite-Zwischenstände werden beim Zugriff übernommen. Dieses Verzeichnis muss für geräteübergreifende Fortsetzung erhalten und separat gesichert werden.
 
-`GET /api/project-knowledge/resume?projectId=...` und `POST /api/project-knowledge/resume` (Admin) verwalten den Fortsetzungsstand einer unterbrochenen Erzeugung: `{projectId, checkpoint}` speichert die vorbereiteten Eingaben (`version`, `scope`, Commit, Branch, Dateibaum, Anzahl der Commits, gelesene Dateipfade, alle Abschnitte samt Daten, Bereichsstatistik, `splits`; höchstens 32 MiB), `{projectId, split}` ergänzt den Cache-Schlüssel eines bereits geteilten Abschnitts und `{projectId, clear:true}` löscht den Stand. `GET` liefert `{checkpoint}` oder `null`. Bei passender `version` und gleichem Repository setzt der Browser den ursprünglichen Scope fort, auch auf einem anderen Gerät oder mit einem anderen Anbieter oder Modell. Er überspringt Dateibaum, Commit-Abruf und Dateilesen und übernimmt gespeicherte Abschnitte unverändert; die endgültige Datei nennt die verwendeten Modelle. Nach erfolgreichem Speichern der Wissensdatei wird der Stand gelöscht. Speicher- oder Lesefehler stoppen die Erzeugung sichtbar. Der Stand kann Ausschnitte aus Repository-Dateien und Projektdaten enthalten.
+`GET /api/project-knowledge/resume?projectId=...` und `POST /api/project-knowledge/resume` (Admin) verwalten den Fortsetzungsstand einer unterbrochenen Erzeugung: `{projectId, checkpoint}` speichert die vorbereiteten Eingaben (`checkpointId`, `version`, `scope`, Commit, Branch, Dateibaum, Anzahl der Commits, gelesene Dateipfade, alle Abschnitte samt Daten, Bereichsstatistik, `splits`; höchstens 32 MiB). Ein abweichender vorhandener Stand darf nicht ersetzt werden (HTTP 409). `{projectId, split, checkpointId}` ergänzt den Cache-Schlüssel eines bereits geteilten Abschnitts und `{projectId, clear:true, checkpointId}` löscht ausschließlich den zugehörigen Stand; fremde Kennungen führen zu HTTP 409. `GET` liefert `{checkpoint}` oder `null`; ältere Stände erhalten eine stabile Kennung. Bei passender `version` und gleichem Repository setzt der Browser den ursprünglichen Scope fort, auch auf einem anderen Gerät oder mit einem anderen Anbieter oder Modell. Diese beibehaltene Fortsetzungsfunktion übernimmt bereits gespeicherte Abschnitte unverändert; die endgültige Datei nennt die verwendeten Modelle. Neue, nicht fortgesetzte Läufe verwenden getrennte Scopes. Nach erfolgreichem Speichern der Wissensdatei wird der Stand gelöscht. Speicher- oder Lesefehler stoppen die Erzeugung sichtbar. Der Stand kann Ausschnitte aus Repository-Dateien und Projektdaten enthalten.
+
+Beim Wissensaufbau werden der Inhalt des Bereichsdokuments vor der KI-Anfrage und
+erneut nach der asynchronen Sicherung geprüft. Entfernte Dokumente werden nicht
+wiederbelebt. Index und Aufbaufortschritt werden gegen den zuletzt bestätigten Stand
+geprüft; konkurrierende Bearbeitung meldet einen Konflikt statt fremden Fortschritt zu ersetzen.
+Neue Bereichs- und Indexdokumente verwenden feste projektlokale Kennungen, damit zwei
+Geräte nicht unbemerkt doppelte Dokumente für denselben Bereich anlegen.
 
 Die Rohdatei bleibt bei einem bestehenden Projektpfad dort erhalten; neue Dateien erhalten einen stabilen, projektbezogenen Namen. Die Oberfläche sendet `expectedMarkdown` mit dem zuletzt gelesenen Stand (oder `null` beim ersten Speichern). Bei Abweichungen antwortet der Server mit 409. Vor dem Überschreiben werden alter und neuer Inhalt unter `data/project-knowledge/history/` gesichert; bei einem Sicherungsfehler wird die Rohdatei nicht überschrieben. `GET /api/project-knowledge/history?projectId=...` listet die Stände; mit `&revision=...` liefert der Admin-Endpunkt den Inhalt. Bei einer fehlenden verknüpften Rohdatei ist eine explizite Wiederherstellung mit gültiger `restoreRevision` erforderlich. Die Versionsdateien müssen zusammen mit der Rohdatei separat von den KV-Backups gesichert werden.
 
@@ -386,7 +411,8 @@ HTTP-Header des jeweiligen Befehls; er wird nie gespeichert. Jede Sitzung (`sess
 | `GET /api/dev/capabilities` | – | `{"checksEnabled":bool,"maxEdits":60,"runtimeEnabled":bool,"browserAvailable":bool,"liveAvailable":bool,"clientVersion":"20261206i"}` – `clientVersion` ist die aktuelle Version von `modules/dev-studio.js` in `app.html` (Erkennung veralteter Tabs) |
 | `GET /api/dev/sessions?projectId=` | – | Gespeicherte Sitzungen (Zusammenfassungen, neueste zuerst) |
 | `GET /api/dev/session?projectId=&sessionId=` | – | Vollständige Sitzung |
-| `POST /api/dev/session` | `{projectId, session}` | Sitzung speichern (max. 8 MB, `data/dev-sessions/`) |
+| `POST /api/dev/session` | `{projectId, session}` | Sitzung speichern (max. 8 MB, `data/dev-sessions/`); `session.revision` muss dem Server entsprechen (neu/Altbestand: `0`), Antwort enthält die nächste `revision`, sonst HTTP 409 |
+| `POST /api/dev/lease` | `{sessionId, action, leaseId}` | Lauf reservieren (`acquire`), verlängern (`renew`) oder freigeben (`release`); andere Browser-/Gerätesitzungen erhalten HTTP 409 |
 | `DELETE /api/dev/session?projectId=&sessionId=` | – | Sitzung und Arbeitskopie löschen (gepushte Branches bleiben) |
 | `GET /api/dev/status?sessionId=` | – | Branch, HEAD, Änderungsstatus und Dateibaum der Arbeitskopie |
 | `POST /api/dev/workspace` | `{sessionId, projectId, owner, repo, baseBranch?, workBranch?}` | Klonen bzw. wiederverwenden; fehlt der Klon, aber der Arbeits-Branch existiert remote, wird er daraus wiederhergestellt (`action`: `cloned`/`reused`/`resumed`) |
@@ -436,6 +462,25 @@ HTTP-Header des jeweiligen Befehls; er wird nie gespeichert. Jede Sitzung (`sess
 zeilenweiser Vergleich ohne Rand-Leerraum bzw. Einrückung; leeres `search` legt eine neue Datei an),
 `{"op":"write","path","content"}` schreibt eine Datei, `{"op":"delete","path"}` löscht sie. Pfade außerhalb des
 Repositories, `.git/`, Abhängigkeitsordner, Symlinks und Secret-Dateien (`.env`, Schlüssel …) werden abgelehnt.
+
+Die Oberfläche serialisiert und bündelt Sitzungsspeicherungen; eine Bestätigung gilt erst
+für die letzte vorgemerkte Änderung. HTTP 409 stoppt weitere Speicherungen dieses lokalen
+Sitzungsstands bis zum Neuladen. Das Öffnen einer Sitzung markiert fremde Planung oder
+Prüfung nicht mehr allein wegen eines fehlenden lokalen Runners als fehlgeschlagen.
+
+Für Entwicklungsläufe sendet jeder Tab seine flüchtige Kennung als `X-Dev-Client`.
+`POST /api/dev/lease` reserviert ausschließlich die betreffende `sessionId` für
+90 Sekunden; der Runner verlängert alle 20 Sekunden. Seine Folgeaufrufe tragen
+zusätzlich `X-Dev-Lease: <leaseId>`. Andere Geräte/Tabs können reservierte Sitzungen
+weder ändern noch löschen oder deren Laufzeitumgebung bedienen. Abgelaufene oder
+ersetzte Laufkennungen werden abgewiesen; eine verspätete Freigabe beendet keinen
+neueren Lauf. Bereits laufende HTTP-Operationen und noch aktive Copilot-Aufträge
+verhindern eine fremde Übernahme. Andere `sessionId`s bleiben parallel nutzbar.
+Die Reservierungen und Status-Caches gehören zum einzelnen Storage-Server-Prozess;
+dies ist kein verteilter Multi-Worker-Lock. Bei Prozessneustart sind alte Laufkennungen
+ungültig. Dauerhaft gespeichert wird die Sitzungsrevision, nicht die Reservierung.
+Ohne aktiven Runner bleiben manuelle Speicherungen möglich, sofern keine fremde
+Reservierung besteht; die Revisionsprüfung gilt unabhängig davon.
 
 Im Browser läuft die KI über `LocalOllama.generate('/api/ai/dev-studio', {devPrompt, maxTokens, contextTokens})`
 mit Live-Stream für alle Schnittstellen (lokales Ollama, Tailscale-Proxy, Claude, ChatGPT).

@@ -289,7 +289,7 @@ function errorText(error){return error&&error.name==='AbortError'?'KI-Arbeit wur
 function stopRun(){
   if(!state.running)return;
   log('Stopp angefordert – laufende KI-Anfragen werden abgebrochen ...','warn');
-  if(window.LocalOllama&&typeof window.LocalOllama.stopAll==='function')window.LocalOllama.stopAll();
+  if(state.controller)state.controller.abort();
 }
 
 // ---------- Schritt 0: Start ----------
@@ -357,12 +357,14 @@ function startRun(){
   fetchStep();
 }
 function fetchStep(){
+  var runState=state;
   var project=state.project,repository=repositoryOf(project),until=new Date().toISOString();
   state.meta={repository:repository,since:'',until:until};
   setStep('fetch','active','Branches und Commit-Historien von '+repository+' werden geladen ...');
   setSub(0.1,'GitHub-Abruf laeuft (alle Branches, alle Seiten)');
   var startedAt=Date.now();
   window.AIConfModule.fetchRecentCommits(project,'',until).then(function(commits){
+    if(state!==runState)return;
     var branches={};
     commits.forEach(function(commit){(commit.branches||[]).forEach(function(name){branches[name]=true;});});
     log(commits.length+' Commit(s) aus '+Object.keys(branches).length+' Branch(es) geladen ('+Math.round((Date.now()-startedAt)/100)/10+' s).');
@@ -392,6 +394,7 @@ function fetchStep(){
     setRunning(false);
     selectStep(visible);
   }).catch(function(error){
+    if(state!==runState)return;
     setStep('fetch','error',errorText(error));
     setRunning(false);
     renderStart();
@@ -408,6 +411,13 @@ function selectStep(commits){
   renderCallout();
 }
 function processSelection(selected){
+  var runState=state;
+  state.controller=new AbortController();
+  var options={signal:state.controller.signal,
+    selection:window.LocalOllama.getSelection&&window.LocalOllama.getSelection()};
+  function checkRun(){
+    if(state!==runState||options.signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});
+  }
   var project=state.project;
   var imported=window.AIConfModule.importedCommitShas(project.id,state.meta.repository);
   if(selected.some(function(commit){return imported.has(commit.sha);})){
@@ -420,13 +430,16 @@ function processSelection(selected){
   setRunning(true);
   setStep('translate','active',selected.length+' Commit(s) werden uebersetzt');
   return window.AIConfModule.translateCommitBatch(project,selected,function(message,done,total){
+    checkRun();
     log(message);
     if(typeof done==='number'&&total)setSub(done/total,'Uebersetzt: '+done+' / '+total+' Commit(s)');
-  }).then(function(translated){
+  },options).then(function(translated){
+    checkRun();
     setStep('translate','done',translated.length+' Commit(s) zweisprachig uebersetzt');
     setStep('group','active','Codestellen werden analysiert');
     var phaseIndex=-1;
     return window.AIConfModule.prepareCommitTopics(project,translated,function(message){
+      checkRun();
       log(message);
       var phase=-1;
       GROUP_PHASES.forEach(function(item,index){if(phase===-1&&item.match.test(message))phase=index;});
@@ -438,14 +451,16 @@ function processSelection(selected){
       else setSub(current.from,current.label);
       state.details.group=current.label+' ...';
       renderSteps();
-    });
+    },options);
   }).then(function(groups){
+    checkRun();
     var standalone=groups.filter(function(group){return group.standalone;}).length;
     setStep('group','done',groups.length+' Thema/Themen'+(standalone?' (davon '+standalone+' Einzelaufgabe(n))':''));
     state.groups=groups.map(function(group){return Object.assign({},group,{selected:true});});
     setRunning(false);
     renderReview();
   }).catch(function(error){
+    if(state!==runState)throw error;
     var active=state.statuses.group==='active'?'group':'translate';
     setStep(active,'error',errorText(error));
     log('Auswahl anpassen und erneut starten. Bereits erfolgreiche Uebersetzungen bleiben zwischengespeichert.','warn');
@@ -522,7 +537,13 @@ function renderFinished(){
 
 function init(){
   updateToolbarButton();
-  window.addEventListener('authChanged',updateToolbarButton);
+  window.addEventListener('authChanged',function(){
+    if(state.controller)state.controller.abort();
+    state=freshState();
+    var overlay=byId(OVERLAY_ID);
+    if(overlay)overlay.remove();
+    updateToolbarButton();
+  });
   if(window.DataLayer&&typeof window.DataLayer.on==='function')window.DataLayer.on('dataChanged',updateToolbarButton);
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();

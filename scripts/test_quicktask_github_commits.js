@@ -299,7 +299,7 @@ test('AI Conf saves editable labels separately per topic, reuses names and creat
   const source=fs.readFileSync(path.join(__dirname,'../data.js'),'utf8')
     .replace('window.DataLayer.ready = runStartupHydration();','window.DataLayer.rehydrate = hydrateCollections; window.DataLayer.ready = Promise.resolve();')
     .replace(/runStartupHydration\(\)\.finally\(function \(\) \{\s*startRemoteSyncLoop\(\);\s*startRemoteKvStream\(\);\s*\}\);/,'')
-    .replace("return fetchRemoteKv('POST', { key: key, value: value }).then(function (result) {","return Promise.resolve({ok:true}).then(function (result) {");
+    .replace(/return fetchRemoteKv\('POST', \{ key: key, value: value, baseValue: [^\n]+?\}\)\.then\(function \(result\) \{/,"return Promise.resolve({ok:true}).then(function (result) {");
   vm.runInNewContext(source,{window:dataWindow,console,URL,Promise});
   const data=dataWindow.DataLayer;
   for(const label of labels){data.createLabel({...label});assert.equal(await data.waitForLabelSave(),true);}
@@ -385,7 +385,7 @@ test('feature branch commits across days and imports extend one task without cha
   const source=fs.readFileSync(path.join(__dirname,'../data.js'),'utf8')
     .replace('window.DataLayer.ready = runStartupHydration();','window.DataLayer.rehydrate = hydrateCollections; window.DataLayer.ready = Promise.resolve();')
     .replace(/runStartupHydration\(\)\.finally\(function \(\) \{\s*startRemoteSyncLoop\(\);\s*startRemoteKvStream\(\);\s*\}\);/,'')
-    .replace("return fetchRemoteKv('POST', { key: key, value: value }).then(function (result) {","return Promise.resolve({ok:true}).then(function (result) {");
+    .replace(/return fetchRemoteKv\('POST', \{ key: key, value: value, baseValue: [^\n]+?\}\)\.then\(function \(result\) \{/,"return Promise.resolve({ok:true}).then(function (result) {");
   vm.runInNewContext(source,{window:dataWindow,console,URL,Promise});
   const data=dataWindow.DataLayer;
   data.createTask(created[0]);
@@ -713,7 +713,7 @@ test('creates one completed task across employees and days with linked chronolog
       .replace('function setStorageValue(key, value) {','function setStorageValue(key, value) { window.writeCounts[key]=(window.writeCounts[key]||0)+1;')
       .replace('window.DataLayer.ready = runStartupHydration();','window.DataLayer.rehydrate = hydrateCollections; window.DataLayer.ready = Promise.resolve();')
       .replace(/runStartupHydration\(\)\.finally\(function \(\) \{\s*startRemoteSyncLoop\(\);\s*startRemoteKvStream\(\);\s*\}\);/,'')
-      .replace("return fetchRemoteKv('POST', { key: key, value: value }).then(function (result) {","return Promise.resolve({ok:true}).then(function (result) {");
+      .replace(/return fetchRemoteKv\('POST', \{ key: key, value: value, baseValue: [^\n]+?\}\)\.then\(function \(result\) \{/,"return Promise.resolve({ok:true}).then(function (result) {");
     dataWindow.writeCounts={};
     vm.runInNewContext(dataSource,{window:dataWindow,console,URL,Promise});
     const data=dataWindow.DataLayer;

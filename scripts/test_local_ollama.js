@@ -8,6 +8,7 @@ function makeClient(hostname,config={}){
   const calls=[];
   const models=[{name:'qwen3-embedding:0.6b',capabilities:['embedding']},{name:'text-a',capabilities:['completion']},{name:'text-b'}];
   const window={location:{hostname,origin:'http://'+hostname},AIConfModule:{getConfiguration:()=>config},dispatchEvent(){}};
+  Object.defineProperty(window,'sessionStorage',{configurable:true,get:()=>window.localStorage});
   const sandbox={
     window,console,AbortController,TextEncoder,TextDecoder,CustomEvent:function(){},setInterval:()=>1,clearInterval(){},
     fetch:async(url,init)=>{
@@ -45,6 +46,44 @@ function stagedStream(first,rest){
     })}
   };
 }
+
+test('provider selections stay tab-local even with shared synchronized storage',()=>{
+  const first=makeClient('127.0.0.1'),second=makeClient('127.0.0.1');
+  const shared=new Map();
+  for(const client of [first,second]){
+    const local=new Map();
+    client.window.localStorage={getItem:key=>shared.get(key),setItem:(key,value)=>shared.set(key,value)};
+    Object.defineProperty(client.window,'sessionStorage',{value:{
+      getItem:key=>local.get(key),setItem:(key,value)=>local.set(key,value)
+    }});
+  }
+  first.api.setProvider('ollama-tailscale');
+  second.api.setProvider('claude');
+  assert.equal(first.api.getSelection(),'ollama-tailscale');
+  assert.equal(second.api.getSelection(),'claude');
+  assert.equal(shared.size,0);
+});
+
+test('an explicitly captured local selection does not follow a later Tailscale choice',async()=>{
+  const client=makeClient('127.0.0.1');
+  client.sandbox.fetch=async(url,init)=>{
+    if(init.method==='GET')return {ok:true,json:async()=>({models:client.models})};
+    client.calls.push({url});
+    const stream=stagedStream('{"response":"Hello","done":true}\n','');
+    stream.release();
+    return {ok:true,body:stream.body};
+  };
+  let release;
+  client.window.DataLayer={ready:new Promise(resolve=>{release=resolve;})};
+  const pending=client.api.generate('/api/ai/dev-studio',{devPrompt:'Local only'},
+    {selection:'ollama'});
+  client.api.setProvider('ollama-tailscale');
+  release();
+  await pending;
+  await client.api.generate('/api/ai/dev-studio',{devPrompt:'Still local'},{selection:'ollama'});
+  assert.ok(client.calls.length);
+  assert.ok(client.calls.every(call=>call.url.startsWith('http://127.0.0.1:11434/')));
+});
 
 for(const provider of ['ollama','remote','openai','claude']){
   test(provider+': streamed truncation reports the retryable limit error',async()=>{

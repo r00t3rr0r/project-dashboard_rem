@@ -144,6 +144,23 @@ class GitHubCommitQueryTest(unittest.TestCase):
         self.assertFalse(seen['local']['reachable'])
         self.assertEqual(after['tailscale-2']['activeRequests'], 0)
 
+    def test_simultaneous_status_readers_share_probes_but_receive_fresh_activity(self):
+        handler = object.__new__(storage.StorageHandler)
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = b'{"models":[]}'
+        with mock.patch.dict(storage.OLLAMA_STATUS_CACHE, {}, clear=True), \
+                mock.patch.dict(storage.OLLAMA_ACTIVE_REQUESTS, {'local': 0}, clear=True), \
+                mock.patch.object(storage.urllib.request, 'urlopen', return_value=response) as urlopen:
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                snapshots = list(executor.map(lambda _: handler._ollama_instances_status(), range(8)))
+            self.assertEqual(urlopen.call_count, len(storage.OLLAMA_INSTANCE_IDS))
+            self.assertTrue(all(not snapshot['instances'][0]['busy'] for snapshot in snapshots))
+            storage.OLLAMA_ACTIVE_REQUESTS['local'] = 3
+            latest = handler._ollama_instances_status()['instances'][0]
+            self.assertEqual((latest['activeRequests'], latest['busy']), (3, True))
+            self.assertEqual(urlopen.call_count, len(storage.OLLAMA_INSTANCE_IDS))
+
 
 class StorageConcurrencyTest(unittest.TestCase):
     @classmethod
@@ -209,7 +226,7 @@ class StorageConcurrencyTest(unittest.TestCase):
         cls.temp_dir.cleanup()
 
     @classmethod
-    def request_json(cls, method, path, payload=None, cookie=None):
+    def request_json(cls, method, path, payload=None, cookie=None, headers=None):
         body = None if payload is None else json.dumps(payload).encode('utf-8')
         request = urllib.request.Request(
             cls.base_url + path,
@@ -217,7 +234,8 @@ class StorageConcurrencyTest(unittest.TestCase):
             method=method,
             headers={
                 'Content-Type': 'application/json',
-                'Cookie': (cookie or cls.cookie).split(';')[0]
+                'Cookie': (cookie or cls.cookie).split(';')[0],
+                **(headers or {})
             }
         )
         with urllib.request.urlopen(request, timeout=10) as response:
@@ -463,7 +481,8 @@ class StorageConcurrencyTest(unittest.TestCase):
             _, before = self.request_json('GET', '/api/project-knowledge/draft?projectId=p1&scope=provider%7Cmodel%7Crepo')
             self.assertEqual(set(before['items']), {'old', 'kept', 'new'})
             self.request_json('POST', '/api/project-knowledge/draft', {
-                **base, 'items': {'kept': {'text': 'kept'}, 'new': {'text': 'new'}}, 'replace': True
+                **base, 'items': {'kept': {'text': 'kept'}, 'new': {'text': 'new'}}, 'replace': True,
+                'expectedItems': before['items']
             })
             _, after = self.request_json('GET', '/api/project-knowledge/draft?projectId=p1&scope=provider%7Cmodel%7Crepo')
             self.assertEqual(set(after['items']), {'kept', 'new'})
@@ -482,7 +501,8 @@ class StorageConcurrencyTest(unittest.TestCase):
             })
             _, after = self.request_json('GET', '/api/project-knowledge/draft?projectId=p1&scope=legacy')
             self.assertEqual(set(after['items']), {'first', 'second'})
-            self.request_json('POST', '/api/project-knowledge/draft', {'projectId': 'p1', 'clear': True})
+            self.request_json('POST', '/api/project-knowledge/draft', {
+                'projectId': 'p1', 'scope': 'legacy', 'clear': True, 'expectedItems': after['items']})
             _, cleared = self.request_json('GET', '/api/project-knowledge/draft?projectId=p1&scope=legacy')
             self.assertEqual(cleared['items'], {})
 
@@ -504,19 +524,19 @@ class StorageConcurrencyTest(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 self.request_json('POST', path, {'projectId': 'p1', 'split': 'k1'})
             self.assertEqual(caught.exception.code, 400)
-            checkpoint = {'version': 1, 'scope': 'ollama|["m"]|repo', 'commit': 'abc', 'sections': [{'label': 'Ä'}], 'splits': []}
+            checkpoint = {'version': 1, 'checkpointId': 'test-checkpoint', 'scope': 'ollama|["m"]|repo', 'commit': 'abc', 'sections': [{'label': 'Ä'}], 'splits': []}
             self.request_json('POST', path, {'projectId': 'p1', 'checkpoint': checkpoint})
-            self.request_json('POST', path, {'projectId': 'p1', 'split': 'k1'})
-            self.request_json('POST', path, {'projectId': 'p1', 'split': 'k1'})
+            self.request_json('POST', path, {'projectId': 'p1', 'split': 'k1', 'checkpointId': checkpoint['checkpointId']})
+            self.request_json('POST', path, {'projectId': 'p1', 'split': 'k1', 'checkpointId': checkpoint['checkpointId']})
             stored = self.request_json('GET', path + '?projectId=p1')[1]['checkpoint']
             self.assertEqual(stored, {**checkpoint, 'splits': ['k1']})
             self.assertIsNone(self.request_json('GET', path + '?projectId=p2')[1]['checkpoint'])
             for invalid in ({'projectId': 'p1', 'checkpoint': []}, {'projectId': 'p1', 'checkpoint': {'scope': 1}},
-                            {'projectId': '', 'checkpoint': checkpoint}, {'projectId': 'p1', 'split': ''}):
+                            {'projectId': '', 'checkpoint': checkpoint}, {'projectId': 'p1', 'split': '', 'checkpointId': checkpoint['checkpointId']}):
                 with self.subTest(payload=invalid), self.assertRaises(urllib.error.HTTPError) as caught:
                     self.request_json('POST', path, invalid)
                 self.assertEqual(caught.exception.code, 400)
-            self.request_json('POST', path, {'projectId': 'p1', 'clear': True})
+            self.request_json('POST', path, {'projectId': 'p1', 'clear': True, 'checkpointId': checkpoint['checkpointId']})
             self.assertIsNone(self.request_json('GET', path + '?projectId=p1')[1]['checkpoint'])
 
     def test_project_knowledge_analysis_only_returns_markdown_without_writing(self):
@@ -1013,6 +1033,120 @@ class StorageConcurrencyTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             self.request_json('POST', '/api/kv', {'key': key, 'value': 'legacy'}, cookie=first)
         self.assertEqual(caught.exception.code, 428)
+
+    def test_commit_import_is_unique_across_devices_but_not_projects_or_repositories(self):
+        first, second = self.login_cookie(False), self.login_cookie(False)
+        original = self.request_json('GET', '/api/kv?key=pd_tasks')[1]['value']
+        tasks = json.loads(original or '[]')
+        base = json.dumps(tasks)
+        task = {'id': 'concurrent-commit-a', 'projectId': 'commit-test-project',
+                'githubCommitImport': {'repository': 'Acme/App', 'shas': ['a' * 40]}}
+        other = dict(task, id='concurrent-commit-b')
+        def save(candidate, cookie):
+            try:
+                return self.request_json('POST', '/api/kv', {
+                    'key': 'pd_tasks', 'value': json.dumps(tasks + [candidate]), 'baseValue': original}, cookie)[0]
+            except urllib.error.HTTPError as error:
+                return error.code
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                results = list(executor.map(lambda args: save(*args), [(task, first), (other, second)]))
+            self.assertEqual(sorted(results), [200, 409])
+            stored = self.request_json('GET', '/api/kv?key=pd_tasks')[1]['value']
+            winner = json.loads(stored)[-1]
+            independent = [
+                dict(task, id='other-project', projectId='another-project'),
+                dict(task, id='other-repo', githubCommitImport={'repository': 'acme/other', 'shas': ['a' * 40]})]
+            self.request_json('POST', '/api/kv', {
+                'key': 'pd_tasks', 'value': json.dumps(tasks + [winner] + independent), 'baseValue': stored})
+            saved = json.loads(self.request_json('GET', '/api/kv?key=pd_tasks')[1]['value'])
+            self.assertEqual(len(saved), len(tasks) + 3)
+        finally:
+            current = self.request_json('GET', '/api/kv?key=pd_tasks')[1]['value']
+            self.request_json('POST', '/api/kv', {'key': 'pd_tasks', 'value': original, 'baseValue': current})
+
+    def test_knowledge_cache_scopes_and_stale_compaction_are_isolated(self):
+        second = self.login_cookie(False)
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(storage, 'KNOWLEDGE_DRAFT_DIR', directory):
+            path = '/api/project-knowledge/draft'
+            def read(scope):
+                return self.request_json('GET', path + '?projectId=cache-isolation&scope=' + scope)[1]['items']
+            def write(scope, items, **options):
+                return self.request_json('POST', path, {
+                    'projectId': 'cache-isolation', 'scope': scope, 'items': items, **options}, cookie=second)
+            write('local', {'chunk': {'text': 'Local', 'model': 'm'}})
+            before = read('local')
+            write('remote', {'chunk': {'text': 'Remote', 'model': 'm'}})
+            self.assertEqual(read('local'), before)
+            self.assertEqual(read('remote')['chunk']['text'], 'Remote')
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                write('local', {'chunk': {'text': 'Overwrite', 'model': 'm'}})
+            self.assertEqual(caught.exception.code, 409)
+            write('local', {'new': {'text': 'Concurrent', 'model': 'm'}})
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                write('local', before, replace=True, expectedItems=before)
+            self.assertEqual(caught.exception.code, 409)
+            self.assertEqual(set(read('local')), {'chunk', 'new'})
+
+    def test_resume_rejects_replacement_and_stale_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(storage, 'KNOWLEDGE_DRAFT_DIR', directory):
+            path = '/api/project-knowledge/resume'
+            checkpoint = {'scope': 'repo', 'checkpointId': 'first-run', 'splits': []}
+            self.request_json('POST', path, {'projectId': 'p1', 'checkpoint': checkpoint})
+            for mutation in ({'checkpoint': dict(checkpoint, checkpointId='second-run')},
+                             {'clear': True, 'checkpointId': 'second-run'},
+                             {'split': 'chunk', 'checkpointId': 'second-run'}):
+                with self.subTest(mutation=mutation), self.assertRaises(urllib.error.HTTPError) as caught:
+                    self.request_json('POST', path, {'projectId': 'p1', **mutation})
+                self.assertEqual(caught.exception.code, 409)
+            self.assertEqual(self.request_json('GET', path + '?projectId=p1')[1]['checkpoint'], checkpoint)
+
+    def test_development_lease_rejects_other_devices_and_fences_old_runs(self):
+        first, second = self.login_cookie(False), self.login_cookie(False)
+        first_headers, second_headers = {'X-Dev-Client': 'first-tab'}, {'X-Dev-Client': 'second-tab'}
+        sid = 'lease-test-session'
+        path = '/api/dev/lease'
+        def lease(action, lease_id, cookie, headers, session_id=sid):
+            return self.request_json('POST', path, {'sessionId': session_id, 'action': action, 'leaseId': lease_id},
+                                     cookie=cookie, headers=headers)
+        try:
+            lease('acquire', 'first-run-id', first, first_headers)
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                lease('acquire', 'other-run-id', second, second_headers)
+            self.assertEqual(caught.exception.code, 409)
+            lease('acquire', 'other-run-id', second, second_headers, sid + '-other')
+            lease('acquire', 'newer-run-id', first, first_headers)
+            lease('release', 'first-run-id', first, first_headers)
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.request_json('POST', '/api/dev/diff', {'sessionId': sid},
+                                  cookie=first, headers={**first_headers, 'X-Dev-Lease': 'first-run-id'})
+            self.assertEqual(caught.exception.code, 409)
+            entered, released = threading.Event(), threading.Event()
+            def pending_diff(*_args):
+                entered.set()
+                if not released.wait(3):
+                    raise OSError('test request was not released')
+                return {'patch': ''}
+            with mock.patch.object(storage.dev_workspace, 'diff', side_effect=pending_diff), ThreadPoolExecutor(max_workers=1) as executor:
+                pending = executor.submit(self.request_json, 'POST', '/api/dev/diff', {'sessionId': sid},
+                                          cookie=first, headers={**first_headers, 'X-Dev-Lease': 'newer-run-id'})
+                try:
+                    self.assertTrue(entered.wait(2))
+                    with mock.patch.object(storage.time, 'monotonic', return_value=10 ** 12):
+                        with self.assertRaises(urllib.error.HTTPError) as caught:
+                            lease('acquire', 'other-run-id', second, second_headers)
+                        self.assertEqual(caught.exception.code, 409)
+                finally:
+                    released.set()
+                self.assertEqual(pending.result()[0], 200)
+            with mock.patch.object(storage.time, 'monotonic', return_value=10 ** 12):
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    lease('renew', 'newer-run-id', first, first_headers)
+                self.assertEqual(caught.exception.code, 409)
+        finally:
+            with storage.DEV_SESSION_LEASE_LOCK:
+                storage.DEV_SESSION_LEASES.pop(sid, None)
+                storage.DEV_SESSION_LEASES.pop(sid + '-other', None)
 
     def test_merge_rejects_delete_update_and_ambiguous_arrays(self):
         with self.assertRaises(storage.StorageConflict):

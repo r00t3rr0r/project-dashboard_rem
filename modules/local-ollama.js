@@ -25,6 +25,7 @@ var instanceStatusTimer=null;
 var instanceStatusPending=null;
 var activeOperations=[];
 var operationSequence=0;
+var providerSelection='ollama';
 var progressTimer=null;
 var activityState={status:'idle',progress:0,label:'Bereit',activeCount:0,error:'',updatedAt:''};
 
@@ -71,7 +72,9 @@ function syncWorkingActivity(){
 
 function beginOperation(path,externalSignal){
   var controller=typeof AbortController!=='undefined'?new AbortController():null;
-  var operation={id:++operationSequence,label:operationLabel(path),progress:8,controller:controller,stopping:false};
+  var employee=currentEmployee();
+  var operation={id:++operationSequence,label:operationLabel(path),progress:8,controller:controller,stopping:false,
+    employeeId:String(employee&&employee.id||'')};
   if(controller&&externalSignal){
     if(externalSignal.aborted)controller.abort();
     else externalSignal.addEventListener('abort',function(){controller.abort();},{once:true});
@@ -220,13 +223,13 @@ function localFetch(path,options){
   return tryBase(0,null);
 }
 
-function health(provider){
-  provider=selectionFor(provider);
+function health(provider,exactSelection){
+  provider=exactSelection?provider:selectionFor(provider);
   var sequence=++modelDiscoverySequence[provider];
   discoveredModels[provider]=[];
   if(isCloudProvider(provider))return cloudHealth(provider,sequence);
-  if(usesServerProxy(provider)){
-    return remoteFetch('/api/ai/health','GET',undefined,{instance:ollamaInstance(provider)}).then(function(result){
+  if(PROVIDERS[provider].instance){
+    return remoteFetch('/api/ai/health','GET',undefined,{instance:PROVIDERS[provider].instance}).then(function(result){
       var body=Object.assign({},result.body||{status:'error'});
       if(body.status==='error')throw new Error(body.error||'Ollama nicht erreichbar.');
       if(!Array.isArray(body.models))throw new Error('Ollama hat keine gueltige Modellliste geliefert.');
@@ -264,8 +267,8 @@ function resolvedPayload(payload){
   return next;
 }
 
-function resolveModels(provider){
-  provider=selectionFor(provider);
+function resolveModels(provider,exactSelection){
+  provider=exactSelection?provider:selectionFor(provider);
   return Promise.resolve(window.DataLayer&&window.DataLayer.ready).then(function(){
   var global=globalConfig();
   var routing=String(global.routing||'auto').toLowerCase();
@@ -276,7 +279,7 @@ function resolveModels(provider){
   var configured=routing==='fixed'?[primary]:(routing==='fallback'?[primary,fallback]:[primary,fallback]);
   configured=configured.filter(function(model,index){return !!model&&configured.indexOf(model)===index;});
   if(provider==='ollama'&&routing==='auto'){
-    return health(provider).then(function(result){
+    return health(provider,true).then(function(result){
       var available=result.body.models.map(function(item){return String(item&&(item.name||item.model)||item||'').trim();}).filter(Boolean);
       var matching=configured.filter(function(model){return available.indexOf(model)!==-1;});
       if(matching.length)return matching;
@@ -286,7 +289,7 @@ function resolveModels(provider){
   }
   if(configured.length)return Promise.resolve(configured);
   if(providerOf(provider)==='ollama'&&discoveredModels[provider].length)return Promise.resolve([discoveredModels[provider][0]]);
-  return health(provider).then(function(){
+  return health(provider,true).then(function(){
     if(discoveredModels[provider].length)return [discoveredModels[provider][0]];
     throw new Error('Kein textgenerierendes Modell fuer '+PROVIDERS[provider].label+' verfuegbar. Bitte unter Auswahl & Fallback ein Modell auswaehlen.');
   });
@@ -505,8 +508,9 @@ function currentEmployee(){
 }
 
 function getSelection(){
-  var value='ollama';
-  try{value=window.localStorage.getItem(PROVIDER_KEY)||'ollama';}catch(_err){}
+  var value=providerSelection;
+  try{if(window.sessionStorage)value=window.sessionStorage.getItem(PROVIDER_KEY)||value;}
+  catch(error){console.warn('[LocalOllama] Sitzungsauswahl nicht lesbar:',error);}
   return PROVIDERS[value]?value:'ollama';
 }
 
@@ -535,7 +539,9 @@ function usesServerProxy(selection){
 
 function setProvider(selection){
   if(!PROVIDERS[selection])return;
-  try{window.localStorage.setItem(PROVIDER_KEY,selection);}catch(_err){}
+  providerSelection=selection;
+  try{if(window.sessionStorage)window.sessionStorage.setItem(PROVIDER_KEY,selection);}
+  catch(error){console.warn('[LocalOllama] KI-Auswahl bleibt nur bis zum Neuladen erhalten:',error);}
   window.dispatchEvent(new CustomEvent('aiProviderChanged',{detail:{provider:providerOf(selection),selection:selection}}));
 }
 
@@ -685,6 +691,7 @@ function missingKeyError(provider){
 }
 
 function cloudComplete(provider,requestBody,options){
+  if(options&&options.signal&&options.signal.aborted)return Promise.reject(Object.assign(new Error('KI-Anfrage wurde abgebrochen.'),{name:'AbortError'}));
   var key=providerKey(provider);
   if(!key)return Promise.reject(missingKeyError(provider));
   var url,headers,body;
@@ -781,15 +788,15 @@ function generateCloud(provider,path,payload,options){
 }
 
 function generateCore(path,payload,options){
-  var provider=selectionFor(options&&options.provider);
+  var provider=options.provider;
   if(isCloudProvider(provider))return generateCloud(provider,path,payload,options);
   payload=resolvedPayload(payload);
   var config=configFrom(payload||{});
-  return ((path==='/api/ai/project-knowledge'||path===DEV_PATH)&&payload.model?Promise.resolve([payload.model]):resolveModels(provider)).then(function(models){
+  return ((path==='/api/ai/project-knowledge'||path===DEV_PATH)&&payload.model?Promise.resolve([payload.model]):resolveModels(provider,true)).then(function(models){
     var selectedModel=models[0];
     applyModel(payload,selectedModel);
-    if(usesServerProxy(provider)){
-      var proxyOptions=Object.assign({},options||{},{instance:ollamaInstance(provider)});
+    if(PROVIDERS[provider].instance){
+      var proxyOptions=Object.assign({},options||{},{instance:PROVIDERS[provider].instance});
       if(path===DEV_PATH){
         if(typeof proxyOptions.onProgress!=='function')proxyOptions.onProgress=function(){};
         return remoteKnowledgeStream(payload,proxyOptions,'/api/ai/dev-generate').then(function(result){
@@ -894,11 +901,13 @@ function generate(path,payload,options){
   var suppliedOptions=options||{};
   var operation=beginOperation(path,suppliedOptions.signal);
   var trackedOptions=Object.assign({},suppliedOptions);
+  trackedOptions.provider=PROVIDERS[suppliedOptions.selection]?suppliedOptions.selection:selectionFor(suppliedOptions.provider);
   if(operation.controller)trackedOptions.signal=operation.controller.signal;
   if((path==='/api/ai/project-knowledge'||path===DEV_PATH)&&typeof suppliedOptions.onProgress==='function'){
     trackedOptions.onProgress=function(text){suppliedOptions.onProgress(visibleKnowledgeText(text));};
   }
   return generateCore(path,payload,trackedOptions).then(function(result){
+    if(operation.controller&&operation.controller.signal.aborted)throw Object.assign(new Error('KI-Anfrage wurde abgebrochen.'),{name:'AbortError'});
     if(path==='/api/ai/project-knowledge'&&typeof suppliedOptions.onProgress==='function')result.markdown=visibleKnowledgeText(result.markdown);
     if(path===DEV_PATH)result.text=visibleKnowledgeText(result.text);
     finishOperation(operation,null);
@@ -915,15 +924,16 @@ function request(path,method,payload,options){
     if(method!=='POST')return Promise.reject(new Error('Nicht unterstuetzte KI-Methode: '+method));
     return generate(path,payload||{},options||{}).then(function(body){return {endpoint:getProvider(),body:body};});
   }
-  if(usesServerProxy()){
-    if(method!=='POST')return Promise.reject(new Error('Nicht unterstuetzte remote Ollama-Methode: '+method));
-    return remoteFetch(path,method,payload||{},Object.assign({},options||{},{instance:ollamaInstance()})).then(function(result){
-      return {endpoint:result.endpoint,body:result.body||{}};
-    });
-  }
   if(method!=='POST')return Promise.reject(new Error('Nicht unterstuetzte lokale Ollama-Methode: '+method));
   return generate(path,payload||{},options||{}).then(function(body){return {endpoint:OLLAMA_BASES[0]+'/api/generate',body:body};});
 }
+
+if(window.addEventListener)window.addEventListener('authChanged',function(){
+  var employee=currentEmployee(),employeeId=String(employee&&employee.id||'');
+  activeOperations.forEach(function(operation){
+    if(operation.employeeId!==employeeId&&operation.controller)operation.controller.abort();
+  });
+});
 
 window.LocalOllama={
   bases:OLLAMA_BASES.slice(),

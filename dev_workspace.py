@@ -776,11 +776,22 @@ def save_session(sessions_dir, project_id, session):
     session_id = validate_session_id(session.get('id'))
     if str(session.get('projectId') or '') != str(project_id):
         raise DevWorkspaceError('Sitzung gehoert zu einem anderen Projekt.')
-    document = json.dumps(session, ensure_ascii=False)
-    if len(document.encode('utf-8')) > MAX_SESSION_BYTES:
-        raise DevWorkspaceError('Sitzung ist groesser als 8 MB.', status=413)
-    _atomic_write(os.path.join(_project_dir(sessions_dir, project_id), session_id + '.json'), document)
-    return {'ok': True, 'id': session_id, 'bytes': len(document.encode('utf-8'))}
+    path = os.path.join(_project_dir(sessions_dir, project_id), session_id + '.json')
+    with repo_search._repo_lock('saved-session:' + session_id):
+        try:
+            with open(path, encoding='utf-8') as handle:
+                previous = json.load(handle)
+        except FileNotFoundError:
+            previous = None
+        revision = previous.get('revision', 0) if previous else 0
+        if session.get('revision', 0) != revision:
+            raise DevWorkspaceError('Die Entwicklungssitzung wurde auf einem anderen Geraet geaendert. Bitte neu laden.', status=409)
+        saved = dict(session, revision=revision + 1)
+        document = json.dumps(saved, ensure_ascii=False)
+        if len(document.encode('utf-8')) > MAX_SESSION_BYTES:
+            raise DevWorkspaceError('Sitzung ist groesser als 8 MB.', status=413)
+        _atomic_write(path, document)
+    return {'ok': True, 'id': session_id, 'revision': saved['revision'], 'bytes': len(document.encode('utf-8'))}
 
 
 def load_session(sessions_dir, project_id, session_id):

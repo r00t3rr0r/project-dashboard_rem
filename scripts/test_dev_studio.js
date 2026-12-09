@@ -80,6 +80,64 @@ test('knowledge digest keeps every section within the budget',()=>{
   for(const heading of ['### A','### B','### C'])assert.ok(digest.text.includes(heading));
 });
 
+test('session saves serialize, coalesce and acknowledge only the latest revision',async()=>{
+  const writes=[],releases=[];
+  const {api}=load({fetch:async(url,init)=>{
+    assert.equal(url,'/api/dev/session');
+    const body=JSON.parse(init.body);
+    writes.push(body.session);
+    return new Promise(resolve=>releases.push(()=>resolve({ok:true,json:async()=>({revision:writes.length})})));
+  }});
+  const session=api.createSession({id:'p1',title:'Project'});
+  const first=api.saveSession(session);
+  await new Promise(resolve=>setImmediate(resolve));
+  session.notes='second';
+  const second=api.saveSession(session);
+  session.notes='latest';
+  const third=api.saveSession(session);
+  let confirmed=false;
+  first.then(()=>{confirmed=true;});
+  assert.equal(writes.length,1);
+  releases.shift()();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(confirmed,false);
+  assert.equal(writes.length,2);
+  assert.equal(writes[1].revision,1);
+  assert.equal(writes[1].notes,'latest');
+  releases.shift()();
+  await Promise.all([first,second,third]);
+  assert.equal(session.revision,2);
+});
+
+test('loading a session does not mark another device planning or verification as failed',()=>{
+  const {api}=load();
+  const session=api.normalizeSession({id:'other-device',status:'planning',verification:{rounds:[{
+    status:'running',phases:[{status:'active'}]
+  }]},knowledgeReview:{status:'running'}});
+  assert.equal(session.status,'planning');
+  assert.equal(session.verification.rounds[0].status,'running');
+  assert.equal(session.verification.rounds[0].phases[0].status,'active');
+  assert.equal(session.knowledgeReview.status,'running');
+});
+
+test('a rejected session reservation prevents AI and workspace operations',async()=>{
+  const calls=[];
+  let aiCalls=0;
+  const {api}=load({fetch:async(url)=>{
+    calls.push(url);
+    const conflict=url==='/api/dev/lease';
+    return {ok:!conflict,status:conflict?409:200,json:async()=>conflict?{error:'Another device is working'}:{}};
+  },LocalOllama:{generate:async()=>{aiCalls++;return {text:''};}}});
+  const session=api.createSession({id:'p1'});
+  session.request='Work';
+  session.plan=api.normalizePlan({steps:[{title:'Change',files:['app.js']}]});
+  Object.assign(session.settings,{baseBranch:'main',workBranch:'ki/test',autoPush:false,createPullRequest:false});
+  await api.runExecution(session);
+  assert.equal(aiCalls,0);
+  assert.ok(calls.includes('/api/dev/lease'));
+  assert.equal(calls.includes('/api/dev/workspace'),false);
+});
+
 for(const prFails of [false,true])test('executes a step, repairs a non-applicable edit, commits, pushes and '+(prFails?'survives a failing':'opens a')+' pull request',async()=>{
   const calls=[];
   let applyCount=0;
@@ -88,6 +146,7 @@ for(const prFails of [false,true])test('executes a step, repairs a non-applicabl
     calls.push({url,body});
     const reply=(data,status=200)=>({ok:status<300,status,json:async()=>data});
     if(url==='/api/dev/capabilities')return reply({checksEnabled:false});
+    if(url==='/api/dev/lease')return reply({ok:true});
     if(url==='/api/dev/workspace')return reply({action:'cloned',baseBranch:'main',currentBranch:'main',head:'a'.repeat(40),files:[{path:'src/app.js'}],totalFiles:1,dirty:false});
     if(url==='/api/dev/branch')return reply({ok:true,created:true,head:'a'.repeat(40)});
     if(url==='/api/dev/files')return reply({files:[{path:'src/app.js',exists:true,lines:2,chars:20,content:'const a = 1;\nexport default a;'}]});
