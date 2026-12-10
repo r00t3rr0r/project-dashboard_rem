@@ -44,15 +44,14 @@ test('today compares the earliest and latest saved versions and preserves repeat
 test('the progress widget shows running steps and escaped live data to all signed-in roles',()=>{
   const h=harness('admin',{});
   h.api.dashboardKnowledge.loading=false;
-  h.api.dashboardKnowledge.runs=[{projectId:'p1',displayId:'run-1',percent:2,percentBasis:'sections',message:'<läuft>',
+  h.api.dashboardKnowledge.runs=[{projectId:'p1',displayId:'run-1',percent:57,percentBasis:'steps',message:'<läuft>',
     progressLabel:'Schritt 5/7 · KI erstellt die Abschnitte (28 von 332)',elapsedSeconds:73,
     logs:'<Log>',preview:'<Wissen>',previewTruncated:true,steps:[{title:'Dateibaum',status:'active'}]}];
   h.api.dashboardKnowledge.changes=[{projectId:'p1',name:'Rohdatei',added:['<Fakt>'],removed:['alt']}];
   const html=h.api.renderDashboardKnowledgeProgress([h.project]);
   assert.match(html,/&lt;Projekt&gt;/);
-  assert.match(html,/2 %/);
-  assert.match(html,/aria-label="Abschnittsfortschritt &lt;Projekt&gt;".*aria-valuenow="2"/);
-  assert.match(html,/Fortschritt der KI-Abschnitte/);
+  assert.match(html,/57 %/);
+  assert.match(html,/aria-label="Prozessfortschritt &lt;Projekt&gt;".*aria-valuenow="57"/);
   assert.match(html,/Dateibaum.*Läuft/);
   assert.match(html,/kw-phase is-active" aria-current="step"/);
   assert.match(html,/--knowledge-color:var\(--accent-red\)/);
