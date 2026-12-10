@@ -161,6 +161,17 @@
     return constantTimeEquals(uaTag, getUserAgentTag());
   }
 
+  function sessionMatchesEmployee(session, employee) {
+    return !!(session && employee &&
+      String(session.employeeId || '') === String(employee.id) &&
+      Number(session.version || 0) >= SESSION_VERSION &&
+      session.sessionId &&
+      sessionMatchesClient(session) &&
+      !isSessionExpired(session) &&
+      constantTimeEquals(String(session.passwordStateTag || ''),
+        createPasswordStateTag(employee.auth.login.passwordHash)));
+  }
+
   function touchSessionIfNeeded(session) {
     if (!session || typeof session !== 'object') return;
     var lastSeenAt = Date.parse(String(session.lastSeenAt || ''));
@@ -404,15 +415,7 @@
       return null;
     }
 
-    var isLegacySession = Number(session.version || 0) < SESSION_VERSION;
-    var passwordStateTag = createPasswordStateTag(employee.auth.login.passwordHash);
-    if (
-      isLegacySession ||
-      !session.sessionId ||
-      !sessionMatchesClient(session) ||
-      isSessionExpired(session) ||
-      !constantTimeEquals(String(session.passwordStateTag || ''), passwordStateTag)
-    ) {
+    if (!sessionMatchesEmployee(session, employee)) {
       writeSession(null);
       return null;
     }
@@ -1196,13 +1199,17 @@
     return bootstrapAuthState().then(syncAuthStateFromServer).then(function () {
       var employee = getEmployees().find(function (item) { return String(item.id) === String(result.employeeId); });
       if (!employee) throw new Error('Profildaten konnten nicht geladen werden.');
-      serverSessionVerified = true;
       var existing = readSession();
-      if (existing.employeeId !== String(employee.id) || isSessionExpired(existing)) {
+      if (!sessionMatchesEmployee(existing, employee) || existing.remember !== !!result.remember) {
         writeSession(buildSessionForEmployee(employee, result.remember));
       }
       authStateBootstrapped = true;
       authDataLoaded = true;
+      serverSessionVerified = true;
+      if (!getCurrentUser()) {
+        serverSessionVerified = false;
+        throw new Error('Sitzung konnte auf diesem Gerät nicht gespeichert werden.');
+      }
       dashboardPresenceLastTouchedAt = 0;
       touchDashboardPresence();
       return employee;
@@ -1782,7 +1789,11 @@
     }
 
     fetch('/api/auth/session', { cache: 'no-store' }).then(function (response) {
-      if (!response.ok) throw new Error('Keine Sitzung');
+      if (!response.ok) {
+        var error = new Error('Sitzungsprüfung fehlgeschlagen (HTTP ' + response.status + ').');
+        error.authRequired = response.status === 401 || response.status === 403;
+        throw error;
+      }
       setAutoLoginStep('Profil und Daten werden geladen …');
       return response.json();
     }).then(restoreServerSession).then(function () {
@@ -1790,9 +1801,10 @@
       refreshUi();
       emitAuthChanged();
       finishAutoLoginRestore(true);
-    }).catch(function () {
+    }).catch(function (error) {
       serverSessionVerified = false;
-      writeSession(null);
+      if (error && error.authRequired) writeSession(null);
+      else console.warn('[Auth] Sitzungswiederherstellung fehlgeschlagen:', error);
       refreshUi();
       finishAutoLoginRestore(false);
     });

@@ -4,6 +4,12 @@ const path = require('node:path');
 const vm = require('node:vm');
 const {test} = require('node:test');
 
+function storage() {
+  const values=new Map();
+  return {getItem:key=>values.get(key)||null,setItem:(key,value)=>values.set(key,String(value)),
+    removeItem:key=>values.delete(key)};
+}
+
 function harness(mode, allowed=true, projects=[], tasks=[]) {
   const alerts=[], batches=[], responses=[];
   const data={
@@ -72,7 +78,7 @@ test('Server-Sitzungswiederherstellung wartet auf den initialen Datenabruf',asyn
   const ready=new Promise(resolve=>{resolveReady=resolve;});
   const events=[];
   const employee={id:'alice',auth:{login:{enabled:true,passwordHash:'hash'}}};
-  const window={DataLayer:{
+  const window={sessionStorage:storage(),localStorage:storage(),DataLayer:{
     ready,
     refreshFromRemote(){events.push('refresh');return Promise.resolve(false);}
   }};
@@ -90,6 +96,58 @@ test('Server-Sitzungswiederherstellung wartet auf den initialen Datenabruf',asyn
   resolveReady(true);
   assert.equal(await restoring,employee);
   assert.deepEqual(events,['refresh']);
+});
+
+test('gültige Serversitzung stellt das Konto trotz veralteter lokaler Sitzungsdaten wieder her',async()=>{
+  const employee={id:'alice',name:'Alice',auth:{login:{enabled:true,passwordHash:'hash'}}};
+  const window={sessionStorage:storage(),localStorage:storage(),navigator:{userAgent:'test-browser'},
+    DataLayer:{ready:Promise.resolve(true),refreshFromRemote:async()=>false,getEmployees:()=>[employee]}};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/auth.js'),'utf8').replace(
+    'window.AuthManager = {',
+    `touchDashboardPresence=function(){};
+     window.buildSessionForTest=buildSessionForEmployee;
+     window.restoreServerSessionForTest=restoreServerSession;
+     window.AuthManager = {`
+  );
+  vm.runInNewContext(source,{window,document:{readyState:'loading',addEventListener(){}},console});
+  const stale=window.buildSessionForTest(employee,true);
+  stale.uaTag='other-browser';
+  window.sessionStorage.setItem('pd_auth_session_v1',JSON.stringify(stale));
+  window.localStorage.setItem('pd_auth_session_persist_v1',JSON.stringify(stale));
+
+  await window.restoreServerSessionForTest({employeeId:'alice',remember:true});
+  assert.equal(window.AuthManager.getCurrentUser()?.id,'alice');
+  assert.notEqual(JSON.parse(window.localStorage.getItem('pd_auth_session_persist_v1')).uaTag,'other-browser');
+  await window.restoreServerSessionForTest({employeeId:'alice',remember:false});
+  assert.equal(window.AuthManager.getCurrentUser()?.id,'alice');
+  assert.equal(window.localStorage.getItem('pd_auth_session_persist_v1'),null);
+  assert.equal(JSON.parse(window.sessionStorage.getItem('pd_auth_session_v1')).remember,false);
+});
+
+test('vorübergehender Fehler der Sitzungsprüfung löscht die gespeicherte Anmeldung nicht',async()=>{
+  async function start(sessionResponse) {
+    const persistent=storage();
+    persistent.setItem('pd_auth_session_persist_v1','{"employeeId":"alice","remember":true}');
+    const events={};
+    const classes=new Set(['auth-autologin']);
+    const window={sessionStorage:storage(),localStorage:persistent,
+      setTimeout:()=>1,clearTimeout(){},setInterval(){},addEventListener(){}};
+    const document={readyState:'loading',body:{classList:{
+      contains:name=>classes.has(name),remove:name=>classes.delete(name)}},
+      getElementById:()=>null,addEventListener:(name,fn)=>{events[name]=fn;}};
+    const source=fs.readFileSync(path.join(__dirname,'../modules/auth.js'),'utf8').replace(
+      'window.AuthManager = {',
+      `refreshUi=function(){}; wrapDataLayer=function(){}; startAuthRefreshLoop=function(){};
+       bootstrapAuthState=function(){return Promise.resolve(true);}; getCurrentUser=function(){return null;};
+       window.AuthManager = {`
+    );
+    vm.runInNewContext(source,{window,document,fetch:sessionResponse,console:{warn(){}}});
+    events.DOMContentLoaded();
+    await new Promise(resolve=>setImmediate(resolve));
+    return persistent.getItem('pd_auth_session_persist_v1');
+  }
+  assert.notEqual(await start(()=>Promise.reject(new Error('offline'))),null);
+  assert.equal(await start(async()=>({ok:false,status:401})),null);
 });
 
 function task(employeeId='alice') {
