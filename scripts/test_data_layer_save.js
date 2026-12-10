@@ -296,3 +296,68 @@ test('eine Änderung während der Serverprüfung bleibt bis zu ihrer eigenen Spe
   releaseWrite();
   assert.equal((await confirmation).ok,true);
 });
+
+test('gültige Serversitzung lädt das Benutzerprofil auch während anderer Speichervorgänge',async()=>{
+  const employee={id:'alice',name:'Alice',auth:{login:{enabled:true,passwordHash:'hash'}}};
+  const values=new Map();
+  const storage={
+    getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,String(value)),
+    removeItem:key=>values.delete(key),clear:()=>values.clear(),
+    key:index=>Array.from(values.keys())[index]??null,get length(){return values.size;}
+  };
+  let releaseSnapshot, releaseWrite;
+  const window={localStorage:storage,sessionStorage:storage,navigator:{userAgent:'test'},
+    location:{hostname:'dashboard.example',origin:'https://dashboard.example'},
+    dispatchEvent(){},addEventListener(){},setInterval(){},setTimeout,clearTimeout};
+  const fetch=(url,options={})=>{
+    if(options.method==='POST')return new Promise(resolve=>{releaseWrite=()=>resolve({
+      ok:true,status:200,headers:{get:()=>''},json:()=>Promise.resolve({})
+    });});
+    if(url.includes('?key=pd_employees'))return response(200,{
+      key:'pd_employees',exists:true,value:JSON.stringify([employee])
+    });
+    if(!releaseSnapshot)return new Promise(resolve=>{releaseSnapshot=()=>resolve({
+      ok:true,status:200,headers:{get:()=>''},json:()=>Promise.resolve({pd_employees:JSON.stringify([employee])})
+    });});
+    return response(200,{pd_employees:JSON.stringify([employee])});
+  };
+  let dataSource=fs.readFileSync(path.join(__dirname,'../data.js'),'utf8');
+  dataSource=dataSource.replace(/runStartupHydration\(\)\.finally\(function \(\) \{\s*startRemoteSyncLoop\(\);\s*startRemoteKvStream\(\);\s*\}\);/, '');
+  const document={readyState:'loading',addEventListener(){}};
+  const context={window,document,console,URL,Promise,fetch,setTimeout,clearTimeout,AbortController,CustomEvent:class{}};
+  vm.runInNewContext(dataSource,context);
+  const authSource=fs.readFileSync(path.join(__dirname,'../modules/auth.js'),'utf8').replace(
+    'window.AuthManager = {',
+    'touchDashboardPresence=function(){}; window.restoreServerSessionForTest=restoreServerSession; window.AuthManager = {'
+  );
+  vm.runInNewContext(authSource,context);
+  await new Promise(resolve=>setImmediate(resolve));
+  window.DataLayer.setStoredValue('pd_theme','dark');
+  releaseSnapshot();
+  await window.DataLayer.ready;
+  try {
+    await window.restoreServerSessionForTest({employeeId:'alice',remember:true});
+    assert.equal(window.AuthManager.getCurrentUser()?.id,'alice');
+  } finally {
+    releaseWrite();
+  }
+});
+
+test('gezielter Profilabruf überschreibt keine zwischenzeitlichen lokalen Mitarbeiteränderungen',async()=>{
+  let releaseRead, releaseWrite;
+  const data=makeDataLayer((url,options)=>{
+    if(options.method==='POST')return new Promise(resolve=>{releaseWrite=()=>resolve({
+      ok:true,status:200,headers:{get:()=>''},json:()=>Promise.resolve({})
+    });});
+    return new Promise(resolve=>{releaseRead=()=>resolve({
+      ok:true,status:200,headers:{get:()=>''},
+      json:()=>Promise.resolve({key:'pd_employees',exists:true,value:'[{"id":"old"}]'})
+    });});
+  });
+  const read=data.refreshEmployeesFromRemote();
+  data.setStoredValue('pd_employees','[{"id":"new"}]');
+  releaseRead();
+  assert.equal(await read,false);
+  assert.equal(data.getStoredValue('pd_employees'),'[{"id":"new"}]');
+  releaseWrite();
+});

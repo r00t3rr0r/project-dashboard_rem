@@ -129,12 +129,13 @@ test('vorübergehender Fehler der Sitzungsprüfung löscht die gespeicherte Anme
     const persistent=storage();
     persistent.setItem('pd_auth_session_persist_v1','{"employeeId":"alice","remember":true}');
     const events={};
+    const error={hidden:true,textContent:''};
     const classes=new Set(['auth-autologin']);
     const window={sessionStorage:storage(),localStorage:persistent,
       setTimeout:()=>1,clearTimeout(){},setInterval(){},addEventListener(){}};
     const document={readyState:'loading',body:{classList:{
       contains:name=>classes.has(name),remove:name=>classes.delete(name)}},
-      getElementById:()=>null,addEventListener:(name,fn)=>{events[name]=fn;}};
+      getElementById:id=>id==='auth-gate-error'?error:null,addEventListener:(name,fn)=>{events[name]=fn;}};
     const source=fs.readFileSync(path.join(__dirname,'../modules/auth.js'),'utf8').replace(
       'window.AuthManager = {',
       `refreshUi=function(){}; wrapDataLayer=function(){}; startAuthRefreshLoop=function(){};
@@ -144,10 +145,14 @@ test('vorübergehender Fehler der Sitzungsprüfung löscht die gespeicherte Anme
     vm.runInNewContext(source,{window,document,fetch:sessionResponse,console:{warn(){}}});
     events.DOMContentLoaded();
     await new Promise(resolve=>setImmediate(resolve));
-    return persistent.getItem('pd_auth_session_persist_v1');
+    return {saved:persistent.getItem('pd_auth_session_persist_v1'),error:error.textContent};
   }
-  assert.notEqual(await start(()=>Promise.reject(new Error('offline'))),null);
-  assert.equal(await start(async()=>({ok:false,status:401})),null);
+  const offline=await start(()=>Promise.reject(new Error('offline')));
+  assert.notEqual(offline.saved,null);
+  assert.match(offline.error,/offline/);
+  const expired=await start(async()=>({ok:false,status:401}));
+  assert.equal(expired.saved,null);
+  assert.match(expired.error,/abgelaufen oder wurde widerrufen/);
 });
 
 function task(employeeId='alice') {

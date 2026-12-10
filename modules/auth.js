@@ -1197,6 +1197,11 @@
 
   function restoreServerSession(result) {
     return bootstrapAuthState().then(syncAuthStateFromServer).then(function () {
+      if (!window.DataLayer || typeof window.DataLayer.refreshEmployeesFromRemote !== 'function') return;
+      return window.DataLayer.refreshEmployeesFromRemote().then(function (loaded) {
+        if (!loaded) throw new Error('Profildaten konnten nicht sicher vom Server geladen werden.');
+      });
+    }).then(function () {
       var employee = getEmployees().find(function (item) { return String(item.id) === String(result.employeeId); });
       if (!employee) throw new Error('Profildaten konnten nicht geladen werden.');
       var existing = readSession();
@@ -1764,7 +1769,7 @@
 
     var restoringAutoLogin = document.body.classList.contains('auth-autologin');
     var restoreFallbackTimer = restoringAutoLogin ? window.setTimeout(function () {
-      finishAutoLoginRestore(false);
+      finishAutoLoginRestore(false, 'Automatische Anmeldung dauert zu lange. Bitte Verbindung prüfen und erneut versuchen.');
     }, AUTO_LOGIN_RESTORE_TIMEOUT_MS) : null;
 
     function setAutoLoginStep(text) {
@@ -1772,7 +1777,7 @@
       if (restoringAutoLogin && step) step.textContent = text;
     }
 
-    function finishAutoLoginRestore(success) {
+    function finishAutoLoginRestore(success, reason) {
       if (!restoringAutoLogin) return;
       restoringAutoLogin = false;
       window.clearTimeout(restoreFallbackTimer);
@@ -1780,7 +1785,7 @@
       if (!success && !getCurrentUser()) {
         var errorElement = document.getElementById('auth-gate-error');
         if (errorElement) {
-          errorElement.textContent = 'Automatische Anmeldung nicht möglich. Bitte erneut anmelden.';
+          errorElement.textContent = reason || 'Automatische Anmeldung nicht möglich. Bitte erneut anmelden.';
           errorElement.hidden = false;
         }
         var usernameInput = document.getElementById('auth-gate-username');
@@ -1806,7 +1811,10 @@
       if (error && error.authRequired) writeSession(null);
       else console.warn('[Auth] Sitzungswiederherstellung fehlgeschlagen:', error);
       refreshUi();
-      finishAutoLoginRestore(false);
+      var reason = error && error.authRequired
+        ? 'Die gespeicherte Sitzung ist abgelaufen oder wurde widerrufen. Bitte erneut anmelden.'
+        : 'Automatische Anmeldung fehlgeschlagen: ' + (error && error.message || 'Verbindung zum Server nicht verfügbar.');
+      finishAutoLoginRestore(false, reason);
     });
 
     wrapDataLayer();

@@ -1141,6 +1141,18 @@
     });
   }
 
+  function refreshEmployeesFromRemote() {
+    var key = KEYS.employees;
+    var revision = keyWriteRevisions[key] || 0;
+    return fetchRemoteKv('GET', undefined, 'key=' + encodeURIComponent(key)).then(function (result) {
+      if (!result || !result.ok || !result.payload || result.payload.key !== key ||
+          typeof result.payload.exists !== 'boolean') return false;
+      if (revision !== (keyWriteRevisions[key] || 0) || dirtyRemoteSyncKeys[key]) return false;
+      applyRemoteKeyPayload(result.payload);
+      return true;
+    });
+  }
+
   function refreshFromRemoteResult() {
     return loadRemoteSnapshot().then(function (snapshotResult) {
       if (!snapshotResult || !snapshotResult.ok || !snapshotResult.changed) return snapshotResult;
@@ -3710,6 +3722,7 @@
     getStorageStatus: getStorageStatus,
     checkStorageHealth: checkStorageHealth,
     refreshFromRemote: refreshFromRemote,
+    refreshEmployeesFromRemote: refreshEmployeesFromRemote,
     synchronizeStorage: synchronizeStorage,
     hasData: hasCoreData,
 
