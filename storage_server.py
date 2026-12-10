@@ -4134,6 +4134,9 @@ class StorageHandler(BaseHTTPRequestHandler):
             connection.execute('''CREATE TABLE IF NOT EXISTS auth_session_clients (
                 token TEXT NOT NULL, client_id TEXT NOT NULL, sequence INTEGER NOT NULL,
                 ai_active INTEGER NOT NULL, last_seen REAL NOT NULL, PRIMARY KEY (token, client_id))''')
+            connection.execute('''CREATE TABLE IF NOT EXISTS auth_session_sync_requests (
+                token TEXT NOT NULL, client_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                created REAL NOT NULL, PRIMARY KEY (token, client_id))''')
             yield connection
             connection.commit()
         except Exception:
@@ -4233,7 +4236,7 @@ class StorageHandler(BaseHTTPRequestHandler):
                     else:
                         del SESSION_AI_REQUESTS[token]
 
-    def _send_sessions(self):
+    def _send_sessions(self, sync_request_id=None):
         now = time.time()
         with self._auth_connection() as connection:
             connection.execute('DELETE FROM auth_sessions WHERE expires <= ?', (now,))
@@ -4271,12 +4274,15 @@ class StorageHandler(BaseHTTPRequestHandler):
                 return None
             return None if address.is_loopback or address.is_unspecified else str(address)
 
-        self._send_json({'sessions': [{
+        payload = {'sessions': [{
             'id': public_id, 'current': token == self._session_token(), 'ip': display_ip(ip),
             'userAgent': ua, 'createdAt': iso(created), 'lastSeenAt': iso(seen), 'expiresAt': iso(expires),
             'online': now - seen <= SESSION_ONLINE_SECONDS or bool(active.get(token)) or bool(client_ai),
             'aiActive': bool(active.get(token)) or bool(client_ai)
-        } for token, public_id, ip, ua, created, seen, expires, client_ai in rows]})
+        } for token, public_id, ip, ua, created, seen, expires, client_ai in rows]}
+        if sync_request_id:
+            payload['syncRequestId'] = sync_request_id
+        self._send_json(payload)
 
     def _handle_session_presence(self):
         payload, error = self._read_json_payload()
@@ -4286,16 +4292,28 @@ class StorageHandler(BaseHTTPRequestHandler):
         client_id, sequence = payload.get('clientId'), payload.get('sequence')
         if (not isinstance(client_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,80}', client_id)
                 or not isinstance(sequence, int) or isinstance(sequence, bool) or not 1 <= sequence <= 2 ** 53 - 1
-                or not isinstance(payload.get('aiActive'), bool)):
+                or not isinstance(payload.get('aiActive'), bool)
+                or not isinstance(payload.get('requestSync', False), bool)):
             self._send_json({'error': 'Ungueltige Sitzungsaktivitaet.'}, status=400)
             return
+        now = time.time()
         with self._auth_connection() as connection:
             connection.execute('''INSERT INTO auth_session_clients VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(token, client_id) DO UPDATE SET sequence=excluded.sequence,
                 ai_active=excluded.ai_active, last_seen=excluded.last_seen
                 WHERE auth_session_clients.sequence < excluded.sequence''',
-                (self._session_token(), client_id, sequence, int(payload['aiActive']), time.time()))
-        self._send_sessions()
+                (self._session_token(), client_id, sequence, int(payload['aiActive']), now))
+            connection.execute('DELETE FROM auth_session_sync_requests WHERE created < ?', (now - SESSION_ONLINE_SECONDS,))
+            if payload.get('requestSync'):
+                connection.execute('''INSERT OR REPLACE INTO auth_session_sync_requests
+                    SELECT c.token, c.client_id, ?, ? FROM auth_session_clients c
+                    JOIN auth_sessions s ON s.token=c.token
+                    WHERE s.employee_id=? AND s.password_tag=? AND s.expires>? AND c.last_seen>=?''',
+                    (uuid.uuid4().hex, now, self._verified_session[0], self._verified_session[2],
+                     now, now - SESSION_ONLINE_SECONDS))
+            sync_request = connection.execute('''SELECT request_id FROM auth_session_sync_requests
+                WHERE token=? AND client_id=?''', (self._session_token(), client_id)).fetchone()
+        self._send_sessions(sync_request[0] if sync_request else None)
 
     def _session_employee_name(self):
         session = getattr(self, '_verified_session', None)

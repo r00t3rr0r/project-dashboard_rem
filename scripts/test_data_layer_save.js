@@ -228,3 +228,71 @@ test('ein Konflikt stoppt auch bereits vorgemerkte Folgeschreibvorgänge',async(
   assert.equal((await confirmation).ok,false);
   assert.equal(data.getProjectById('p1').title,'B');
 });
+
+test('manuelle Synchronisierung wiederholt fehlgeschlagene Schlüssel und lädt den Serverstand',async()=>{
+  const stored={};
+  let fail=true;
+  const data=makeDataLayer((url,options)=>{
+    if(options.method==='POST'){
+      const body=JSON.parse(options.body);
+      if(fail)return response(503,{});
+      stored[body.key]=body.value;
+      return response(200,{value:body.value});
+    }
+    if(url.includes('?key=')){
+      const key=new URL(url,'https://dashboard.example').searchParams.get('key');
+      return response(200,{key,exists:key in stored,value:stored[key]});
+    }
+    return response(200,stored);
+  });
+  data.setStoredValue('pd_example','local');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(Array.from(data.getStorageStatus().unsavedKeys),['pd_example']);
+  fail=false;
+  assert.equal((await data.synchronizeStorage()).ok,true);
+  assert.equal(stored.pd_example,'local');
+  assert.equal(data.getStorageStatus().unsavedKeys.length,0);
+});
+
+test('manuelle Synchronisierung erhält Konflikte und meldet sie statt erneut zu schreiben',async()=>{
+  let posts=0;
+  const data=makeDataLayer((url,options)=>{
+    if(options.method==='POST'){posts++;return response(409,{error:'Speicherkonflikt'});}
+    return response(200,{});
+  });
+  data.setStoredValue('pd_example','local');
+  await new Promise(resolve=>setImmediate(resolve));
+  const result=await data.synchronizeStorage();
+  assert.equal(result.ok,false);
+  assert.match(result.error,/Speicherkonflikt/);
+  assert.equal(posts,1);
+  assert.equal(data.getStoredValue('pd_example'),'local');
+});
+
+test('eine Änderung während der Serverprüfung bleibt bis zu ihrer eigenen Speicherbestätigung offen',async()=>{
+  let posts=0, releaseCheck, releaseWrite;
+  const data=makeDataLayer((url,options)=>{
+    if(options.method==='POST'){
+      posts++;
+      if(posts<=2)return response(503,{});
+      const body=JSON.parse(options.body);
+      return new Promise(resolve=>{releaseWrite=()=>resolve({
+        ok:true,status:200,headers:{get:()=>''},json:()=>Promise.resolve({value:body.value})
+      });});
+    }
+    return new Promise(resolve=>{releaseCheck=value=>resolve({
+      ok:true,status:200,headers:{get:()=>''},json:()=>Promise.resolve({key:'pd_projects',exists:true,value})
+    });});
+  });
+  data.createProject({id:'p1',title:'A'});
+  let confirmed=false;
+  const confirmation=data.confirmProjectSave({retryDelayMs:0}).then(result=>{confirmed=true;return result;});
+  await new Promise(resolve=>setImmediate(resolve));
+  data.updateProject({...data.getProjectById('p1'),title:'B'});
+  releaseCheck(JSON.stringify(data.getProjects()));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(confirmed,false);
+  assert.deepEqual(Array.from(data.getStorageStatus().unsavedKeys),['pd_projects']);
+  releaseWrite();
+  assert.equal((await confirmation).ok,true);
+});

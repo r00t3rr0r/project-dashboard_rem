@@ -10,6 +10,12 @@
   var sequence = 0;
   var aiActive = false;
   var refreshQueued = false;
+  var syncRequestQueued = false;
+  var syncRequestPending = false;
+  var syncRunning = false;
+  var syncAgain = false;
+  var seenSyncRequests = [];
+  var syncResult = '';
 
   function browserLabel(ua) {
     var browser = /Edg(?:e|A|iOS)?\//.test(ua) ? 'Edge'
@@ -68,11 +74,55 @@
       : pending ? '\u00c4nderungen noch nicht gespeichert (' + pending + ')'
       : syncStatus.remoteReachable ? 'Daten synchronisiert' : 'Synchronisation nicht erreichbar';
     sync.classList.toggle('is-warning', !!conflicts || !!pending || !syncStatus.remoteReachable);
+    var button = root.querySelector('.session-sync-button');
+    button.disabled = syncRequestPending || syncRunning || !window.AuthManager || !window.AuthManager.getCurrentUser();
+    var result = root.querySelector('.session-sync-result');
+    result.textContent = syncResult;
+    result.hidden = !syncResult;
   }
 
-  function refresh() {
+  function runSync(requestId) {
+    if (!requestId || seenSyncRequests.indexOf(requestId) !== -1) return;
+    seenSyncRequests.push(requestId);
+    if (seenSyncRequests.length > 32) seenSyncRequests.shift();
+    if (syncRunning) { syncAgain = true; return; }
+    var requestGeneration = generation;
+    syncRunning = true;
+    syncResult = 'Diese Sitzung wird synchronisiert …';
+    render();
+    Promise.resolve().then(function () {
+      if (!window.DataLayer || typeof window.DataLayer.synchronizeStorage !== 'function') {
+        throw new Error('Synchronisierung nicht verfügbar');
+      }
+      return window.DataLayer.synchronizeStorage();
+    }).then(function (result) {
+      if (requestGeneration !== generation) return;
+      syncResult = result.ok
+        ? 'Diese Sitzung ist synchronisiert. Andere Sitzungen melden ihr Ergebnis vor Ort.'
+        : 'Diese Sitzung: ' + (result.error || 'Synchronisierung fehlgeschlagen.');
+    }).catch(function (err) {
+      if (requestGeneration !== generation) return;
+      console.warn('[Sessions] Synchronisierung fehlgeschlagen:', err);
+      syncResult = 'Diese Sitzung: Synchronisierung fehlgeschlagen.';
+    }).finally(function () {
+      if (requestGeneration !== generation) return;
+      syncRunning = false;
+      if (syncAgain) {
+        syncAgain = false;
+        runSync(seenSyncRequests.pop());
+      } else {
+        render();
+      }
+    });
+  }
+
+  function refresh(requestSync) {
     if (!window.AuthManager || !window.AuthManager.getCurrentUser()) return;
-    if (controller) { refreshQueued = true; return; }
+    if (controller) {
+      refreshQueued = true;
+      syncRequestQueued = syncRequestQueued || !!requestSync;
+      return;
+    }
     var requestGeneration = generation;
     var request = new AbortController();
     controller = request;
@@ -80,7 +130,7 @@
     return fetch('/api/auth/presence', {
       method: 'POST', cache: 'no-store', credentials: 'same-origin', signal: request.signal,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ clientId: clientId, sequence: ++sequence, aiActive: aiActive })
+      body: JSON.stringify({ clientId: clientId, sequence: ++sequence, aiActive: aiActive, requestSync: !!requestSync })
     })
       .then(function (response) {
         if (!response.ok) throw new Error('HTTP ' + response.status);
@@ -90,22 +140,43 @@
         if (requestGeneration !== generation) return;
         sessions = payload.sessions;
         error = '';
+        if (requestSync && !payload.syncRequestId) {
+          throw new Error('Synchronisierungsauftrag nicht bestätigt');
+        }
+        if (requestSync) syncRequestPending = false;
+        runSync(payload.syncRequestId);
         render();
       }).catch(function (err) {
         if (requestGeneration !== generation) return;
         error = 'Sitzungsstatus nicht erreichbar. Anzeige eventuell veraltet.';
+        if (requestSync) {
+          syncRequestPending = false;
+          syncResult = 'Synchronisierungsauftrag konnte nicht gesendet werden.';
+        }
         console.warn('[Sessions]', err);
         render();
       }).finally(function () {
         clearTimeout(timeout);
         if (controller === request) {
           controller = null;
-          if (refreshQueued) { refreshQueued = false; refresh(); }
+          if (refreshQueued) {
+            var queuedSync = syncRequestQueued;
+            refreshQueued = false;
+            syncRequestQueued = false;
+            refresh(queuedSync);
+          }
         }
       });
   }
 
   function init() {
+    var root = document.getElementById('sidebar-sessions');
+    if (root) root.querySelector('.session-sync-button').addEventListener('click', function () {
+      syncRequestPending = true;
+      syncResult = 'Synchronisierungsauftrag wird gesendet …';
+      render();
+      refresh(true);
+    });
     if (window.DataLayer) {
       syncStatus = window.DataLayer.getStorageStatus();
       window.DataLayer.on('storageStatusChanged', function (status) { syncStatus = status; render(); });
@@ -120,6 +191,12 @@
       if (controller) controller.abort();
       controller = null;
       refreshQueued = false;
+      syncRequestQueued = false;
+      syncRequestPending = false;
+      syncRunning = false;
+      syncAgain = false;
+      seenSyncRequests = [];
+      syncResult = '';
       sessions = [];
       error = '';
       render();

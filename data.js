@@ -621,7 +621,9 @@
         if (failure.rejected) return { ok: false, error: reason };
         if (failure.conflict) return { ok: false, error: reason };
         report('Keine Bestätigung (' + reason + ') – prüfe, ob der Server den Stand bereits hat …');
+        var checkedRevision = keyWriteRevisions[key] || 0;
         return verifyRemoteValue(key).then(function (matches) {
+          if (checkedRevision !== (keyWriteRevisions[key] || 0)) return check(attempt);
           if (matches) {
             remoteKvBaseValues[key] = currentStorageValue(key);
             delete remoteKvConflicts[key];
@@ -1134,9 +1136,14 @@
   }
 
   function refreshFromRemote() {
+    return refreshFromRemoteResult().then(function (snapshotResult) {
+      return !!(snapshotResult && snapshotResult.ok && snapshotResult.changed);
+    });
+  }
+
+  function refreshFromRemoteResult() {
     return loadRemoteSnapshot().then(function (snapshotResult) {
-      if (!snapshotResult || !snapshotResult.ok) return false;
-      if (!snapshotResult.changed) return false;
+      if (!snapshotResult || !snapshotResult.ok || !snapshotResult.changed) return snapshotResult;
       var changedEntities = snapshotResult.changedEntities || ['all'];
       if (changedEntities.some(function (entity) { return entity !== 'storage'; })) {
         hydrateCollections();
@@ -1144,7 +1151,26 @@
       changedEntities.forEach(function (entity) {
         emitDataChanged('hydrate', entity);
       });
-      return true;
+      return snapshotResult;
+    });
+  }
+
+  function synchronizeStorage() {
+    var keys = Object.keys(dirtyRemoteSyncKeys);
+    return Promise.all(keys.map(function (key) {
+      return confirmStorageSave(key);
+    })).then(function (results) {
+      var failed = results.find(function (result) { return !result.ok; });
+      if (failed) return failed;
+      return refreshFromRemoteResult().then(function (snapshot) {
+        if (!snapshot || !snapshot.ok || snapshot.deferred) {
+          return { ok: false, error: 'Serverstand konnte nicht aktualisiert werden.' };
+        }
+        if (Object.keys(dirtyRemoteSyncKeys).length) {
+          return { ok: false, error: 'Weitere Änderungen sind noch nicht gespeichert.' };
+        }
+        return { ok: true, error: '' };
+      });
     });
   }
 
@@ -3684,6 +3710,7 @@
     getStorageStatus: getStorageStatus,
     checkStorageHealth: checkStorageHealth,
     refreshFromRemote: refreshFromRemote,
+    synchronizeStorage: synchronizeStorage,
     hasData: hasCoreData,
 
     // Event Bus

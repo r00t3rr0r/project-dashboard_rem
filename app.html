@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,400,0,0" rel="stylesheet">
-<link rel="stylesheet" href="styles.css?v=20261210a">
+<link rel="stylesheet" href="styles.css?v=20261210b">
 <link rel="stylesheet" href="theme-override.css?v=20261208b">
 <!-- Data Layer -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.js"></script>
@@ -44,10 +44,10 @@
     .auth-restoring, .auth-restoring-spinner .material-symbols-rounded { animation: none; }
   }
 </style>
-  <script src="data.js?v=20261209e"></script>
+  <script src="data.js?v=20261210a"></script>
 <script src="modules/task-response.js?v=20261127a"></script>
 <script src="modules/auth.js?v=20261210b"></script>
-<script src="modules/sessions.js?v=20261210a"></script>
+<script src="modules/sessions.js?v=20261210b"></script>
 <!-- Core: App Router, Theme, Export/Import -->
 <script src="modules/app.js?v=20261209a"></script>
 <!-- Feature Modules (alphabetical) -->
@@ -126,7 +126,11 @@
     <div class="sidebar-status sidebar-session-status">
       <details id="sidebar-sessions" open>
         <summary>Sitzungen werden geladen</summary>
-        <p class="session-sync" role="status"></p>
+        <div class="session-sync-row">
+          <p class="session-sync" role="status"></p>
+          <button type="button" class="session-sync-button" title="Online-Sitzungen synchronisieren" aria-label="Online-Sitzungen synchronisieren"><span class="material-symbols-rounded" aria-hidden="true">sync</span></button>
+        </div>
+        <p class="session-sync-result" role="status" hidden></p>
         <p class="session-error" role="status" hidden></p>
         <ul class="session-list" aria-label="Angemeldete Sitzungen dieses Kontos"></ul>
       </details>

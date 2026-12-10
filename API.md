@@ -212,6 +212,8 @@ window.DataLayer.on('dataChanged', function() {
 
 Geschuetzte Storage-Endpunkte erwarten ein gueltiges HttpOnly-Sitzungscookie. `POST /api/auth/login` akzeptiert `username`, `password` und optional `remember` (Boolean). Ohne `remember` gilt die Sitzung maximal acht Stunden. Sitzungen mit `remember: true` verfallen nach 30 Tagen ohne authentifizierte Aktivitaet; Ablaufzeit und Browser-Cookie werden bei Nutzung verlaengert. Pro Konto bleiben maximal zehn Sitzungen bestehen: beim Login und beim Aktualisieren der Sitzungsuebersicht werden zuerst die am laengsten nicht verwendeten Sitzungen widerrufen, auch wenn sie noch online sind. `GET /api/auth/session` prueft und `POST /api/auth/logout` widerruft die Sitzung. Der oeffentliche Endpunkt `GET /api/auth/users` liefert nur `name` und `username` freigeschalteter Konten fuer die Login-Auswahl. Admin-PIN-Header und PIN-Queryparameter werden nicht mehr akzeptiert. Der Browser verwendet den Vollsnapshot beim Start und nach einer Wiederverbindung; laufende SSE-Aenderungen werden gezielt pro Storage-Key geladen.
 
+`POST /api/auth/presence` akzeptiert optional `requestSync: true`. Der Auftrag wird beim naechsten Heartbeat an zu diesem Zeitpunkt aktive Tabs desselben Kontos fuer maximal 90 Sekunden verteilt. Jeder Tab versucht seine eigenen offenen Schreibvorgaenge erneut und zeigt sein Ergebnis lokal an; der Auftrag bestaetigt nicht den Erfolg anderer Geraete. Konflikte und fachlich abgelehnte Aenderungen werden nicht automatisch ueberschrieben.
+
 | Endpunkt | Beschreibung |
 |----------|--------------|
 | `GET /api/kv` | Vollstaendiger KV-Snapshot mit ETag-/Gzip-Unterstuetzung |

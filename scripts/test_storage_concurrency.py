@@ -1067,6 +1067,36 @@ class StorageConcurrencyTest(unittest.TestCase):
                 self.request_json('POST', '/api/auth/presence', payload, cookie=cookie)
             self.assertEqual(caught.exception.code, 400)
 
+    def test_sync_request_reaches_other_sessions_and_expires(self):
+        first = self.login_cookie(False)
+        second = self.login_cookie(False)
+        def presence(cookie, client, sequence, request_sync=False):
+            return self.request_json('POST', '/api/auth/presence', {
+                'clientId': client, 'sequence': sequence, 'aiActive': False,
+                'requestSync': request_sync
+            }, cookie=cookie)[1]
+
+        presence(second, 'browser-tab-two', 1)
+        request = presence(first, 'browser-tab-one', 1, True)['syncRequestId']
+        self.assertEqual(presence(second, 'browser-tab-two', 2)['syncRequestId'], request)
+        self.assertNotIn('syncRequestId', presence(second, 'new-browser-tab', 1))
+        handler = object.__new__(storage.StorageHandler)
+        handler._verified_session = ('another-account', False, 'another-tag')
+        handler._session_token = lambda: 'other-token'
+        with mock.patch.object(handler, '_read_json_payload', return_value=(
+                {'clientId': 'other-tab', 'sequence': 1, 'aiActive': False}, None)), \
+                mock.patch.object(handler, '_send_sessions') as send:
+            handler._handle_session_presence()
+            self.assertIsNone(send.call_args.args[0])
+        with storage.open_db_connection() as connection:
+            connection.execute('UPDATE auth_session_sync_requests SET created=0 WHERE request_id=?', (request,))
+        self.assertNotIn('syncRequestId', presence(second, 'browser-tab-two', 3))
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.request_json('POST', '/api/auth/presence', {
+                'clientId': 'browser-tab-one', 'sequence': 2, 'aiActive': False, 'requestSync': 'yes'
+            }, cookie=first)
+        self.assertEqual(caught.exception.code, 400)
+
     def test_server_ai_activity_counts_concurrent_work_and_cleans_up_errors(self):
         cookie = self.login_cookie(False)
         handler = object.__new__(storage.StorageHandler)

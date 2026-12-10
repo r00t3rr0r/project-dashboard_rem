@@ -9,13 +9,15 @@ class Element {
     this.children = [];
     this.textContent = '';
     this.classList = {toggle() {}};
+    this.handlers = {};
   }
   appendChild(child) { this.children.push(child); return child; }
   replaceChildren() { this.children = []; }
+  addEventListener(name, callback) { this.handlers[name] = callback; }
 }
 
-function load(fetch) {
-  const elements = Object.fromEntries(['summary', '.session-list', '.session-error', '.session-sync'].map(key => [key, new Element()]));
+function load(fetch, synchronizeStorage = async () => ({ok: true})) {
+  const elements = Object.fromEntries(['summary', '.session-list', '.session-error', '.session-sync', '.session-sync-button', '.session-sync-result'].map(key => [key, new Element()]));
   const root = {querySelector: selector => elements[selector]};
   const events = {};
   const timers = [];
@@ -25,6 +27,7 @@ function load(fetch) {
     AuthManager: {getCurrentUser: () => user},
     DataLayer: {
       getStorageStatus: () => ({remoteReachable: true}),
+      synchronizeStorage,
       on: (name, callback) => { storageListener = callback; }
     },
     addEventListener: (name, callback) => { events[name] = callback; },
@@ -129,4 +132,51 @@ test('Verbindungsfehler werden angezeigt und beim nächsten Heartbeat behoben', 
   fail = false;
   await ui.timers[0]();
   assert.equal(ui.elements['.session-error'].hidden, true);
+});
+
+test('Synchronisationsauftrag erreicht den eigenen Tab und wird pro Auftrag nur einmal ausgeführt', async () => {
+  const requests = [];
+  let synchronizations = 0;
+  const ui = load(async (url, options) => {
+    const body = JSON.parse(options.body);
+    requests.push(body);
+    return {ok: true, json: async () => ({sessions: [session], ...(body.sequence > 1 ? {syncRequestId: 'request-a'} : {})})};
+  }, async () => { synchronizations++; return {ok: true}; });
+  ui.init();
+  await flush();
+  ui.elements['.session-sync-button'].handlers.click();
+  await flush();
+  assert.equal(requests[1].requestSync, true);
+  assert.equal(synchronizations, 1);
+  assert.match(ui.elements['.session-sync-result'].textContent, /Andere Sitzungen.*vor Ort/);
+  await ui.timers[0]();
+  await flush();
+  assert.equal(synchronizations, 1);
+});
+
+test('Aufträge anderer Sitzungen werden verarbeitet und Fehler lokal angezeigt', async () => {
+  let synchronizations = 0;
+  const ui = load(async () => ({ok: true, json: async () => ({sessions: [], syncRequestId: 'request-b'})}),
+    async () => { synchronizations++; return {ok: false, error: 'Speicherkonflikt'}; });
+  ui.init();
+  await flush();
+  assert.equal(synchronizations, 1);
+  assert.match(ui.elements['.session-sync-result'].textContent, /Speicherkonflikt/);
+});
+
+test('ein Klick während des Heartbeats wird als Auftrag nachgereicht', async () => {
+  let release;
+  const requests = [];
+  const ui = load((url, options) => {
+    const body = JSON.parse(options.body);
+    requests.push(body);
+    if (requests.length === 1) return new Promise(resolve => { release = resolve; });
+    return Promise.resolve({ok: true, json: async () => ({sessions: [], syncRequestId: 'request-c'})});
+  });
+  ui.init();
+  ui.elements['.session-sync-button'].handlers.click();
+  release(response([]));
+  await flush();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].requestSync, true);
 });
