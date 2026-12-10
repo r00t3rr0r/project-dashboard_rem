@@ -206,6 +206,7 @@ function localConnectionError(error){
 }
 
 function localFetch(path,options){
+  if(window.isSecureContext===false)return Promise.reject(localConnectionError('Unsicherer Browser-Kontext.'));
   function tryBase(index,lastError){
     if(index>=OLLAMA_BASES.length){
       return Promise.reject(localConnectionError(lastError));
@@ -424,6 +425,7 @@ function knowledgeStream(response,kind,onProgress){
 }
 
 function localKnowledgeStream(requestBody,options){
+  if(window.isSecureContext===false)return Promise.reject(localConnectionError('Unsicherer Browser-Kontext.'));
   function tryBase(index,lastError){
     if(index>=OLLAMA_BASES.length)throw localConnectionError(lastError);
     var emitted=false;
@@ -462,6 +464,7 @@ function requestGeneration(requestBody,options){
 }
 
 function privateLocalRequest(path,options){
+  if(window.isSecureContext===false)return Promise.reject(localConnectionError('Unsicherer Browser-Kontext.'));
   return fetch('http://127.0.0.1:11434'+path,Object.assign({redirect:'error',credentials:'omit'},options||{})).then(function(response){
     return response.json().then(function(body){
       if(!response.ok)throw new Error(body.error||'HTTP '+response.status);

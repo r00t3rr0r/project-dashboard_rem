@@ -363,8 +363,45 @@ test('an insecure http dashboard explains that local Ollama needs HTTPS',async()
   client.window.isSecureContext=false;
   client.window.location.host='178.105.213.50';
   client.window.location.pathname='/app.html';
-  client.sandbox.fetch=async()=>{throw new TypeError('Failed to fetch');};
+  const urls=[];
+  client.sandbox.fetch=async(url)=>{urls.push(url);throw new TypeError('Failed to fetch');};
   await assert.rejects(client.api.health(),/https:\/\/178\.105\.213\.50\/app\.html/);
+  await assert.rejects(client.api.generate('/api/ai/meeting-to-concept',{model:'test'}),/HTTPS/);
+  await assert.rejects(client.api.generate('/api/ai/dev-studio',{model:'test',devPrompt:'Test'}),/HTTPS/);
+  await assert.rejects(client.api.privateLocalModels(),/HTTPS/);
+  await assert.rejects(client.api.privateLocalGenerate('Test','text-a:latest'),/HTTPS/);
+  assert.deepEqual(urls,[]);
+});
+
+test('insecure dashboard polling reports local HTTPS requirements without loopback requests',async()=>{
+  const client=makeClient('178.105.213.50');
+  client.window.isSecureContext=false;
+  client.window.location.host='178.105.213.50';
+  client.window.location.pathname='/';
+  const urls=[];
+  client.sandbox.fetch=async(url)=>{
+    urls.push(url);
+    return {ok:true,json:async()=>({instances:[{id:'tailscale',reachable:true}]})};
+  };
+  await client.api.refreshInstanceStatus();
+  await client.api.refreshInstanceStatus();
+  const local=client.api.instanceStatus().find(item=>item.selection==='ollama');
+  assert.equal(local.reachable,false);
+  assert.match(local.error,/HTTPS/);
+  assert.equal(client.api.instanceStatus().find(item=>item.selection==='ollama-tailscale').reachable,true);
+  assert.deepEqual(urls,[
+    'http://178.105.213.50/api/ai/instances',
+    'http://178.105.213.50/api/ai/instances'
+  ]);
+});
+
+test('secure localhost HTTP and public HTTPS contexts still reach local Ollama',async()=>{
+  for(const hostname of ['localhost','178.105.213.50']){
+    const client=makeClient(hostname);
+    client.window.isSecureContext=true;
+    if(hostname!=='localhost')client.window.location.origin='https://'+hostname;
+    assert.equal((await client.api.health()).body.status,'ok');
+  }
 });
 
 test('automatic local routing picks a model installed on each device when the shared choice is unavailable',async()=>{

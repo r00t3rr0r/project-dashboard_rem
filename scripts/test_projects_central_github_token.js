@@ -50,8 +50,8 @@ function makeHarness(options) {
 
   let source = fs.readFileSync(path.join(__dirname, '../modules/projects.js'), 'utf8');
   source = source.replace(
-    /createProjectFromZip:createProjectFromZip\r?\n};/,
-    'createProjectFromZip:createProjectFromZip,\n  getGitHubApiToken:getGitHubApiToken\n};'
+    'getGitHubApiToken:getGitHubApiToken,',
+    'getGitHubApiToken:getGitHubApiToken,\n  fetchRepoMeta:fetchRepoMeta,\n  fetchGitHubJson:fetchGitHubJson,\n  fetchCommits:fetchCommits,'
   );
   vm.runInNewContext(source, sandbox);
 
@@ -82,6 +82,100 @@ test('setCentralGitHubToken stores trimmed token and clears it on empty value', 
   assert.equal(harness.stored.has(CENTRAL_KEY), false);
   assert.deepEqual(harness.deletedKeys, [CENTRAL_KEY]);
   assert.equal(harness.api.getCentralGitHubToken(), '');
+});
+
+test('repository metadata retries rejected session and employee tokens with the central token', async () => {
+  const harness = makeHarness({
+    currentUser: {github: {privateAccessToken: 'employee-token'}},
+    fetch: async (_url, options) => options.headers['X-GitHub-Token'] === 'central-token'
+      ? {ok: true, json: async () => ({default_branch: 'main'})}
+      : {ok: false, status: 401, json: async () => ({error: 'Bad credentials'})}
+  });
+  harness.sessionStore.set('projektDashboard.githubApiToken', 'old-session-token');
+  harness.stored.set(CENTRAL_KEY, 'central-token');
+
+  const repo = await harness.api.fetchRepoMeta('acme', 'app');
+
+  assert.equal(repo.default_branch, 'main');
+  assert.deepEqual(harness.requests.map(request => request.options.headers['X-GitHub-Token']),
+    ['old-session-token', 'employee-token', 'central-token']);
+  assert.ok(harness.requests.every(request => request.url.includes('/api/github/repo?')));
+});
+
+test('rejected duplicate tokens are tried once before anonymous public repository access', async () => {
+  const harness = makeHarness({
+    currentUser: {github: {privateAccessToken: 'expired-token'}},
+    fetch: async (_url, options) => options.headers['X-GitHub-Token']
+      ? {ok: false, status: 401, json: async () => ({error: 'Bad credentials'})}
+      : {ok: true, json: async () => ({default_branch: 'main'})}
+  });
+  harness.stored.set(CENTRAL_KEY, 'expired-token');
+
+  assert.equal((await harness.api.fetchRepoMeta('acme', 'app')).default_branch, 'main');
+  assert.deepEqual(harness.requests.map(request => request.options.headers['X-GitHub-Token']),
+    ['expired-token', undefined]);
+});
+
+test('dashboard session expiry never falls back to another token or the direct GitHub API', async () => {
+  const harness = makeHarness({
+    currentUser: {github: {privateAccessToken: 'employee-token'}},
+    fetch: async () => ({ok: false, status: 401, json: async () =>
+      ({error: 'Anmeldung erforderlich.', authRequired: true})})
+  });
+  harness.stored.set(CENTRAL_KEY, 'central-token');
+
+  await assert.rejects(harness.api.fetchRepoMeta('acme', 'private'),
+    error => error.authRequired === true && /Anmeldung erforderlich/.test(error.message));
+  assert.equal(harness.requests.length, 1);
+});
+
+test('exhausted GitHub authentication returns an actionable error without direct API retries', async () => {
+  const harness = makeHarness({
+    currentUser: {github: {privateAccessToken: 'expired-token'}},
+    fetch: async () => ({ok: false, status: 401, json: async () => ({error: 'Bad credentials'})})
+  });
+
+  await assert.rejects(harness.api.fetchRepoMeta('acme', 'private'), /Token.*erneuern/);
+  assert.equal(harness.requests.length, 2);
+  assert.ok(harness.requests.every(request => request.url.includes('/api/github/repo?')));
+});
+
+test('direct API reads also fall back from an expired employee token to the central token', async () => {
+  const harness = makeHarness({
+    currentUser: {github: {privateAccessToken: 'expired-token'}},
+    fetch: async (_url, options) => options.headers.Authorization === 'token central-token'
+      ? {ok: true, json: async () => ({sha: 'abc'})}
+      : {ok: false, status: 401, json: async () => ({message: 'Bad credentials'})}
+  });
+  harness.stored.set(CENTRAL_KEY, 'central-token');
+
+  assert.equal((await harness.api.fetchGitHubJson('https://api.github.com/repos/acme/app/commits/main')).sha, 'abc');
+  assert.deepEqual(harness.requests.map(request => request.options.headers.Authorization),
+    ['token expired-token', 'token central-token']);
+});
+
+test('commit reads fall back to the central token but never bypass dashboard session expiry', async () => {
+  let sessionExpired = false;
+  const harness = makeHarness({
+    currentUser: {github: {privateAccessToken: 'expired-token'}},
+    fetch: async (_url, options) => {
+      if (sessionExpired) return {ok: false, status: 401, json: async () =>
+        ({error: 'Anmeldung erforderlich.', authRequired: true})};
+      return options.headers['X-GitHub-Token'] === 'central-token'
+        ? {ok: true, json: async () => [commitItem('a1', '2026-11-24T10:00:00Z')]}
+        : {ok: false, status: 401, json: async () => ({error: 'Bad credentials'})};
+    }
+  });
+  harness.stored.set(CENTRAL_KEY, 'central-token');
+
+  assert.equal((await harness.api.fetchCommits('acme', 'app', 1))[0].sha, 'a1');
+  assert.deepEqual(harness.requests.map(request => request.options.headers['X-GitHub-Token']),
+    ['expired-token', 'central-token']);
+
+  sessionExpired = true;
+  harness.requests.length = 0;
+  await assert.rejects(harness.api.fetchCommits('acme', 'app', 1), /Anmeldung erforderlich/);
+  assert.equal(harness.requests.length, 1);
 });
 
 function commitItem(sha, date) {

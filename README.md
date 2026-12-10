@@ -31,6 +31,7 @@ Die Projekte-Seite ist die zentrale Stelle zum Administrieren der Projekte und i
 - **Synchronisation**: Commits pro Repository oder über „Alle Repositories synchronisieren" für sämtliche Projekte auf einmal (sequentiell, um das GitHub-Rate-Limit zu schonen). Fehler einzelner Repositories stoppen den Gesamtlauf nicht.
 
 Token-Auflösung bei GitHub-Abrufen: Formularfeld → Session → Token des angemeldeten Mitarbeiters → zentraler Token.
+Lehnt GitHub einen Token mit 401 ab, versuchen Repository- und Commit-Abrufe die übrigen Token-Quellen und zuletzt anonymen Zugriff für öffentliche Repositories. Eine abgelaufene Dashboard-Anmeldung wird nicht umgangen; sie erfordert eine erneute Anmeldung.
 
 Beim Import von GitHub-Commits wird ein vorhandener GitHub-Login zugeordnet. Fehlt der Login, wird ein eindeutiger Commit-Alias vorgeschlagen; dieser darf auch dem Mitarbeiternamen entsprechen. Mehrdeutige oder unbekannte Autoren müssen manuell zugewiesen werden.
 
@@ -617,6 +618,7 @@ Die bestehende Secret- und .env-Verwaltung speichert Inhalte unverschlüsselt, a
 ### 1) Ollama auf jedem Besucher-Rechner
 
 „Ollama (lokal)“ prüft und nutzt ausschließlich `http://127.0.0.1:11434` beziehungsweise `http://localhost:11434` auf dem Rechner, auf dem der Browser läuft – nicht den Dashboard-Server. Der Browser ruft Ollama direkt auf und verarbeitet die Ergebnisse im Dashboard; Ollama muss dafür weder aus dem Internet noch vom Server erreichbar sein. Kein Zugriff oder eine Browser-Blockade wird als offline angezeigt; es erfolgt kein Server-Fallback.
+In einem unsicheren Browser-Kontext (öffentliches HTTP) unterbleiben lokale Verbindungsversuche einschließlich der regelmäßigen Statusabfragen; stattdessen wird der HTTPS-Hinweis angezeigt. Tailscale-Instanzen bleiben unabhängig davon über den Dashboard-Server nutzbar.
 
 Das Fragezeichen neben „KI-Schnittstelle“ (bei „Ollama (lokal)“) bzw. „Einrichtung & Prüfung“ in AI Conf öffnet den Dialog „Lokales Ollama einrichten“. Er prüft die folgenden Voraussetzungen automatisch auf dem aktuellen Gerät, kann die Browser-Berechtigung (erneut) anfragen und zeigt die Anleitung für `OLLAMA_ORIGINS` passend zum Betriebssystem mit der aktuellen Dashboard-Adresse.
 
