@@ -1011,7 +1011,7 @@ class StorageConcurrencyTest(unittest.TestCase):
             sessions = self.request_json('GET', '/api/auth/sessions', cookie=cookie)[1]['sessions']
             self.assertFalse(next(session for session in sessions if session['current'])['aiActive'])
 
-    def test_concurrent_device_writes_merge_or_reject_conflicts(self):
+    def test_concurrent_device_writes_merge_independent_fields_and_latest_same_field(self):
         first, second = self.login_cookie(False), self.login_cookie(False)
         key = 'device-concurrent'
         base = json.dumps([{'id': 'a', 'title': 'original'}, {'id': 'b', 'title': 'original'}])
@@ -1026,13 +1026,25 @@ class StorageConcurrencyTest(unittest.TestCase):
         saved = self.request_json('GET', '/api/kv?key=' + key, cookie=first)[1]['value']
         self.assertEqual(json.loads(saved), [{'id': 'a', 'title': 'first'}, {'id': 'b', 'title': 'second'}])
         conflicting = json.dumps([{'id': 'a', 'title': 'other'}, {'id': 'b', 'title': 'original'}])
-        with self.assertRaises(urllib.error.HTTPError) as caught:
-            self.request_json('POST', '/api/kv', {'key': key, 'value': conflicting, 'baseValue': base}, cookie=second)
-        self.assertEqual(caught.exception.code, 409)
-        self.assertEqual(self.request_json('GET', '/api/kv?key=' + key, cookie=first)[1]['value'], saved)
+        self.assertEqual(self.request_json('POST', '/api/kv',
+                         {'key': key, 'value': conflicting, 'baseValue': base}, cookie=second)[0], 200)
+        resolved = self.request_json('GET', '/api/kv?key=' + key, cookie=first)[1]['value']
+        self.assertEqual(json.loads(resolved), [{'id': 'a', 'title': 'other'}, {'id': 'b', 'title': 'second'}])
+        deleted = json.dumps([{'id': 'b', 'title': 'second'}])
+        self.assertEqual(self.request_json('POST', '/api/kv',
+                         {'key': key, 'value': deleted, 'baseValue': saved}, cookie=second)[0], 200)
+        self.assertEqual(json.loads(self.request_json('GET', '/api/kv?key=' + key, cookie=first)[1]['value']), json.loads(deleted))
         with self.assertRaises(urllib.error.HTTPError) as caught:
             self.request_json('POST', '/api/kv', {'key': key, 'value': 'legacy'}, cookie=first)
         self.assertEqual(caught.exception.code, 428)
+
+    def test_latest_wins_reordering_preserves_remote_additions_and_independent_edits(self):
+        base = [{'id': 'a', 'title': 'A'}, {'id': 'b', 'title': 'B'}]
+        local = [{'id': 'b', 'title': 'B'}, {'id': 'a', 'title': 'A'}]
+        remote = [{'id': 'a', 'title': 'A'}, {'id': 'b', 'title': 'remote edit'}, {'id': 'c', 'title': 'Remote new'}]
+        merged = storage._merge_storage_value(base, local, remote, latest_wins=True)
+        self.assertEqual(merged, [
+            {'id': 'b', 'title': 'remote edit'}, {'id': 'a', 'title': 'A'}, {'id': 'c', 'title': 'Remote new'}])
 
     def test_commit_import_is_unique_across_devices_but_not_projects_or_repositories(self):
         first, second = self.login_cookie(False), self.login_cookie(False)
@@ -1044,14 +1056,16 @@ class StorageConcurrencyTest(unittest.TestCase):
         other = dict(task, id='concurrent-commit-b')
         def save(candidate, cookie):
             try:
-                return self.request_json('POST', '/api/kv', {
-                    'key': 'pd_tasks', 'value': json.dumps(tasks + [candidate]), 'baseValue': original}, cookie)[0]
+                status, response = self.request_json('POST', '/api/kv', {
+                    'key': 'pd_tasks', 'value': json.dumps(tasks + [candidate]), 'baseValue': original}, cookie)
+                return status, response.get('conflict')
             except urllib.error.HTTPError as error:
-                return error.code
+                return error.code, json.loads(error.read().decode('utf-8')).get('conflict')
         try:
             with ThreadPoolExecutor(max_workers=2) as executor:
                 results = list(executor.map(lambda args: save(*args), [(task, first), (other, second)]))
-            self.assertEqual(sorted(results), [200, 409])
+            self.assertEqual(sorted(status for status, _ in results), [200, 409])
+            self.assertEqual(next(conflict for status, conflict in results if status == 409), False)
             stored = self.request_json('GET', '/api/kv?key=pd_tasks')[1]['value']
             winner = json.loads(stored)[-1]
             independent = [

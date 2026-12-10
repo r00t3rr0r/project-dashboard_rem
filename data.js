@@ -286,7 +286,7 @@
           }
           if (res.status === 409) {
             return res.json().then(function (body) {
-              return { __conflict: true, message: String(body.error || 'Speicherkonflikt') };
+              return { __conflict: true, conflict: body.conflict, message: String(body.error || 'Speicherkonflikt') };
             });
           }
           if (!res.ok) {
@@ -300,7 +300,8 @@
             remoteKvLastError = json.message;
             remoteKvReachable = true;
             emitStorageStatusChanged();
-            return { ok: false, conflict: true, error: json.message, path: endpoint };
+            return { ok: false, conflict: json.conflict !== false, rejected: json.conflict === false,
+              error: json.message, path: endpoint };
           }
           if (json && json.__authError) {
             window.dispatchEvent(new CustomEvent('authenticationRequired'));
@@ -617,6 +618,7 @@
         var failure = remoteKvLastWriteFailure[key] || {};
         var reason = failure.error || remoteKvLastError || 'keine Antwort';
         if (failure.authRequired) return { ok: false, error: 'Anmeldung abgelaufen – bitte neu anmelden.' };
+        if (failure.rejected) return { ok: false, error: reason };
         if (failure.conflict) return { ok: false, error: reason };
         report('Keine Bestätigung (' + reason + ') – prüfe, ob der Server den Stand bereits hat …');
         return verifyRemoteValue(key).then(function (matches) {
@@ -867,7 +869,9 @@
   function persistRemoteValueAsync(key, value) {
     return fetchRemoteKv('POST', { key: key, value: value, baseValue: remoteKvBaseValues[key] === undefined ? null : remoteKvBaseValues[key] }).then(function (result) {
       if (result && result.ok) delete remoteKvLastWriteFailure[key];
-      else remoteKvLastWriteFailure[key] = { error: result && result.error || '', authRequired: !!(result && result.authRequired), conflict: !!(result && result.conflict) };
+      else remoteKvLastWriteFailure[key] = { error: result && result.error || '',
+        authRequired: !!(result && result.authRequired), conflict: !!(result && result.conflict),
+        rejected: !!(result && result.rejected) };
       return result;
     });
   }

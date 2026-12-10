@@ -695,7 +695,7 @@ def _commit_import_owners(value):
     return owners
 
 
-def _merge_storage_value(base, local, remote):
+def _merge_storage_value(base, local, remote, latest_wins=False):
     if local == base:
         return remote
     if remote == base or local == remote:
@@ -707,7 +707,7 @@ def _merge_storage_value(base, local, remote):
             if key in ('dashboardPresenceAt', 'updatedAt') and all(isinstance(value, str) and re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z', value) for value in values[1:]):
                 value = max(values[1:])
             else:
-                value = _merge_storage_value(*values)
+                value = _merge_storage_value(*values, latest_wins=latest_wins)
             if value is not _MISSING:
                 result[key] = value
         return result
@@ -722,25 +722,33 @@ def _merge_storage_value(base, local, remote):
         if all(item is not None for item in maps):
             base_map, local_map, remote_map = maps
             base_order = list(base_map)
+            reordered = False
             for current in (local_map, remote_map):
                 if [key for key in current if key in base_map] != [key for key in base_order if key in current]:
+                    if latest_wins:
+                        reordered = True
+                        break
                     raise StorageConflict()
             result = []
-            order = list(remote_map) + [key for key in local_map if key not in remote_map]
+            order = (list(local_map) + [key for key in remote_map if key not in local_map]) if reordered else (
+                list(remote_map) + [key for key in local_map if key not in remote_map])
             for key in order:
-                value = _merge_storage_value(base_map.get(key, _MISSING), local_map.get(key, _MISSING), remote_map.get(key, _MISSING))
+                value = _merge_storage_value(base_map.get(key, _MISSING), local_map.get(key, _MISSING),
+                                             remote_map.get(key, _MISSING), latest_wins=latest_wins)
                 if value is not _MISSING:
                     result.append(value)
             return result
+    if latest_wins:
+        return local
     raise StorageConflict()
 
 
-def _merge_storage_text(base, local, remote):
+def _merge_storage_text(base, local, remote, latest_wins=False):
     if local == base:
         return remote
     if remote == base or local == remote:
         return local
-    if local is None or remote is None:
+    if (local is None or remote is None) and not latest_wins:
         raise StorageConflict()
     try:
         local_value, remote_value = json.loads(local), json.loads(remote)
@@ -754,8 +762,11 @@ def _merge_storage_text(base, local, remote):
         else:
             base_value = json.loads(base)
     except (ValueError, TypeError):
+        if latest_wins:
+            return local
         raise StorageConflict()
-    return json.dumps(_merge_storage_value(base_value, local_value, remote_value), ensure_ascii=False, separators=(',', ':'))
+    return json.dumps(_merge_storage_value(base_value, local_value, remote_value, latest_wins=latest_wins),
+                      ensure_ascii=False, separators=(',', ':'))
 
 
 class StorageHandler(BaseHTTPRequestHandler):
@@ -1217,7 +1228,8 @@ class StorageHandler(BaseHTTPRequestHandler):
         try:
             saved_value = self._write_value(key, value, payload['baseValue'], True)
         except StorageConflict as exc:
-            self._send_json({'error': str(exc) or 'Speicherkonflikt: Die Daten wurden auf einem anderen Geraet geaendert.'}, status=409)
+            self._send_json({'error': str(exc) or 'Der Schreibvorgang wurde aus fachlichen Gruenden abgewiesen.',
+                             'conflict': False}, status=409)
             return
         except Exception as exc:
             print('[Storage] Durable write failed for key {key}: {error}'.format(key=key, error=exc))
@@ -4524,7 +4536,7 @@ class StorageHandler(BaseHTTPRequestHandler):
                 conn.execute('BEGIN IMMEDIATE')
                 if check_base:
                     row = conn.execute('SELECT value FROM kv_store WHERE key = ?', (key,)).fetchone()
-                    value = _merge_storage_text(base_value, value, row[0] if row else None)
+                    value = _merge_storage_text(base_value, value, row[0] if row else None, latest_wins=True)
                     if key == 'pd_tasks' and value is not None:
                         previous_owners = _commit_import_owners(row[0] if row else None)
                         for commit, owners in _commit_import_owners(value).items():

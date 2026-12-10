@@ -137,6 +137,20 @@ test('Konflikte werden nicht erneut gesendet oder als gespeichert bestätigt',as
   assert.deepEqual(Array.from(data.testAlerts),[]);
 });
 
+test('fachlich abgewiesene Schreibvorgänge werden nicht als Synchronisationskonflikt markiert',async()=>{
+  let posts=0;
+  const data=makeDataLayer((url,options)=>{
+    if(options.method==='POST'){posts++;return response(409,{error:'Commit bereits importiert',conflict:false});}
+    return response(200,{key:'pd_projects',exists:false,value:null});
+  });
+  data.createProject({id:'p1',title:'Projekt'});
+  const result=await data.confirmProjectSave({retryDelayMs:0,attempts:1});
+  assert.equal(result.ok,false);
+  assert.equal(posts,1);
+  assert.deepEqual(Array.from(data.getStorageStatus().conflicts),[]);
+  assert.deepEqual(Array.from(data.getStorageStatus().unsavedKeys),['pd_projects']);
+});
+
 test('ein vor dem Speichern gestarteter Snapshot überschreibt den neuen Stand nicht und setzt keinen ETag',async()=>{
   let releaseSnapshot;
   const headers=[];
