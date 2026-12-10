@@ -57,6 +57,9 @@ DEV_SESSIONS_DIR = os.path.join(ROOT, 'data', 'dev-sessions')
 HOST = os.environ.get('PROJECT_DASHBOARD_STORAGE_HOST', '0.0.0.0')
 PORT = int(os.environ.get('PROJECT_DASHBOARD_STORAGE_PORT', '8766'))
 AUTH_COOKIE = 'pd_session'
+SESSION_REMEMBER_SECONDS = 30 * 86400
+SESSION_DEFAULT_SECONDS = 8 * 3600
+MAX_AUTH_SESSIONS_PER_EMPLOYEE = 10
 AUTH_ATTEMPTS = {}
 AUTH_LOCK = threading.RLock()
 SESSION_AI_REQUESTS = {}
@@ -4140,27 +4143,57 @@ class StorageHandler(BaseHTTPRequestHandler):
             connection.close()
 
     def _session_token(self):
+        value = self._session_cookie_value()
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    def _session_cookie_value(self):
         cookie = SimpleCookie()
         try:
             cookie.load(self.headers.get('Cookie', ''))
-            value = cookie[AUTH_COOKIE].value if AUTH_COOKIE in cookie else ''
+            return cookie[AUTH_COOKIE].value if AUTH_COOKIE in cookie else ''
         except Exception:
-            value = ''
-        return hashlib.sha256(value.encode()).hexdigest()
+            return ''
+
+    def _auth_cookie_header(self, token, remember):
+        value = AUTH_COOKIE + '=' + token + '; Path=/; HttpOnly; SameSite=Lax'
+        if remember:
+            value += '; Max-Age=' + str(SESSION_REMEMBER_SECONDS)
+        if self.headers.get('X-Forwarded-Proto', '').lower() == 'https':
+            value += '; Secure'
+        return value
+
+    def _prune_auth_sessions(self, connection, employee_id, current_token):
+        excess = connection.execute('''SELECT s.token FROM auth_sessions s
+            LEFT JOIN auth_session_details d ON d.token=s.token
+            WHERE s.employee_id=?
+            ORDER BY CASE WHEN s.token=? THEN 0 ELSE 1 END,
+                COALESCE(d.last_seen, 0) DESC, COALESCE(d.created, 0) DESC, s.token
+            LIMIT -1 OFFSET ?''',
+            (employee_id, current_token, MAX_AUTH_SESSIONS_PER_EMPLOYEE)).fetchall()
+        for (token,) in excess:
+            connection.execute('DELETE FROM auth_sessions WHERE token=?', (token,))
+            connection.execute('DELETE FROM auth_session_details WHERE token=?', (token,))
+            connection.execute('DELETE FROM auth_session_clients WHERE token=?', (token,))
 
     def _auth_employees(self, connection):
         row = connection.execute('SELECT value FROM kv_store WHERE key = ?', ('pd_employees',)).fetchone()
         return json.loads(row[0]) if row else []
 
     def _get_auth_session(self):
+        token = self._session_token()
+        now = time.time()
         with self._auth_connection() as connection:
-            row = connection.execute('SELECT employee_id, remember, password_tag FROM auth_sessions WHERE token = ? AND expires > ?', (self._session_token(), time.time())).fetchone()
+            row = connection.execute('SELECT employee_id, remember, password_tag FROM auth_sessions WHERE token = ? AND expires > ?', (token, now)).fetchone()
             if row:
                 for employee in self._auth_employees(connection):
                     login = employee.get('auth', {}).get('login', {})
                     tag = hashlib.sha256(str(login.get('passwordHash', '')).encode()).hexdigest()
                     if str(employee.get('id')) == row[0] and login.get('enabled') and hmac.compare_digest(tag, row[2]):
-                        self._touch_auth_session(connection, self._session_token(), time.time())
+                        if row[1]:
+                            connection.execute('UPDATE auth_sessions SET expires=? WHERE token=?',
+                                               (now + SESSION_REMEMBER_SECONDS, token))
+                            self._auth_cookie = self._auth_cookie_header(self._session_cookie_value(), True)
+                        self._touch_auth_session(connection, token, now)
                         return row
         return None
 
@@ -4203,6 +4236,7 @@ class StorageHandler(BaseHTTPRequestHandler):
         now = time.time()
         with self._auth_connection() as connection:
             connection.execute('DELETE FROM auth_sessions WHERE expires <= ?', (now,))
+            self._prune_auth_sessions(connection, self._verified_session[0], self._session_token())
             connection.execute('DELETE FROM auth_session_details WHERE token NOT IN (SELECT token FROM auth_sessions)')
             connection.execute('DELETE FROM auth_session_clients WHERE last_seen < ? OR token NOT IN (SELECT token FROM auth_sessions)',
                                (now - SESSION_ONLINE_SECONDS,))
@@ -4357,19 +4391,17 @@ class StorageHandler(BaseHTTPRequestHandler):
                 if not self._verify_login_password(str(payload.get('password', '')), stored):
                     break
                 remember = payload.get('remember') is True
-                lifetime = 30 * 86400 if remember else 8 * 3600
+                lifetime = SESSION_REMEMBER_SECONDS if remember else SESSION_DEFAULT_SECONDS
                 token = secrets.token_urlsafe(32)
                 connection.execute('DELETE FROM auth_sessions WHERE expires <= ?', (now,))
                 connection.execute('DELETE FROM auth_session_details WHERE token NOT IN (SELECT token FROM auth_sessions)')
                 connection.execute('INSERT INTO auth_sessions VALUES (?, ?, ?, ?, ?)', (
                     hashlib.sha256(token.encode()).hexdigest(), str(employee['id']),
                     hashlib.sha256(stored.encode()).hexdigest(), now + lifetime, int(remember)))
-                self._touch_auth_session(connection, hashlib.sha256(token.encode()).hexdigest(), now)
-                self._auth_cookie = AUTH_COOKIE + '=' + token + '; Path=/; HttpOnly; SameSite=Lax'
-                if remember:
-                    self._auth_cookie += '; Max-Age=' + str(lifetime)
-                if self.headers.get('X-Forwarded-Proto', '').lower() == 'https':
-                    self._auth_cookie += '; Secure'
+                token_hash = hashlib.sha256(token.encode()).hexdigest()
+                self._touch_auth_session(connection, token_hash, now)
+                self._prune_auth_sessions(connection, str(employee['id']), token_hash)
+                self._auth_cookie = self._auth_cookie_header(token, remember)
                 connection.commit()
                 with AUTH_LOCK:
                     AUTH_ATTEMPTS.pop(address, None)

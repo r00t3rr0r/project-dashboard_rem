@@ -228,18 +228,29 @@ class StorageConcurrencyTest(unittest.TestCase):
     @classmethod
     def request_json(cls, method, path, payload=None, cookie=None, headers=None):
         body = None if payload is None else json.dumps(payload).encode('utf-8')
-        request = urllib.request.Request(
-            cls.base_url + path,
-            data=body,
-            method=method,
-            headers={
-                'Content-Type': 'application/json',
-                'Cookie': (cookie or cls.cookie).split(';')[0],
-                **(headers or {})
-            }
-        )
-        with urllib.request.urlopen(request, timeout=10) as response:
-            return response.status, json.loads(response.read().decode('utf-8'))
+        use_default_cookie = cookie is None
+
+        def send():
+            request = urllib.request.Request(
+                cls.base_url + path,
+                data=body,
+                method=method,
+                headers={
+                    'Content-Type': 'application/json',
+                    'Cookie': (cookie or cls.cookie).split(';')[0],
+                    **(headers or {})
+                }
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, json.loads(response.read().decode('utf-8'))
+
+        try:
+            return send()
+        except urllib.error.HTTPError as error:
+            if not use_default_cookie or error.code != 401:
+                raise
+            cls.cookie = cls.login_cookie(False)
+            return send()
 
     def test_authentication_required_and_pin_removed(self):
         for path in ('/api/kv', '/api/kv/stream?pin=1337', '/api/auth/session', '/api/auth/sessions',
@@ -898,6 +909,59 @@ class StorageConcurrencyTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(urllib.request.Request(self.base_url + '/api/kv', headers=headers), timeout=10)
         self.assertEqual(caught.exception.code, 401)
+
+    def test_remembered_session_expiry_slides_with_activity(self):
+        cookie = self.login_cookie(True)
+        token = hashlib.sha256(cookie.split(';')[0].split('=', 1)[1].encode()).hexdigest()
+        with storage.open_db_connection() as connection:
+            connection.execute('UPDATE auth_sessions SET expires=? WHERE token=?',
+                               (storage.time.time() + 60, token))
+
+        request = urllib.request.Request(self.base_url + '/api/auth/session',
+                                         headers={'Cookie': cookie.split(';')[0]})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(json.load(response)['employeeId'], 'test-admin')
+            refreshed_cookie = response.headers['Set-Cookie']
+
+        self.assertIn('Max-Age=2592000', refreshed_cookie)
+        with storage.open_db_connection() as connection:
+            expires = connection.execute('SELECT expires FROM auth_sessions WHERE token=?', (token,)).fetchone()[0]
+        self.assertGreater(expires, storage.time.time() + 29 * 86400)
+
+    def test_login_caps_sessions_and_revokes_oldest_activity_first(self):
+        with storage.open_db_connection() as connection:
+            existing = connection.execute(
+                'SELECT token FROM auth_sessions WHERE employee_id=?', ('test-admin',)).fetchall()
+            for (token,) in existing:
+                connection.execute('DELETE FROM auth_session_details WHERE token=?', (token,))
+                connection.execute('DELETE FROM auth_session_clients WHERE token=?', (token,))
+            connection.execute('DELETE FROM auth_sessions WHERE employee_id=?', ('test-admin',))
+        cookies = [self.login_cookie(True) for _ in range(10)]
+        tokens = [hashlib.sha256(cookie.split(';')[0].split('=', 1)[1].encode()).hexdigest()
+                  for cookie in cookies]
+        now = storage.time.time()
+        with storage.open_db_connection() as connection:
+            for index, token in enumerate(tokens):
+                connection.execute('UPDATE auth_session_details SET last_seen=? WHERE token=?',
+                                   (now - (len(tokens) - index) * 3600, token))
+            public_ids = {row[0]: row[1] for row in connection.execute(
+                'SELECT token, id FROM auth_session_details').fetchall()}
+
+        current = self.login_cookie(True)
+        current_token = hashlib.sha256(current.split(';')[0].split('=', 1)[1].encode()).hexdigest()
+        with storage.open_db_connection() as connection:
+            current_id = connection.execute(
+                'SELECT id FROM auth_session_details WHERE token=?', (current_token,)).fetchone()[0]
+        self.login_cookie(True)
+
+        sessions = self.request_json('GET', '/api/auth/sessions', cookie=current)[1]['sessions']
+        self.assertEqual(len(sessions), storage.MAX_AUTH_SESSIONS_PER_EMPLOYEE)
+        remaining = {session['id'] for session in sessions}
+        self.assertNotIn(public_ids[tokens[0]], remaining)
+        self.assertNotIn(public_ids[tokens[1]], remaining)
+        self.assertIn(public_ids[tokens[2]], remaining)
+        self.assertIn(current_id, remaining)
+        self.__class__.cookie = self.login_cookie(False)
 
     def test_independent_device_sessions_share_data_and_logout_only_one(self):
         first = self.login_cookie(False)
