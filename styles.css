@@ -6023,6 +6023,11 @@ body.light-mode .team-load-done-section button.team-load-done-open:hover {
   max-width: 880px;
 }
 
+.knowledge-generation-start-dialog {
+  width: min(94vw, 560px);
+  max-width: 560px;
+}
+
 .knowledge-run-header {
   margin: 0;
   padding: 1.25rem 1.5rem 0.9rem;

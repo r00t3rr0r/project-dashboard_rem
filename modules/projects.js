@@ -3765,6 +3765,7 @@ function infohubAddBox(title,body){
 
 function infohubAiStatus(aiState,run){
   if(run)return {cls:'unknown',text:'Läuft'};
+  if(aiState.lastStatus==='stopped')return {cls:'warning',text:'Pausiert'};
   if(aiState.lastStatus==='error')return {cls:'error',text:'Fehler'};
   if(aiState.lastStatus==='running')return {cls:'unknown',text:'Unterbrochen'};
   if(aiState.filePath)return {cls:'ok',text:'Bereit'};
@@ -3794,10 +3795,11 @@ function renderInfoHubAiPanel(project,flow,aiState,run){
     +'<div class="infohub-actions">'
     +'<button type="button" class="btn btn-primary" data-action="edit-ai-knowledge" data-id="'+id+'"><span class="material-symbols-rounded" aria-hidden="true">edit_document</span>Wissensdatei bearbeiten</button>'
     +'<button type="button" class="btn btn-secondary" data-action="edit-ai-knowledge" data-mode="buildout" data-id="'+id+'"><span class="material-symbols-rounded" aria-hidden="true">route</span>Wissensaufbau ('+knowledgeBuildoutDoneCount(aiState.buildout)+'/'+KNOWLEDGE_BUILDOUT_STEPS.length+')</button>'
-    +'<button type="button" class="btn btn-secondary" data-action="generate-ai-knowledge" data-id="'+id+'" '+(hasGithubLink&&!run?'':'disabled')+'><span class="material-symbols-rounded" aria-hidden="true">auto_awesome</span>Projektwissen KI erzeugen</button>'
+    +'<button type="button" class="btn btn-secondary" data-action="generate-ai-knowledge" data-id="'+id+'" '+(hasGithubLink&&!run?'':'disabled')+'><span class="material-symbols-rounded" aria-hidden="true">'+(aiState.lastStatus==='stopped'?'play_circle':'auto_awesome')+'</span>'+(aiState.lastStatus==='stopped'?'Projektwissen KI fortsetzen':'Projektwissen KI erzeugen')+'</button>'
     +'<button type="button" class="btn btn-secondary" data-action="generate-ai-tasks" data-id="'+id+'" '+(aiState.filePath?'':'disabled')+'><span class="material-symbols-rounded" aria-hidden="true">task_alt</span>Aufgaben aus KI-Wissen</button>'
     +(isProjectKnowledgeAdmin()?'<button type="button" class="btn btn-secondary ds-open-btn" data-dev-studio-open="'+id+'" '+(hasGithubLink?'':'disabled')+'><span class="material-symbols-rounded" aria-hidden="true">smart_toy</span>KI-Entwicklung</button>':'')
     +'</div>'
+    +(aiState.lastStatus==='stopped'&&!run?'<p class="infohub-hint ai-status-paused" role="status">Die letzte Erzeugung wurde pausiert. Beim Fortsetzen wird der gespeicherte Zwischenstand verwendet, sofern er bereits gesichert wurde.</p>':'')
     +(hasGithubLink?'':'<p class="infohub-hint">Für die KI-Erzeugung bitte zuerst ein GitHub-Repository am Projekt hinterlegen.</p>')
     +(run?'<p class="infohub-hint" id="knowledge-progress-'+id+'" role="status">'+escapeHtml(run.message)+'</p><pre class="infohub-run-preview" id="knowledge-preview-'+id+'">'+escapeHtml(run.preview)+'</pre>':'')
     +(aiState.lastTaskDraftAt?'<p class="infohub-hint">Aufgaben abgeleitet: '+formatDateTime(aiState.lastTaskDraftAt)+' · Anzahl: '+Number(aiState.lastTaskDraftCount||0)+'</p>':'')
@@ -3893,7 +3895,8 @@ function renderInfoHub(project,flow){
       summary:envSummary.keyCount?envSummary.keyCount+' Key(s) erkannt':'Leer'}
   ];
   if(isAdmin)tabs.push({id:'ai',icon:'auto_awesome',label:'KI-Wissen',status:aiStatus,
-    summary:aiState.lastGeneratedAt?'Letzter Lauf: '+formatDateTime(aiState.lastGeneratedAt):(aiState.filePath?'Wissensdatei vorhanden':'Noch nicht erzeugt')});
+    summary:aiState.lastStatus==='stopped'?'Pausierter Lauf – Fortsetzen prüft den gespeicherten Zwischenstand'
+      :(aiState.lastGeneratedAt?'Letzter Lauf: '+formatDateTime(aiState.lastGeneratedAt):(aiState.filePath?'Wissensdatei vorhanden':'Noch nicht erzeugt'))});
   var active=infohubActiveTab(tabs,project.id);
   function panel(tabId,content){return infohubPanelHtml(tabId,active,project.id,'infohub',content);}
 
@@ -10804,6 +10807,35 @@ function fetchKnowledgeTree(github,onProgress){
   });
 }
 
+function openKnowledgeGenerationStartDialog(projectId){
+  var project=window.DataLayer.getProjectById(projectId);
+  if(!project)throw new Error('Projekt nicht gefunden.');
+  var paused=ensureProjectAiKnowledge(project).lastStatus==='stopped';
+  var dialog=document.createElement('dialog');
+  dialog.className='project-knowledge-dialog knowledge-generation-start-dialog';
+  dialog.setAttribute('aria-labelledby','knowledge-start-title-'+projectId);
+  dialog.innerHTML='<header class="update-header knowledge-run-header"><span class="material-symbols-rounded" aria-hidden="true">'
+    +(paused?'pause_circle':'auto_awesome')+'</span><div><h2 id="knowledge-start-title-'+infohubAttr(projectId)+'">'
+    +(paused?'Projektwissen fortsetzen':'Projektwissen KI erzeugen')+'</h2><p>'+escapeHtml(getProjectTitle(project))+'</p></div></header>'
+    +'<div class="knowledge-generation-body"><p class="commit-ai-hint">'
+    +(paused?'Der gespeicherte Zwischenstand wird verwendet, sofern er bereits gesichert wurde. Bei einer verfügbaren Pause werden Dateibaum, Commits und Repository-Dateien nicht erneut geladen; bereits fertige Abschnitte werden übernommen.'
+      :'Die Erzeugung startet erst, wenn Sie sie hier ausdrücklich starten. Sie können den Lauf später pausieren und mit dem gespeicherten Zwischenstand fortsetzen.')
+    +'</p></div><footer class="update-actions knowledge-run-actions">'
+    +'<button type="button" class="btn btn-secondary" data-knowledge-cancel>Abbrechen</button>'
+    +'<button type="button" class="btn btn-primary" data-knowledge-start><span class="material-symbols-rounded" aria-hidden="true">'
+    +(paused?'play_arrow':'play_circle')+'</span>'+(paused?'Fortsetzen':'Erzeugung starten')+'</button></footer>';
+  dialog.addEventListener('close',function(){dialog.remove();});
+  dialog.querySelector('[data-knowledge-cancel]').addEventListener('click',function(){dialog.close();});
+  dialog.querySelector('[data-knowledge-start]').addEventListener('click',function(){
+    dialog.close();
+    Promise.resolve().then(function(){return generateAiKnowledgeForProject(projectId);}).catch(function(error){
+      notify('KI-Aufbereitung fehlgeschlagen: '+(error&&error.message||error),'error');
+    });
+  });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+}
+
 function generateAiKnowledgeForProject(projectId){
   if(!isProjectKnowledgeAdmin())throw new Error('Nur Administratoren duerfen das KI-Projektwissen erstellen.');
   var project=window.DataLayer.getProjectById(projectId);
@@ -11949,9 +11981,7 @@ function handleInfoHubAction(target,action,projectId){
       notify('Nur Administratoren duerfen das KI-Projektwissen erstellen.','error');
       return true;
     }
-    generateAiKnowledgeForProject(projectId).catch(function(err){
-      notify('KI-Aufbereitung fehlgeschlagen: '+err.message,'error');
-    });
+    openKnowledgeGenerationStartDialog(projectId);
     return true;
   }
 

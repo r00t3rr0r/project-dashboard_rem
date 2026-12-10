@@ -111,6 +111,7 @@ function harness(provider, tree) {
      window.testStoreKnowledgeInsights=storeKnowledgeInsights;
      window.testCollectKnowledgeContextSources=collectKnowledgeContextSources;
      window.testHandleInfoHubAction=handleInfoHubAction;
+     window.testInfoHubAiStatus=infohubAiStatus;
      window.testBuildout={parse:parseKnowledgeBuildoutResult,prompt:buildKnowledgeBuildoutPrompt,ensure:ensureKnowledgeBuildout,steps:KNOWLEDGE_BUILDOUT_STEPS,
        catalog:buildKnowledgeBuildoutCatalog,select:selectKnowledgeBuildoutSources,repoFiles:selectRepoKnowledgeFiles,loadRepo:loadRepoKnowledge,merge:mergeKnowledgeSections,join:joinKnowledgeContinuation,codeAnswer:parseKnowledgeCodeAnswer,
        chunks:rawKnowledgeChunks,pending:pendingRawKnowledge,dedupe:dedupeKnowledgeDocument};
@@ -153,6 +154,26 @@ test('Projektwissen meldet den Prozess und entfernt ihn nach Abschluss',async()=
   assert.equal(h.runStatuses[0].preview,'');
   assert.match(h.runStatuses[0].progressLabel,/^Schritt 1\/7/);
   assert.equal(typeof h.runStatuses[0].elapsedSeconds,'number');
+});
+
+test('Projektwissen startet erst nach ausdrücklicher Bestätigung und zeigt pausierten Status',async()=>{
+  const h=harness('ollama',{tree:[],truncated:false});
+  h.project.aiKnowledge={lastStatus:'stopped'};
+  const status=h.window.testInfoHubAiStatus(h.project.aiKnowledge,null);
+  assert.equal(status.cls,'warning');
+  assert.equal(status.text,'Pausiert');
+  h.window.testHandleInfoHubAction({closest:()=>null},'generate-ai-knowledge','p1');
+  const startDialog=h.dialogs[0];
+  assert.match(startDialog.innerHTML,/Projektwissen fortsetzen/);
+  assert.match(startDialog.innerHTML,/Der gespeicherte Zwischenstand wird verwendet/);
+  assert.match(startDialog.innerHTML,/Fortsetzen/);
+  assert.equal(h.requests.length,0);
+  assert.equal(h.saved.length,0);
+
+  startDialog.querySelector('[data-knowledge-start]').listeners.click();
+  for(let i=0;i<100&&!h.saved.length;i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.saved.length,1);
+  assert.equal(h.dialogs.length,2);
 });
 
 test('Live-Status überträgt Schritt, Protokoll und UTF-8-begrenzte Vorschau',async()=>{
