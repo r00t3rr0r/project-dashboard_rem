@@ -2,6 +2,7 @@
   'use strict';
 
   var sessions = [];
+  var sessionsLoaded = false;
   var error = '';
   var controller = null;
   var generation = 0;
@@ -43,24 +44,30 @@
     if (!root) return;
     var summary = root.querySelector('summary');
     var list = root.querySelector('.session-list');
-    var online = sessions.filter(function (session) { return session.online; }).length;
-    var ai = sessions.filter(function (session) { return session.aiActive; }).length;
-    summary.textContent = 'Sitzungen (' + online + ' online / ' + sessions.length + ')';
+    var online = sessions.filter(function (session) { return session.online; });
+    var ai = online.filter(function (session) { return session.aiActive; }).length;
+    summary.textContent = 'Sitzungen (' + online.length + ' online)';
     if (ai) summary.textContent += ' \u00b7 ' + ai + ' KI aktiv';
     list.replaceChildren();
-    sessions.forEach(function (session) {
-      var item = node('li', 'session-item');
+    if (sessionsLoaded && !online.length) {
+      list.appendChild(node('li', 'session-empty', 'Keine Online-Sitzungen'));
+    }
+    online.filter(function (session) { return session.current; })
+      .concat(online.filter(function (session) { return !session.current; }))
+      .forEach(function (session) {
+      var item = node('li', session.current ? 'session-item is-current' : 'session-item');
       var browser = browserLabel(session.userAgent || '');
       if (browser) item.appendChild(node('strong', '', browser));
+      if (session.current) item.appendChild(node('span', 'session-current', 'Aktuelle Sitzung'));
       if (session.ip) item.appendChild(node('span', 'session-ip', session.ip));
-      var label = session.current ? 'Dieses Ger\u00e4t' : 'Anderes Ger\u00e4t';
-      label += session.aiActive ? ' \u00b7 KI aktiv' : session.online ? ' \u00b7 Online' : ' \u00b7 Inaktiv';
-      item.appendChild(node('span', session.aiActive ? 'session-state is-ai' : 'session-state', label));
+      var state = node('span', 'session-state');
+      state.appendChild(node('span', 'session-online', 'Online'));
+      if (session.aiActive) state.appendChild(node('span', 'session-ai', 'KI aktiv'));
+      item.appendChild(state);
       var date = new Date(session.lastSeenAt || NaN);
       if (!isNaN(date.getTime())) {
         var seen = date.toLocaleString('de-DE');
         item.title = 'Zuletzt gesehen: ' + seen;
-        if (!session.online) item.appendChild(node('small', '', 'Zuletzt: ' + seen));
       }
       list.appendChild(item);
     });
@@ -139,6 +146,7 @@
         if (!Array.isArray(payload.sessions)) throw new Error('Ung\u00fcltige Sitzungsdaten');
         if (requestGeneration !== generation) return;
         sessions = payload.sessions;
+        sessionsLoaded = true;
         error = '';
         if (requestSync && !payload.syncRequestId) {
           throw new Error('Synchronisierungsauftrag nicht bestätigt');
@@ -198,6 +206,7 @@
       seenSyncRequests = [];
       syncResult = '';
       sessions = [];
+      sessionsLoaded = false;
       error = '';
       render();
       refresh();

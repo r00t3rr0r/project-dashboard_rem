@@ -57,34 +57,50 @@ const session = {
   lastSeenAt: '2026-12-09T15:00:00Z'
 };
 
-test('Sitzungsanzeige nennt Browser, Gerät, IP, KI und ungespeicherte Daten', async () => {
-  const ui = load(async () => response([session, {...session, id: 'other', current: false, online: false, aiActive: false,
-    userAgent: 'Mozilla/5.0 (iPhone) Version/19.0 Mobile Safari/605.1', lastSeenAt: null}]));
+test('nur Online-Sitzungen erscheinen, die aktuelle Sitzung zuerst und KI zusätzlich zum Online-Status', async () => {
+  const other = {...session, id: 'other', current: false, aiActive: false,
+    userAgent: 'Mozilla/5.0 (iPhone) Version/19.0 Mobile Safari/605.1', lastSeenAt: null};
+  const ui = load(async () => response([other, {...other, id: 'inactive', online: false}, session]));
   ui.init();
   await flush();
-  assert.match(ui.elements.summary.textContent, /1 online \/ 2.*1 KI aktiv/);
-  const [current, other] = ui.elements['.session-list'].children;
+  assert.match(ui.elements.summary.textContent, /2 online.*1 KI aktiv/);
+  assert.equal(ui.elements['.session-list'].children.length, 2);
+  const [current, otherItem] = ui.elements['.session-list'].children;
+  assert.equal(current.className, 'session-item is-current');
   assert.equal(current.children[0].textContent, 'Edge / Windows');
-  assert.equal(current.children[1].textContent, session.ip);
-  assert.match(current.children[2].textContent, /Dieses Gerät.*KI aktiv/);
-  assert.equal(other.children[0].textContent, 'Safari / iOS');
-  assert.match(other.children[2].textContent, /Anderes Gerät.*Inaktiv/);
-  assert.equal(other.children.length, 3);
+  assert.equal(current.children[1].textContent, 'Aktuelle Sitzung');
+  assert.equal(current.children[2].textContent, session.ip);
+  assert.equal(current.children[3].children[0].className, 'session-online');
+  assert.equal(current.children[3].children[0].textContent, 'Online');
+  assert.equal(current.children[3].children[1].textContent, 'KI aktiv');
+  assert.equal(otherItem.className, 'session-item');
+  assert.equal(otherItem.children[0].textContent, 'Safari / iOS');
+  assert.equal(otherItem.children[2].children[0].textContent, 'Online');
+  assert.equal(otherItem.children[2].children.length, 1);
   ui.storage({conflicts: ['pd_projects'], unsavedKeys: ['pd_projects'], remoteReachable: true});
   assert.match(ui.elements['.session-sync'].textContent, /Speicherkonflikt/);
 });
 
 test('fehlende IP-, Browser- und Zeitdaten werden ohne Platzhalter ausgelassen', async () => {
   const ui = load(async () => response([{
-    id: 'legacy-session', current: false, ip: null, online: false, aiActive: false,
+    id: 'legacy-session', current: false, ip: null, online: true, aiActive: false,
     userAgent: '', lastSeenAt: null
   }]));
   ui.init();
   await flush();
   const [item] = ui.elements['.session-list'].children;
   assert.equal(item.children.length, 1);
-  assert.equal(item.children[0].textContent, 'Anderes Gerät · Inaktiv');
+  assert.equal(item.children[0].children[0].textContent, 'Online');
   assert.equal(item.title, undefined);
+});
+
+test('ohne Online-Sitzungen erscheint ein verständlicher Hinweis', async () => {
+  const ui = load(async () => response([{...session, online: false, aiActive: false}]));
+  ui.init();
+  await flush();
+  assert.match(ui.elements.summary.textContent, /0 online/);
+  assert.equal(ui.elements['.session-list'].children.length, 1);
+  assert.equal(ui.elements['.session-list'].children[0].textContent, 'Keine Online-Sitzungen');
 });
 
 test('lokale KI-Meldungen werden dedupliziert und während einer Anfrage zusammengefasst', async () => {

@@ -9589,21 +9589,33 @@ body.dl-resizing .dl-screen, body.dl-resizing .ds-main, body.dl-resizing .ds-sid
 .sidebar-session-status summary { cursor: pointer; font-weight: 600; }
 .sidebar-session-status .session-list {
   list-style: none;
+  display: grid;
+  gap: 0.4rem;
   max-height: 240px;
   overflow-y: auto;
   margin-top: 0.6rem;
 }
 .sidebar-session-status .session-item {
   display: grid;
-  gap: 0.22rem;
-  padding: 0.55rem 0;
-  border-top: 1px solid var(--border-color);
+  justify-items: start;
+  gap: 0.28rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--border-color);
+  border-radius: 0.6rem;
   overflow-wrap: anywhere;
 }
+.sidebar-session-status .session-item.is-current {
+  border-color: color-mix(in srgb, var(--accent-blue) 55%, var(--border-color));
+  background: color-mix(in srgb, var(--accent-blue) 9%, transparent);
+}
 .sidebar-session-status .session-item strong { color: var(--text-primary); }
-.sidebar-session-status .session-ip { font-family: var(--font-mono, monospace); }
-.sidebar-session-status .session-state { color: var(--text-muted); }
-.sidebar-session-status .is-ai { color: var(--accent-purple); }
+.sidebar-session-status .session-current { color: var(--accent-blue); font-weight: 600; }
+.sidebar-session-status .session-ip { font-family: var(--font-mono, monospace); color: var(--text-muted); }
+.sidebar-session-status .session-state { display: flex; flex-wrap: wrap; gap: 0.55rem; }
+.sidebar-session-status .session-online { display: inline-flex; align-items: center; gap: 0.3rem; color: var(--accent-green); font-weight: 600; }
+.sidebar-session-status .session-online::before { content: ''; width: 0.4rem; height: 0.4rem; border-radius: 50%; background: currentColor; }
+.sidebar-session-status .session-ai { color: var(--accent-purple); }
+.sidebar-session-status .session-empty { color: var(--text-muted); }
 .sidebar-session-status .session-sync-row { display: flex; align-items: center; gap: 0.4rem; margin-top: 0.5rem; }
 .sidebar-session-status .session-sync { flex: 1; min-width: 0; color: var(--accent-green); }
 .sidebar-session-status .session-sync-button { flex: none; display: grid; place-items: center; width: 1.8rem; height: 1.8rem; padding: 0; border: 1px solid var(--border-color); border-radius: 0.4rem; color: var(--text-secondary); background: transparent; cursor: pointer; }
