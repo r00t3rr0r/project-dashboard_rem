@@ -1193,7 +1193,7 @@
   }
 
   function restoreServerSession(result) {
-    return syncAuthStateFromServer().then(function () {
+    return bootstrapAuthState().then(syncAuthStateFromServer).then(function () {
       var employee = getEmployees().find(function (item) { return String(item.id) === String(result.employeeId); });
       if (!employee) throw new Error('Profildaten konnten nicht geladen werden.');
       serverSessionVerified = true;

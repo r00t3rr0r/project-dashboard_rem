@@ -67,6 +67,31 @@ test('Angemeldet bleiben verlängert die lokale Sitzung anhand der letzten Aktiv
   assert.equal(window.sessionExpiredForTest(session),true);
 });
 
+test('Server-Sitzungswiederherstellung wartet auf den initialen Datenabruf',async()=>{
+  let resolveReady;
+  const ready=new Promise(resolve=>{resolveReady=resolve;});
+  const events=[];
+  const employee={id:'alice',auth:{login:{enabled:true,passwordHash:'hash'}}};
+  const window={DataLayer:{
+    ready,
+    refreshFromRemote(){events.push('refresh');return Promise.resolve(false);}
+  }};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/auth.js'),'utf8').replace(
+    'window.AuthManager = {',
+    `getEmployees=function(){return [employee];};
+     touchDashboardPresence=function(){};
+     window.restoreServerSessionForTest=restoreServerSession;
+     window.AuthManager = {`
+  );
+  vm.runInNewContext(source,{window,document:{readyState:'loading',addEventListener(){}},console,employee});
+
+  const restoring=window.restoreServerSessionForTest({employeeId:'alice',remember:true});
+  assert.deepEqual(events,[]);
+  resolveReady(true);
+  assert.equal(await restoring,employee);
+  assert.deepEqual(events,['refresh']);
+});
+
 function task(employeeId='alice') {
   return {projectId:'p1',assigneeIds:['alice','bob'],
     githubCommitImport:{commits:[{employeeId}]},subtasks:[{assigneeId:employeeId}]};
