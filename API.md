@@ -20,7 +20,9 @@ Die Liste enthält `id` (öffentliche Kennung, kein Anmeldetoken), `current`, `i
 Sitzungen haben bis zum nächsten Kontakt unbekannte Geräteinformationen; `lastSeenAt` ist dann `null`.
 Browser und Betriebssystem werden aus dem User-Agent abgeleitet und sind kein Identitätsnachweis.
 IP-Adressen stammen vom Verbindungspartner; `X-Forwarded-For` wird nur bei einem lokalen
-Loopback-Reverse-Proxy akzeptiert (rechtester, von nginx angehängter Eintrag).
+Loopback-Reverse-Proxy akzeptiert (rechtester, von nginx angehängter Eintrag). Nicht verifizierbare
+oder lokale Loopback-Adressen werden als `null` ausgegeben und in der Sitzungsanzeige ausgelassen.
+Mehrere Geräte hinter demselben NAT, VPN oder vorgeschalteten Proxy können dieselbe sichtbare IP haben.
 
 Das Frontend aktualisiert alle 15 Sekunden und bei KI-Statuswechseln. Pro Tab werden Heartbeats
 serialisiert und anhand aufsteigender Sequenznummern gegen verspätete Meldungen abgesichert.

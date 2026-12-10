@@ -53,6 +53,20 @@ test('eine nicht dauerhaft gespeicherte Sitzung läuft nicht bereits nach einer 
   assert.equal(window.sessionExpiredForTest(session),true);
 });
 
+test('Angemeldet bleiben verlängert die lokale Sitzung anhand der letzten Aktivität',()=>{
+  const window={};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/auth.js'),'utf8').replace(
+    'window.AuthManager = {',
+    'window.sessionExpiredForTest=isSessionExpired; window.AuthManager = {'
+  );
+  vm.runInNewContext(source,{window,document:{readyState:'loading',addEventListener(){}},console});
+  const session={remember:true,issuedAt:new Date(Date.now()-60*24*60*60*1000).toISOString(),
+    lastSeenAt:new Date(Date.now()-24*60*60*1000).toISOString()};
+  assert.equal(window.sessionExpiredForTest(session),false);
+  session.lastSeenAt=new Date(Date.now()-31*24*60*60*1000).toISOString();
+  assert.equal(window.sessionExpiredForTest(session),true);
+});
+
 function task(employeeId='alice') {
   return {projectId:'p1',assigneeIds:['alice','bob'],
     githubCommitImport:{commits:[{employeeId}]},subtasks:[{assigneeId:employeeId}]};

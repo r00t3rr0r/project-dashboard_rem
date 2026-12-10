@@ -4198,16 +4198,17 @@ class StorageHandler(BaseHTTPRequestHandler):
         return None
 
     def _client_ip(self):
-        address = self.client_address[0]
+        address = ipaddress.ip_address(self.client_address[0])
         # Only the local reverse proxy may supply a client address; nginx appends the actual peer on the right.
-        if ipaddress.ip_address(address).is_loopback:
+        if address.is_loopback:
             forwarded = self.headers.get('X-Forwarded-For', '').split(',')[-1].strip()
-            if forwarded:
-                try:
-                    return str(ipaddress.ip_address(forwarded))
-                except ValueError:
-                    pass
-        return address
+            try:
+                address = ipaddress.ip_address(forwarded)
+            except ValueError:
+                return ''
+            if address.is_loopback or address.is_unspecified:
+                return ''
+        return str(address)
 
     def _touch_auth_session(self, connection, token, now):
         connection.execute('''INSERT INTO auth_session_details VALUES (?, ?, ?, ?, ?, ?)
@@ -4263,8 +4264,15 @@ class StorageHandler(BaseHTTPRequestHandler):
         def iso(stamp):
             return datetime.fromtimestamp(stamp, timezone.utc).isoformat().replace('+00:00', 'Z') if stamp else None
 
+        def display_ip(value):
+            try:
+                address = ipaddress.ip_address(value)
+            except (TypeError, ValueError):
+                return None
+            return None if address.is_loopback or address.is_unspecified else str(address)
+
         self._send_json({'sessions': [{
-            'id': public_id, 'current': token == self._session_token(), 'ip': ip,
+            'id': public_id, 'current': token == self._session_token(), 'ip': display_ip(ip),
             'userAgent': ua, 'createdAt': iso(created), 'lastSeenAt': iso(seen), 'expiresAt': iso(expires),
             'online': now - seen <= SESSION_ONLINE_SECONDS or bool(active.get(token)) or bool(client_ai),
             'aiActive': bool(active.get(token)) or bool(client_ai)

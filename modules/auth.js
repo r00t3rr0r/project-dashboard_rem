@@ -150,7 +150,8 @@
     var issuedAt = Date.parse(String(session && session.issuedAt || ''));
     var lastSeenAt = Date.parse(String(session && session.lastSeenAt || ''));
     if (isNaN(issuedAt) || isNaN(lastSeenAt)) return true;
-    if ((now - issuedAt) > (session.remember ? SESSION_REMEMBER_AGE_MS : SESSION_MAX_AGE_MS)) return true;
+    var expiresFrom = session.remember ? lastSeenAt : issuedAt;
+    if ((now - expiresFrom) > (session.remember ? SESSION_REMEMBER_AGE_MS : SESSION_MAX_AGE_MS)) return true;
     return false;
   }
 
@@ -179,6 +180,7 @@
       }
       return;
     }
+    touchSessionIfNeeded(readSession());
     if ((Date.now() - dashboardPresenceLastTouchedAt) < DASHBOARD_PRESENCE_TOUCH_INTERVAL_MS) return;
     if (!window.DataLayer || typeof window.DataLayer.updateEmployee !== 'function') return;
 

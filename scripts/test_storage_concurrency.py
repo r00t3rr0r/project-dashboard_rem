@@ -1011,7 +1011,33 @@ class StorageConcurrencyTest(unittest.TestCase):
         handler.client_address = ('::1', 1234)
         self.assertEqual(handler._client_ip(), '203.0.113.7')
         handler.headers = {'X-Forwarded-For': 'invalid'}
-        self.assertEqual(handler._client_ip(), '::1')
+        self.assertEqual(handler._client_ip(), '')
+        handler.headers = {}
+        self.assertEqual(handler._client_ip(), '')
+
+    def test_session_ip_refreshes_after_a_network_change(self):
+        cookie = self.login_cookie(False)
+        token = hashlib.sha256(cookie.split(';')[0].split('=', 1)[1].encode()).hexdigest()
+        with storage.open_db_connection() as connection:
+            connection.execute('UPDATE auth_session_details SET ip=?, last_seen=? WHERE token=?',
+                               ('198.51.100.9', storage.time.time() - 60, token))
+
+        self.request_json('GET', '/api/auth/session', cookie=cookie,
+                          headers={'X-Forwarded-For': '203.0.113.7'})
+        sessions = self.request_json('GET', '/api/auth/sessions', cookie=cookie)[1]['sessions']
+        current = next(session for session in sessions if session['current'])
+        self.assertEqual(current['ip'], '203.0.113.7')
+
+        legacy_cookie = self.login_cookie(False)
+        legacy_token = hashlib.sha256(legacy_cookie.split(';')[0].split('=', 1)[1].encode()).hexdigest()
+        with storage.open_db_connection() as connection:
+            connection.execute('UPDATE auth_session_details SET ip=? WHERE token=?',
+                               ('127.0.0.1', legacy_token))
+            legacy_id = connection.execute(
+                'SELECT id FROM auth_session_details WHERE token=?', (legacy_token,)).fetchone()[0]
+        sessions = self.request_json('GET', '/api/auth/sessions', cookie=cookie)[1]['sessions']
+        legacy = next(session for session in sessions if session['id'] == legacy_id)
+        self.assertIsNone(legacy['ip'])
 
     def test_browser_ai_presence_is_ordered_tab_scoped_and_expires(self):
         cookie = self.login_cookie(False)

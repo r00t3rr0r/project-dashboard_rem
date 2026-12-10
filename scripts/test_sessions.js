@@ -66,9 +66,22 @@ test('Sitzungsanzeige nennt Browser, Gerät, IP, KI und ungespeicherte Daten', a
   assert.match(current.children[2].textContent, /Dieses Gerät.*KI aktiv/);
   assert.equal(other.children[0].textContent, 'Safari / iOS');
   assert.match(other.children[2].textContent, /Anderes Gerät.*Inaktiv/);
-  assert.match(other.children[3].textContent, /unbekannt/);
+  assert.equal(other.children.length, 3);
   ui.storage({conflicts: ['pd_projects'], unsavedKeys: ['pd_projects'], remoteReachable: true});
   assert.match(ui.elements['.session-sync'].textContent, /Speicherkonflikt/);
+});
+
+test('fehlende IP-, Browser- und Zeitdaten werden ohne Platzhalter ausgelassen', async () => {
+  const ui = load(async () => response([{
+    id: 'legacy-session', current: false, ip: null, online: false, aiActive: false,
+    userAgent: '', lastSeenAt: null
+  }]));
+  ui.init();
+  await flush();
+  const [item] = ui.elements['.session-list'].children;
+  assert.equal(item.children.length, 1);
+  assert.equal(item.children[0].textContent, 'Anderes Gerät · Inaktiv');
+  assert.equal(item.title, undefined);
 });
 
 test('lokale KI-Meldungen werden dedupliziert und während einer Anfrage zusammengefasst', async () => {

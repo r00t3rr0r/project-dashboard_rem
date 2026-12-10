@@ -22,7 +22,7 @@
       : /Windows/.test(ua) ? 'Windows'
       : /Macintosh|Mac OS X/.test(ua) ? 'macOS'
       : /Linux/.test(ua) ? 'Linux' : '';
-    return browser + (system ? ' / ' + system : '');
+    return browser === 'Browser unbekannt' ? '' : browser + (system ? ' / ' + system : '');
   }
 
   function node(tag, className, text) {
@@ -44,15 +44,18 @@
     list.replaceChildren();
     sessions.forEach(function (session) {
       var item = node('li', 'session-item');
-      item.appendChild(node('strong', '', browserLabel(session.userAgent || '')));
-      item.appendChild(node('span', 'session-ip', session.ip || 'IP unbekannt'));
+      var browser = browserLabel(session.userAgent || '');
+      if (browser) item.appendChild(node('strong', '', browser));
+      if (session.ip) item.appendChild(node('span', 'session-ip', session.ip));
       var label = session.current ? 'Dieses Ger\u00e4t' : 'Anderes Ger\u00e4t';
       label += session.aiActive ? ' \u00b7 KI aktiv' : session.online ? ' \u00b7 Online' : ' \u00b7 Inaktiv';
       item.appendChild(node('span', session.aiActive ? 'session-state is-ai' : 'session-state', label));
       var date = new Date(session.lastSeenAt || NaN);
-      var seen = !isNaN(date.getTime()) ? date.toLocaleString('de-DE') : 'unbekannt';
-      item.title = 'Zuletzt gesehen: ' + seen;
-      if (!session.online) item.appendChild(node('small', '', 'Zuletzt: ' + seen));
+      if (!isNaN(date.getTime())) {
+        var seen = date.toLocaleString('de-DE');
+        item.title = 'Zuletzt gesehen: ' + seen;
+        if (!session.online) item.appendChild(node('small', '', 'Zuletzt: ' + seen));
+      }
       list.appendChild(item);
     });
     var message = root.querySelector('.session-error');
