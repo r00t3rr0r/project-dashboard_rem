@@ -8467,12 +8467,18 @@ body.light-mode .resolution-dialog::backdrop {
   .dashboard-knowledge-process-head h4 { color: var(--text-secondary); font-size: .7rem; }
   .dashboard-knowledge-process-head h4 .material-symbols-rounded { font-size: .85rem; }
   .dashboard-knowledge-process-head .ai-health-pill { padding: .1rem .35rem; font-size: .63rem; }
-  .dashboard-knowledge-steps { grid-template-columns: repeat(auto-fit, minmax(min(100%, 7.5rem), 1fr)); gap: .25rem; }
-  .dashboard-knowledge-steps .kw-phase { align-items: center; gap: .35rem; padding: .22rem .35rem; border-radius: .35rem; }
+  .dashboard-knowledge-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 5rem), 1fr)); gap: .2rem; }
+  .dashboard-knowledge-steps .kw-phase { grid-template-columns: minmax(0, 1fr); justify-items: center; align-content: start; gap: .15rem; min-width: 0; padding: .2rem; border-radius: .35rem; text-align: center; }
+  .dashboard-knowledge-steps .kw-phase:is(:is(.is-active, .is-error):has(.kw-phase-body small, .kw-phase-body > .kw-phase-log), :has(.kw-phase-log-details[open])) { grid-column: 1 / -1; grid-template-columns: .85rem minmax(0, 1fr); justify-items: stretch; column-gap: .3rem; text-align: left; }
   .dashboard-knowledge-steps .kw-phase-icon { font-size: .85rem; }
-  .dashboard-knowledge-steps .kw-phase-body strong { gap: .25rem; font-size: .68rem; overflow-wrap: anywhere; }
+  .dashboard-knowledge-steps .kw-phase-body { width: 100%; }
+  .dashboard-knowledge-steps .kw-phase-body strong { justify-content: center; gap: .25rem; font-size: .68rem; overflow-wrap: anywhere; }
+  .dashboard-knowledge-steps .kw-phase:is(:is(.is-active, .is-error):has(.kw-phase-body small, .kw-phase-body > .kw-phase-log), :has(.kw-phase-log-details[open])) .kw-phase-body strong { justify-content: flex-start; }
   .dashboard-knowledge-steps .kw-phase-body strong .material-symbols-rounded { font-size: .8rem; }
   .dashboard-knowledge-steps .kw-phase-body small, .dashboard-knowledge-steps .kw-phase-time { font-size: .64rem; }
+  .dashboard-knowledge-steps .kw-phase-time { margin-top: 0; white-space: normal; overflow-wrap: anywhere; }
+  .dashboard-knowledge-steps .kw-phase:is(:is(.is-active, .is-error):has(.kw-phase-body small, .kw-phase-body > .kw-phase-log), :has(.kw-phase-log-details[open])) .kw-phase-time { grid-column: 2; }
+  .dashboard-knowledge-steps .kw-phase-time:empty { display: none; }
   .dashboard-knowledge-steps .kw-phase-log li, .dashboard-knowledge-steps .kw-phase-log-details summary { font-size: .64rem; }
   .dashboard-knowledge-steps .kw-phase-hint .material-symbols-rounded { font-size: .8rem; }
   .dashboard-knowledge-run-meta { font-size: .68rem; color: var(--text-secondary); }
