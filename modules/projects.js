@@ -2860,10 +2860,14 @@ function setGitHubApiToken(token){
   } catch(_err){}
 }
 
-function fetchGitHubWithTokenFallback(request,token){
-  var candidates=[token,getCurrentUserGitHubToken(),getCentralGitHubToken(),''].filter(function(value,index,all){
+function githubTokenCandidates(token){
+  return [token,getCurrentUserGitHubToken(),getCentralGitHubToken(),''].filter(function(value,index,all){
     return all.indexOf(value)===index;
   });
+}
+
+function fetchGitHubWithTokenFallback(request,token){
+  var candidates=githubTokenCandidates(token);
   function attempt(index){
     return request(candidates[index]).catch(function(error){
       if(error.authRequired)throw error;
@@ -2872,6 +2876,23 @@ function fetchGitHubWithTokenFallback(request,token){
         error.message+=' Bitte den GitHub-Token im Mitarbeiterprofil oder den zentralen Token in der Repository-Verwaltung erneuern.';
       }
       throw error;
+    });
+  }
+  return attempt(0);
+}
+
+function fetchRepoCodeSearch(body,signal){
+  var tokens=githubTokenCandidates(getGitHubApiToken());
+  function attempt(position){
+    var headers={'Content-Type':'application/json'};
+    if(tokens[position])headers['X-GitHub-Token']=tokens[position];
+    return fetch('/api/github/repo-search',{method:'POST',credentials:'same-origin',headers:headers,signal:signal,body:body}).then(function(response){
+      return response.json().catch(function(){return {};}).then(function(result){
+        if(response.status===403&&!result.authRequired&&position<tokens.length-1)return attempt(position+1);
+        if(!response.ok)throw new Error((result.error||'HTTP '+response.status)
+          +(response.status===403&&!result.authRequired?' Bitte Repository-Link und GitHub-Token einschließlich Repository-Berechtigungen prüfen.':''));
+        return result;
+      });
     });
   }
   return attempt(0);
@@ -8984,23 +9005,9 @@ function openProjectKnowledgeEditor(projectId,options){
         terms=parseKnowledgeCodeSearchTerms(raw,question.question+' '+(question.reason||''));
         if(!terms.length)throw new Error('Aus der Frage ließen sich keine Suchbegriffe ableiten.');
         mark('running','Repository-Kopie wird geprüft und durchsucht: '+terms.join(', ')+' …');
-        var tokens=[getGitHubApiToken(),getCentralGitHubToken(),''].filter(function(token,position,all){return all.indexOf(token)===position;});
         var body=JSON.stringify({owner:repo.owner,repo:repo.repo,branch:(state.buildoutRepo&&state.buildoutRepo.branch)||github.defaultBranch||'',
           terms:terms,maxBytes:Math.max(1500,Math.min(30000,budget-2000))});
-        // A rejected token falls back to the central token and finally to anonymous access for public repositories.
-        function attempt(position){
-          var headers={'Content-Type':'application/json'};
-          if(tokens[position])headers['X-GitHub-Token']=tokens[position];
-          return fetch('/api/github/repo-search',{method:'POST',credentials:'same-origin',headers:headers,signal:signal,body:body}).then(function(response){
-            return response.json().catch(function(){return {};}).then(function(result){
-              if(response.status===403&&position<tokens.length-1)return attempt(position+1);
-              if(!response.ok)throw new Error((result.error||'HTTP '+response.status)
-                +(response.status===403?' Bitte den GitHub-Token im Mitarbeiterprofil oder den zentralen Token in der Repository-Verwaltung erneuern.':''));
-              return result;
-            });
-          });
-        }
-        return attempt(0);
+        return fetchRepoCodeSearch(body,signal);
       }).then(function(result){
         if(signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});
         var snippets=Array.isArray(result.snippets)?result.snippets:[];

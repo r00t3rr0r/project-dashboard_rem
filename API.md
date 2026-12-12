@@ -397,6 +397,9 @@ Durchsucht eine serverseitige Kopie des Repositorys (`repo_search.py`). Body:
   `git ls-remote` mit dem Token aus `X-GitHub-Token` den Zugriff und den aktuellen Stand; nur wenn sich der
   Remote-Stand geändert hat, wird nachgeladen. Der Token wird nur als HTTP-Header des jeweiligen Git-Aufrufs
   übergeben und nie gespeichert.
+- Bei einem Zugriffsfehler versucht die Oberfläche verschiedene Tokenquellen in dieser Reihenfolge:
+  aktueller Formular-/Sitzungstoken, Token des angemeldeten Mitarbeiters, zentraler Token und anonymer Zugriff.
+  Gleiche Token werden nur einmal versucht.
 - Gesucht wird mit `git grep` (Groß-/Kleinschreibung egal, nur Textdateien). Dateien werden nach der Anzahl
   verschiedener Treffer in Inhalt und Pfad gewichtet; Abhängigkeits-, Build-, Binär- und Secret-Dateien
   (`.env`, Schlüssel, Lockfiles, `node_modules` …) werden übersprungen, `.env.example` u. ä. bleiben erlaubt.

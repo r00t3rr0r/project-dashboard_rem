@@ -51,7 +51,7 @@ function makeHarness(options) {
   let source = fs.readFileSync(path.join(__dirname, '../modules/projects.js'), 'utf8');
   source = source.replace(
     'getGitHubApiToken:getGitHubApiToken,',
-    'getGitHubApiToken:getGitHubApiToken,\n  fetchRepoMeta:fetchRepoMeta,\n  fetchGitHubJson:fetchGitHubJson,\n  fetchCommits:fetchCommits,'
+    'getGitHubApiToken:getGitHubApiToken,\n  fetchRepoCodeSearch:fetchRepoCodeSearch,\n  fetchRepoMeta:fetchRepoMeta,\n  fetchGitHubJson:fetchGitHubJson,\n  fetchCommits:fetchCommits,'
   );
   vm.runInNewContext(source, sandbox);
 
@@ -59,6 +59,65 @@ function makeHarness(options) {
 }
 
 const CENTRAL_KEY = 'pd_github_central_token_v1';
+
+test('code search tries the current employee token after a stale session token', async () => {
+  const harness = makeHarness({
+    currentUser: {github: {privateAccessToken: 'employee-token'}},
+    fetch: async (_url, options) => options.headers['X-GitHub-Token'] === 'employee-token'
+      ? {ok: true, json: async () => ({snippets: []})}
+      : {ok: false, status: 403, json: async () => ({error: 'Kein Zugriff'})}
+  });
+  harness.sessionStore.set('projektDashboard.githubApiToken', 'old-session-token');
+  harness.stored.set(CENTRAL_KEY, 'central-token');
+
+  await harness.api.fetchRepoCodeSearch('{}');
+  assert.deepEqual(harness.requests.map(request => request.options.headers['X-GitHub-Token']),
+    ['old-session-token', 'employee-token']);
+});
+
+test('code search deduplicates tokens, falls back to anonymous and stops on other errors', async () => {
+  let status = 403;
+  const harness = makeHarness({
+    currentUser: {github: {privateAccessToken: 'same-token'}},
+    fetch: async (_url, options) => !options.headers['X-GitHub-Token'] && status === 403
+      ? {ok: true, json: async () => ({snippets: []})}
+      : {ok: false, status, json: async () => ({error: 'Fehler'})}
+  });
+  harness.stored.set(CENTRAL_KEY, 'same-token');
+
+  await harness.api.fetchRepoCodeSearch('{}');
+  assert.deepEqual(harness.requests.map(request => request.options.headers['X-GitHub-Token']),
+    ['same-token', undefined]);
+
+  status = 401;
+  harness.requests.length = 0;
+  await assert.rejects(harness.api.fetchRepoCodeSearch('{}'), /Fehler/);
+  assert.equal(harness.requests.length, 1);
+});
+
+test('code search reaches the central token and does not retry an expired dashboard session', async () => {
+  let sessionExpired = false;
+  const harness = makeHarness({
+    currentUser: {github: {privateAccessToken: 'employee-token'}},
+    fetch: async (_url, options) => {
+      if (sessionExpired) return {ok: false, status: 403, json: async () =>
+        ({error: 'Anmeldung erforderlich', authRequired: true})};
+      return options.headers['X-GitHub-Token'] === 'central-token'
+        ? {ok: true, json: async () => ({snippets: []})}
+        : {ok: false, status: 403, json: async () => ({error: 'Kein Zugriff'})};
+    }
+  });
+  harness.sessionStore.set('projektDashboard.githubApiToken', 'old-session-token');
+  harness.stored.set(CENTRAL_KEY, 'central-token');
+
+  await harness.api.fetchRepoCodeSearch('{}');
+  assert.deepEqual(harness.requests.map(request => request.options.headers['X-GitHub-Token']),
+    ['old-session-token', 'employee-token', 'central-token']);
+  sessionExpired = true;
+  harness.requests.length = 0;
+  await assert.rejects(harness.api.fetchRepoCodeSearch('{}'), /Anmeldung erforderlich/);
+  assert.equal(harness.requests.length, 1);
+});
 
 test('central token is used as fallback when no other token source exists', () => {
   const harness = makeHarness();
