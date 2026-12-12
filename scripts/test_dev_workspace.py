@@ -47,6 +47,13 @@ class DevWorkspaceTest(unittest.TestCase):
         return dev_workspace.prepare(self.root, session, 'p1', 'acme', 'app', '', work_branch, '',
                                      remote_base=self.remote_base)
 
+    def test_remote_head_access_error_preserves_status(self):
+        error = dev_workspace.repo_search.RepoSearchError('Repository nicht gefunden oder kein Zugriff', status=403)
+        with mock.patch.object(dev_workspace.repo_search, '_remote_head', side_effect=error):
+            with self.assertRaises(DevError) as raised:
+                self.prepare()
+        self.assertEqual(raised.exception.status, 403)
+
     def test_full_cycle_applies_edits_commits_and_pushes_only_to_the_work_branch(self):
         prepared = self.prepare()
         self.assertEqual((prepared['action'], prepared['baseBranch'], prepared['currentBranch']), ('cloned', 'main', 'main'))

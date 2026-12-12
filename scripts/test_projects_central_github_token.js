@@ -213,6 +213,40 @@ test('direct API reads also fall back from an expired employee token to the cent
     ['token expired-token', 'token central-token']);
 });
 
+test('repository reads retry a token without repository access but preserve rate limit errors', async () => {
+  let limited = false;
+  const harness = makeHarness({
+    currentUser: {github: {privateAccessToken: 'employee-token'}},
+    fetch: async (_url, options) => {
+      if (limited) return {ok:false,status:403,json:async()=>({message:'API rate limit exceeded'})};
+      return options.headers.Authorization === 'token central-token'
+        ? {ok:true,json:async()=>({sha:'abc'})}
+        : {ok:false,status:404,json:async()=>({message:'Not Found'})};
+    }
+  });
+  harness.stored.set(CENTRAL_KEY, 'central-token');
+  assert.equal((await harness.api.fetchGitHubJson('https://api.github.com/repos/acme/app/git/trees/main')).sha, 'abc');
+  assert.deepEqual(harness.requests.map(request => request.options.headers.Authorization),
+    ['token employee-token', 'token central-token']);
+  limited = true;
+  harness.requests.length = 0;
+  await assert.rejects(harness.api.fetchGitHubJson('https://api.github.com/repos/acme/app/git/trees/main'), /Rate Limit/);
+  assert.equal(harness.requests.length, 1);
+});
+
+test('backend repository 404 retries credentials instead of changing backend or going directly to GitHub', async () => {
+  const harness = makeHarness({
+    currentUser: {github: {privateAccessToken: 'employee-token'}},
+    fetch: async (_url, options) => options.headers['X-GitHub-Token'] === 'employee-token'
+      ? {ok:true,json:async()=>({default_branch:'main'})}
+      : {ok:false,status:404,json:async()=>({status:404,error:'Repository nicht gefunden oder kein Zugriff'})}
+  });
+  harness.sessionStore.set('projektDashboard.githubApiToken','old-token');
+  assert.equal((await harness.api.fetchRepoMeta('acme','private')).default_branch,'main');
+  assert.deepEqual(harness.requests.map(request=>request.options.headers['X-GitHub-Token']),['old-token','employee-token']);
+  assert.ok(harness.requests.every(request=>request.url.includes('/api/github/repo?')));
+});
+
 test('commit reads fall back to the central token but never bypass dashboard session expiry', async () => {
   let sessionExpired = false;
   const harness = makeHarness({

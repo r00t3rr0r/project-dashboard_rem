@@ -1244,7 +1244,8 @@ function fetchJsonWithFallback(path,options){
           var err=new Error(body&&(body.error||body.message)||'HTTP '+res.status+' an '+endpoint);
           err.status=res.status;
           err.authRequired=!!(body&&body.authRequired);
-          if(isFallbackableStatus(res.status))return tryBase(index+1,err);
+          err.githubResponse=/^\/api\/github\//.test(path)&&!!(body&&body.status===res.status);
+          if(!err.authRequired&&isFallbackableStatus(res.status)&&!err.githubResponse)return tryBase(index+1,err);
           throw err;
         }
         return {body:body,endpoint:endpoint};
@@ -2866,13 +2867,22 @@ function githubTokenCandidates(token){
   });
 }
 
+function isGitHubTokenAccessError(error){
+  var message=String(error&&error.message||'').toLowerCase();
+  return !!error&&!error.authRequired&&(error.status===401
+    ||(error.status===403&&!/rate.?limit|secondary limit|abuse/.test(message))
+    ||(error.status===404&&(/repository nicht gefunden/.test(message)||message.trim()==='not found')));
+}
+
 function fetchGitHubWithTokenFallback(request,token){
   var candidates=githubTokenCandidates(token);
   function attempt(index){
     return request(candidates[index]).catch(function(error){
       if(error.authRequired)throw error;
-      if(error.status===401){
+      if(isGitHubTokenAccessError(error)){
         if(candidates[index]&&index+1<candidates.length)return attempt(index+1);
+      }
+      if(error.status===401){
         error.message+=' Bitte den GitHub-Token im Mitarbeiterprofil oder den zentralen Token in der Repository-Verwaltung erneuern.';
       }
       throw error;
@@ -2936,7 +2946,7 @@ function fetchRepoMeta(owner,repo){
   return fetchGitHubViaBackend(backendPath,token).then(function(body){
     return body||{};
   }).catch(function(error){
-    if(error.authRequired||error.status===401)throw error;
+    if(error.authRequired||error.status===401||(error.githubResponse&&[403,404].indexOf(error.status)!==-1))throw error;
     return fetchGitHubJson('https://api.github.com/repos/'+owner+'/'+repo);
   });
 }
@@ -2972,7 +2982,7 @@ function fetchCommits(owner,repo,limit){
     var backendPath='/api/github/commits?owner='+encodeURIComponent(owner)+'&repo='+encodeURIComponent(repo)+'&per_page='+perPage+'&page='+currentPage;
 
     return fetchGitHubViaBackend(backendPath,token).catch(function(error){
-      if(error.authRequired||error.status===401)throw error;
+      if(error.authRequired||error.status===401||(error.githubResponse&&[403,404].indexOf(error.status)!==-1))throw error;
       return fetchGitHubJson('https://api.github.com/repos/'+owner+'/'+repo+'/commits?per_page='+perPage+'&page='+currentPage);
     }).then(function(items){
       var mapped=mapCommitItems(items);
@@ -12468,6 +12478,8 @@ window[NAMESPACE]={
   syncAllRepositories:syncAllProjectRepositories,
   getCentralGitHubToken:getCentralGitHubToken,
   getGitHubApiToken:getGitHubApiToken,
+  getGitHubTokenCandidates:function(){return githubTokenCandidates(getGitHubApiToken());},
+  fetchGitHubViaBackend:fetchGitHubViaBackend,
   upsertKnowledgeDocument:upsertKnowledgeDocument,
   saveKnowledgeDocuments:saveKnowledgeDocuments,
   setCentralGitHubToken:setCentralGitHubToken,

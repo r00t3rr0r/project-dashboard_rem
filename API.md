@@ -418,6 +418,9 @@ Antwortfeld eingetragen. Abgelehnte Tokens fallen auf den zentralen Token und zu
 Alle Endpunkte erfordern eine Admin-Sitzung. Git-Aufrufe erhalten den Token aus `X-GitHub-Token` nur als
 HTTP-Header des jeweiligen Befehls; er wird nie gespeichert. Jede Sitzung (`sessionId`, 8–80 Zeichen
 `[A-Za-z0-9_-]`) hat eine eigene Arbeitskopie unter `data/dev-workspaces/<sessionId>`.
+Bei einem Git-Zugriffsfehler beim Klonen versucht die Oberfläche die verfügbaren Tokenquellen. Ein beim Klonen
+erfolgreicher Token wird für diese Sitzung und diesen angemeldeten Mitarbeiter im Browser-Arbeitsspeicher weiterverwendet.
+Pushes und Pull Requests werden bei Fehlern nicht automatisch mit einer anderen Identität wiederholt.
 
 | Methode & Pfad | Body / Query | Zweck |
 |---|---|---|

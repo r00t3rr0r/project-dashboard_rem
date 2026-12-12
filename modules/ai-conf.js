@@ -312,9 +312,10 @@ function createGitHubReader(project){
   if(!github.owner||!github.repo)throw new Error('Bitte das Projekt zuerst mit einem GitHub-Repository verknuepfen.');
   var candidates=getGitHubTokenCandidates();
   var tokenIndex=0;
-  function request(path,params){
+  function request(path,params,position){
+    if(position===undefined)position=tokenIndex;
     var query=new URLSearchParams(Object.assign({owner:github.owner,repo:github.repo},params));
-    var token=candidates[tokenIndex];
+    var token=candidates[position];
     var headers={'Accept':'application/json'};
     if(token)headers['X-GitHub-Token']=token;
     return fetch(path+'?'+query.toString(),{headers:headers}).then(function(response){
@@ -322,17 +323,18 @@ function createGitHubReader(project){
         if(!response.ok){
           if(body&&body.authRequired)throw new Error('Anmeldung erforderlich. Bitte am Dashboard neu anmelden.');
           if(response.status===409&&path==='/api/github/branches'&&params.page==='1'&&/git repository is empty/i.test(String(body&&(body.error||body.message)||'')))return [];
-          // Ungueltiger GitHub-Token: naechste Token-Quelle versuchen (zentraler Token, danach ohne Token)
-          if(response.status===401&&token&&tokenIndex<candidates.length-1){
-            tokenIndex+=1;
-            return null;
+          var message=String(body&&(body.error||body.message)||'');
+          var accessError=response.status===401
+            ||(response.status===403&&!/rate.?limit|secondary limit|abuse/i.test(message))
+            ||(response.status===404&&(/repository nicht gefunden/i.test(message)||message.trim().toLowerCase()==='not found'));
+          if(accessError&&token&&position<candidates.length-1){
+            return request(path,params,position+1);
           }
           throw new Error('GitHub-Abruf fehlgeschlagen ('+response.status+'). '+String(body&&(body.error||body.message)||'')+(response.status===404||response.status===401||response.status===403?' Repository und GitHub-Token (Mitarbeiterprofil oder zentraler Token in der Repository-Verwaltung) pruefen.':''));
         }
+        tokenIndex=position;
         return body;
       });
-    }).then(function(body){
-      return body===null?request(path,params):body;
     });
   }
   return request;

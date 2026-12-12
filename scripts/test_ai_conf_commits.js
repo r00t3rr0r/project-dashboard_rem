@@ -60,6 +60,33 @@ async function translateSelection(harness){
 }
 
 const since = '2026-11-16T12:00:00.000Z', until = '2026-11-17T12:00:00.000Z';
+test('commit assistant retries a token that cannot access the private repository',async()=>{
+  const h=makeHarness();
+  h.window.DataLayer.getStoredValue=()=> 'central-token';
+  h.sandbox.fetch=async(url,options)=>{
+    h.requests.push(options.headers['X-GitHub-Token']);
+    return options.headers['X-GitHub-Token']==='central-token'
+      ?{ok:true,json:async()=>url.startsWith('/api/github/branches')?[{name:'main'}]:[]}
+      :{ok:false,status:404,json:async()=>({error:'Repository nicht gefunden oder kein Zugriff (privat ohne gueltigen Token).'})};
+  };
+  await h.api.fetchRecentCommits(h.project,'',until);
+  assert.deepEqual(h.requests,['test-token','central-token','central-token']);
+});
+
+test('parallel commit file reads do not skip a token after concurrent access failures',async()=>{
+  const h=makeHarness();
+  h.window.DataLayer.getStoredValue=()=> 'central-token';
+  h.sandbox.fetch=async(_url,options)=>{
+    h.requests.push(options.headers['X-GitHub-Token']);
+    return options.headers['X-GitHub-Token']==='central-token'
+      ?{ok:true,json:async()=>({files:[]})}
+      :{ok:false,status:401,json:async()=>({error:'Bad credentials'})};
+  };
+  const result=await h.api.fetchCommitFootprints(h.project,[{sha:'a'.repeat(40)},{sha:'b'.repeat(40)}]);
+  assert.equal(Object.keys(result).length,2);
+  assert.deepEqual(h.requests,['test-token','test-token','central-token','central-token']);
+});
+
 function translatedSuggestion(commit){
   return {note:commit.sha,titleDe:'Anmeldung verbessert',titleEn:'Improved login',descriptionDe:'Anmeldung verbessert',descriptionEn:'Improved login'};
 }

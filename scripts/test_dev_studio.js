@@ -27,10 +27,60 @@ function load(overrides={}){
   const sandbox={window,console,setTimeout:(fn)=>{fn();return 1;},clearTimeout(){},AbortController,TextDecoder,fetch:overrides.fetch};
   // Only the script's own src is read at load time; without document afterwards the module skips rendering.
   if(overrides.scriptSrc)sandbox.document={currentScript:{src:overrides.scriptSrc},addEventListener(){}};
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../modules/dev-studio.js'),'utf8'),sandbox);
+  const source=fs.readFileSync(path.join(__dirname,'../modules/dev-studio.js'),'utf8')
+    .replace('_test:{saveSession:saveSession,','_test:{prepareWorkspace:prepareWorkspace,loadBranches:loadBranches,api:api,saveSession:saveSession,');
+  vm.runInNewContext(source,sandbox);
   delete sandbox.document;
   return {api:window.DevStudio._test,window,sandbox};
 }
+
+test('workspace retries rejected credentials and uses the successful token for the same user',async()=>{
+  const calls=[];
+  let userId='u1';
+  const {api}=load({
+    ProjectsModule:{getGitHubApiToken:()=> 'old-token',getGitHubTokenCandidates:()=>['old-token','user-token','']},
+    AuthManager:{getMode:()=> 'admin',getCurrentUser:()=>({id:userId})},
+    fetch:async(url,init)=>{
+      calls.push({url,token:init.headers['X-GitHub-Token']});
+      if(url==='/api/dev/workspace'&&init.headers['X-GitHub-Token']!=='user-token')
+        return {ok:false,status:403,json:async()=>({error:'Repository nicht gefunden oder kein Zugriff'})};
+      return {ok:true,status:200,json:async()=>({action:'cloned',baseBranch:'main',currentBranch:'main',head:'abc',files:[],totalFiles:0})};
+    }
+  });
+  const session=api.createSession({id:'p1',github:{owner:'acme',repo:'shop'}});
+  await api.prepareWorkspace(session);
+  await api.api('POST','/api/dev/push',{sessionId:session.id});
+  assert.deepEqual(calls.map(call=>call.token),['old-token','user-token','user-token']);
+  userId='u2';
+  await api.api('POST','/api/dev/push',{sessionId:session.id});
+  assert.equal(calls.at(-1).token,'old-token');
+});
+
+test('workspace never retries dashboard authorization or unrelated failures',async()=>{
+  const calls=[];
+  const {api}=load({
+    ProjectsModule:{getGitHubApiToken:()=> 'old-token',getGitHubTokenCandidates:()=>['old-token','user-token']},
+    fetch:async(_url,init)=>{
+      calls.push(init.headers['X-GitHub-Token']);
+      return {ok:false,status:403,json:async()=>({error:'Anmeldung erforderlich',authRequired:true})};
+    }
+  });
+  const session=api.createSession({id:'p1',github:{owner:'acme',repo:'shop'}});
+  await assert.rejects(api.prepareWorkspace(session),/Anmeldung erforderlich/);
+  assert.deepEqual(calls,['old-token']);
+});
+
+test('branch loading uses shared GitHub fallback and reports failures',async()=>{
+  const errors=[];
+  const {api}=load({
+    ProjectsModule:{getGitHubApiToken:()=> 'old-token',fetchGitHubViaBackend:async()=>{throw new Error('Zugriff verweigert');}},
+    QuickTaskModule:{showToast:(message)=>errors.push(message)}
+  });
+  const session=api.createSession({id:'p1',github:{owner:'acme',repo:'shop'}});
+  await api.loadBranches(session);
+  assert.match(errors[0],/Zugriff verweigert/);
+  assert.equal(api.ui.branches.p1,undefined);
+});
 
 test('parses SEARCH/REPLACE, new-file and delete blocks with decorated headers',()=>{
   const {api}=load();

@@ -185,9 +185,15 @@ function githubOf(project){
   if(!owner||!repo)return null;
   return {owner:owner,repo:repo,url:gh.url||('https://github.com/'+owner+'/'+repo),defaultBranch:String(gh.defaultBranch||gh.branch||'').trim()};
 }
-function githubToken(){
+var workspaceTokens=Object.create(null);
+function githubToken(sessionId){
   var projects=window.ProjectsModule;
-  try{return projects&&typeof projects.getGitHubApiToken==='function'?String(projects.getGitHubApiToken()||'').trim():'';}catch(_err){return '';}
+  try{
+    var saved=sessionId&&workspaceTokens[sessionId],user=currentUser();
+    if(saved&&user&&String(user.id||'')===saved.employeeId&&projects&&typeof projects.getGitHubTokenCandidates==='function'
+      &&projects.getGitHubTokenCandidates().indexOf(saved.token)!==-1)return saved.token;
+    return projects&&typeof projects.getGitHubApiToken==='function'?String(projects.getGitHubApiToken()||'').trim():'';
+  }catch(_err){return '';}
 }
 function currentUser(){
   var auth=window.AuthManager;
@@ -242,7 +248,7 @@ async function api(method,path,body,options){
     }
     if(!cancelling||!runner.leaseError)headers['X-Dev-Lease']=runner.leaseId;
   }
-  var token=githubToken();
+  var token=Object.prototype.hasOwnProperty.call(opts,'githubToken')?opts.githubToken:githubToken(sessionId);
   if(token)headers['X-GitHub-Token']=token;
   var init={method:method,headers:headers,credentials:'same-origin'};
   if(body!==undefined)init.body=JSON.stringify(body);
@@ -1736,10 +1742,29 @@ async function runPhase(session,id,work){
 }
 
 async function prepareWorkspace(session,phase){
-  var data=await api('POST','/api/dev/workspace',{
+  var body={
     sessionId:session.id,projectId:session.projectId,owner:session.repo.owner,repo:session.repo.repo,
     baseBranch:session.settings.baseBranch,workBranch:session.settings.workBranch
-  });
+  };
+  var projects=window.ProjectsModule;
+  var candidates=projects&&typeof projects.getGitHubTokenCandidates==='function'
+    ?projects.getGitHubTokenCandidates():[githubToken()];
+  var data,token;
+  for(var index=0;index<candidates.length;index++){
+    token=candidates[index];
+    try{
+      data=await api('POST','/api/dev/workspace',body,{githubToken:token});
+      break;
+    }catch(error){
+      if(error.status!==403||error.data&&error.data.authRequired
+        ||!/repository nicht gefunden oder kein zugriff/i.test(error.message)||index===candidates.length-1)throw error;
+    }
+  }
+  var user=currentUser(),employeeId=String(user&&user.id||'');
+  if(data.action==='cloned'||data.action==='resumed'){
+    delete workspaceTokens[session.id];
+    if(employeeId&&token)workspaceTokens[session.id]={employeeId:employeeId,token:token};
+  }
   var actions={cloned:'Repository geklont',reused:'Vorhandene Arbeitskopie wiederverwendet',resumed:'Arbeitskopie aus Arbeits-Branch wiederhergestellt'};
   session.settings.baseBranch=session.settings.baseBranch||data.baseBranch;
   session.analysis.tree=(data.files||[]).map(function(entry){return entry.path;});
@@ -2733,7 +2758,7 @@ function buildPullRequestBody(session){
 
 async function finalize(session){
   var exec=session.execution;
-  var token=githubToken();
+  var token=githubToken(session.id);
   if(session.settings.docsCommit&&!exec.docsCommit){
     var path='docs/ki-entwicklung/'+new Date().toISOString().slice(0,10)+'-'+slugify(session.plan.title||session.title)+'.md';
     log(session,'info','Abschluss','Entwicklungsprotokoll wird geschrieben: '+path);
@@ -2802,7 +2827,7 @@ async function retryPullRequest(session){
 async function runExecution(session){
   if(!session.plan||!session.plan.steps.length){toast('Es gibt keinen Plan zum Umsetzen.',true);return;}
   if(isRunning(session)||!await ensureCurrentClient())return;
-  var token=githubToken(),autoVerify=false;
+  var token=githubToken(session.id),autoVerify=false;
   if(!token&&(session.settings.autoPush||session.settings.createPullRequest)){
     toast('Für Push und Pull Request wird ein GitHub Token benötigt (Projekt, Mitarbeiterprofil oder zentraler Token). Alternativ Push und Pull Request in den Einstellungen deaktivieren.',true);
     return;
@@ -7037,14 +7062,16 @@ async function loadBranches(session){
   if(!session.repo||ui.branches[session.projectId])return;
   ui.branches[session.projectId]=[];
   try{
-    var headers={};var token=githubToken();if(token)headers['X-GitHub-Token']=token;
-    var response=await fetch('/api/github/branches?owner='+encodeURIComponent(session.repo.owner)+'&repo='+encodeURIComponent(session.repo.repo),{headers:headers,credentials:'same-origin'});
-    var data=await response.json();
-    if(Array.isArray(data)){
-      ui.branches[session.projectId]=data.map(function(item){return String(item&&item.name||'');}).filter(Boolean);
-      render();
-    }
-  }catch(_err){}
+    var projects=window.ProjectsModule;
+    if(!projects||typeof projects.fetchGitHubViaBackend!=='function')throw new Error('GitHub-Schnittstelle nicht verfügbar.');
+    var data=await projects.fetchGitHubViaBackend('/api/github/branches?owner='+encodeURIComponent(session.repo.owner)+'&repo='+encodeURIComponent(session.repo.repo),githubToken(session.id));
+    if(!Array.isArray(data))throw new Error('GitHub hat keine gültige Branch-Liste geliefert.');
+    ui.branches[session.projectId]=data.map(function(item){return String(item&&item.name||'');}).filter(Boolean);
+    render();
+  }catch(error){
+    delete ui.branches[session.projectId];
+    toast('GitHub-Branches konnten nicht geladen werden: '+error.message,true);
+  }
 }
 
 function moveStep(session,stepId,delta){

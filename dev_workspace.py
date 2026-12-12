@@ -215,7 +215,10 @@ def prepare(root_dir, session_id, project_id, owner, repo, base_branch='', work_
         if not os.path.isdir(os.path.join(path, '.git')):
             os.makedirs(root_dir, exist_ok=True)
             if not base_branch:
-                _sha, base_branch = repo_search._remote_head(url, '', token)
+                try:
+                    _sha, base_branch = repo_search._remote_head(url, '', token)
+                except repo_search.RepoSearchError as exc:
+                    raise DevWorkspaceError(str(exc), status=exc.status) from exc
             # Only resume a remote branch this session recorded itself; a foreign branch with the same name is never adopted.
             resume = (bool(work_branch) and work_branch != base_branch and bool(meta) and meta.get('workBranch') == work_branch
                       and _remote_branch_exists(url, work_branch, token))
