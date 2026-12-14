@@ -15,6 +15,7 @@ function harness(provider, tree) {
   const notifications = [];
   const runStatuses = [];
   const githubRequests = [];
+  const tasks = [];
   let storedKnowledge = '';
   let storedDraft = {scope:'',items:{}};
   let storedResume = null;
@@ -31,9 +32,12 @@ function harness(provider, tree) {
   const window = {
     location:{origin:'http://localhost'},
     addEventListener(){},
-    AuthManager:{getMode:()=> 'admin'},
+    AuthManager:{getMode:()=> 'admin',getCurrentUser:()=>({id:'e1',name:'Alex'})},
     DataLayer:{getProjectById:()=>project, updateProject:()=>true, waitForProjectSave:()=>Promise.resolve(true),
-      generateId:()=> 'document-1'},
+      generateId:()=> 'document-1',getTasks:()=>tasks,
+      createTask:task=>{const created=Object.assign({id:'task-'+(tasks.length+1)},task);tasks.push(created);return created;},
+      updateTask:task=>{const index=tasks.findIndex(entry=>entry.id===task.id);if(index<0)return false;tasks[index]=task;return true;},
+      waitForTaskAndCalendarSave:()=>Promise.resolve(true)},
     confirm:()=>true,
     LocalOllama:{
       getProvider:()=>selectedProvider,
@@ -131,13 +135,13 @@ function harness(provider, tree) {
       githubRequests.push({url,options});
       return window.testOverrides.githubFetch(url,options);
     },
-    setInterval:fn=>{interval=fn;return 1;},clearInterval(){}};
+    setInterval:fn=>{interval=fn;return 1;},clearInterval(){},setTimeout,clearTimeout};
   window.testOverrides.githubFetch=async url=>({ok:true,json:async()=>url.startsWith('/api/github/branches')?[{name:'main'}]:[]});
   window.testOverrides.historyFetch=async()=>({ok:true,json:async()=>({versions:[]})});
   window.testOverrides.backupFetch=async()=>({ok:true,json:async()=>({documents:[]})});
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../modules/ai-conf.js'),'utf8'),sandbox);
   vm.runInNewContext(source,sandbox);
-  return {window,project,saved,drafts,documentHistory,requests,githubRequests,elements,dialogs,notifications,runStatuses,resumeRequests,
+  return {window,project,saved,drafts,documentHistory,requests,githubRequests,elements,dialogs,notifications,runStatuses,resumeRequests,tasks,
     getResume:()=>storedResume,
     setResume:value=>{storedResume=value;},setProvider:value=>{selectedProvider=value;},
     setKnowledge:value=>{storedKnowledge=value;},tick:()=>interval(),advance:ms=>{timeOffset+=ms;}};
@@ -513,7 +517,7 @@ test('fehlgeschlagener Commit-Abruf verhindert die Erzeugung und Speicherung',as
 
 test('Projektwissen nutzt beim Commit-Abruf den Token-Fallback von AI Conf',async()=>{
   const h=harness('ollama',{tree:[]});
-  h.window.AuthManager.getCurrentUser=()=>({github:{privateAccessToken:'invalid'}});
+  h.window.AuthManager.getCurrentUser=()=>({id:'e1',github:{privateAccessToken:'invalid'}});
   h.window.DataLayer.getStoredValue=()=> 'central';
   h.window.testOverrides.githubFetch=async(url,options)=>{
     if(options.headers['X-GitHub-Token']==='invalid')return {ok:false,status:401,json:async()=>({message:'Bad credentials'})};
@@ -1834,6 +1838,7 @@ test('beantwortete Rückfragen eines erledigten Bereichs werden als erledigte Au
   h.window.DataLayer.getTasks=()=>tasks;
   h.window.DataLayer.getEmployees=()=>[{id:'e1',name:'Alex'}];
   h.window.DataLayer.createTask=task=>{const created=Object.assign({id:'task-'+(tasks.length+1)},task);tasks.push(created);return created;};
+  h.window.DataLayer.updateTask=task=>{const index=tasks.findIndex(entry=>entry.id===task.id);if(index<0)return false;tasks[index]=task;return true;};
   h.window.AuthManager.getCurrentUser=()=>({id:'e1',name:'Alex'});
   let id=0;
   h.window.DataLayer.generateId=()=> 'doc-'+(++id);
@@ -1851,15 +1856,15 @@ test('beantwortete Rückfragen eines erledigten Bereichs werden als erledigte Au
   dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
   click('buildout-run');
   await flush();
-  assert.equal(tasks.length,0);
+  assert.equal(tasks.length,1);
   const answer=(index,value)=>dialog.listeners.input({target:{value,getAttribute:name=>name==='data-buildout-answer'?String(index):null}});
   answer(0,'Eventagenturen');
   answer(1,'Buchungen vereinfachen');
   click('buildout-answer');
   await flush();
   assert.equal(h.project.aiKnowledge.buildout.steps.goal.status,'done');
-  assert.equal(tasks.length,1);
-  const task=tasks[0];
+  assert.equal(tasks.length,2);
+  const task=tasks.find(entry=>entry.source==='knowledge-buildout');
   assert.match(task.title,/Projektwissen „Projektziel & Umfang“: Rückfragen der KI beantwortet/);
   assert.equal(task.status,'done');
   assert.equal(task.projectId,'p1');
@@ -1880,7 +1885,111 @@ test('beantwortete Rückfragen eines erledigten Bereichs werden als erledigte Au
   const second=h.dialogs.at(-1);
   second.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-run':null})}});
   await flush();
-  assert.equal(tasks.length,1);
+  assert.equal(tasks.length,2);
+});
+
+test('Erzeugung und Wissensaufbau dokumentieren Fortschritt und Dateien in der Aufgabe des Starters',async()=>{
+  const h=harness('ollama',{tree:[]});
+  await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  assert.equal(h.tasks.length,1);
+  let task=h.tasks[0];
+  assert.equal(task.title,'Projektwissen "Demo"');
+  assert.equal(task.assigneeId,'e1');
+  assert.equal(task.status,'in-progress');
+  assert(task.subtasks.filter(entry=>entry.knowledgeKey.startsWith('generation:')).every(entry=>entry.completed));
+  assert(task.subtasks.filter(entry=>entry.knowledgeKey.startsWith('buildout:')).every(entry=>!entry.completed));
+  const raw=task.attachments.find(entry=>entry.knowledgeDocumentId==='raw');
+  assert.equal(raw.url,'/api/ai/project-knowledge?projectId=p1');
+  assert.equal(raw.dataUrl,'');
+  task.description+='\n\nEigene Notiz';
+
+  delete h.project.github;
+  h.window.LocalOllama.generate=async()=>({markdown:'===DOKUMENT===\n# Ziel\nProjektziel.\n===ZUSAMMENFASSUNG===\nZiel erfasst.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'});
+  const flush=async()=>{for(let i=0;i<80;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs.at(-1);
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-run':null})}});
+  await flush();
+  assert.equal(h.tasks.length,1);
+  task=h.tasks[0];
+  assert.equal(task.subtasks.find(entry=>entry.knowledgeKey==='buildout:goal').completed,true);
+  assert(task.subtasks.filter(entry=>entry.knowledgeKey.startsWith('phase:goal:')).every(entry=>entry.completed));
+  assert.equal(task.subtasks.filter(entry=>entry.knowledgeKey.startsWith('phase:goal:')).length,10);
+  assert.match(task.description,/Ziel erfasst/);
+  assert.match(task.description,/Eigene Notiz/);
+  assert(task.attachments.some(entry=>/Wissensbasis-01-/.test(entry.name)&&decodeURIComponent(entry.dataUrl).includes('Projektziel.')));
+  assert(task.attachments.some(entry=>entry.name==='Wissensbasis-00-Index.md'));
+  assert(task.attachments.some(entry=>entry.knowledgeDocumentId==='raw'));
+});
+
+test('Prozessaufgabe wird erst nach Abschluss aller Wissensbereiche erledigt',async()=>{
+  const h=harness('ollama',{tree:[]});
+  delete h.project.github;
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen');
+  const buildout=h.window.testBuildout.ensure(h.project.aiKnowledge);
+  h.window.testBuildout.steps.forEach(step=>{buildout.steps[step.id].status=step.id==='goal'?'open':'done';});
+  h.window.LocalOllama.generate=async()=>({markdown:'===DOKUMENT===\n# Ziel\nProjektziel.\n===ZUSAMMENFASSUNG===\nOk.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'});
+  const flush=async()=>{for(let i=0;i<80;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-run':null})}});
+  await flush();
+  assert.equal(h.tasks[0].status,'done');
+  assert(h.tasks[0].subtasks.every(entry=>entry.completed));
+  assert(h.tasks[0].completedAt);
+});
+
+test('Manueller Abschluss kennzeichnet fehlgeschlagene Prozessphasen und schließt die Aufgabe',async()=>{
+  const h=harness('ollama',{tree:[]});
+  delete h.project.github;
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen');
+  const buildout=h.window.testBuildout.ensure(h.project.aiKnowledge);
+  h.window.testBuildout.steps.forEach(step=>{buildout.steps[step.id].status=step.id==='goal'?'open':'done';});
+  h.window.LocalOllama.generate=async()=>{throw new Error('KI nicht verfügbar');};
+  const flush=async()=>{for(let i=0;i<80;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  const click=action=>dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?action:null})}});
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  click('buildout-run');
+  await flush();
+  assert.equal(h.tasks[0].status,'in-progress');
+  assert.match(h.tasks[0].description,/KI nicht verfügbar/);
+  click('buildout-done');
+  await flush();
+  assert.equal(h.tasks[0].status,'done');
+  assert(h.tasks[0].subtasks.every(entry=>entry.completed));
+  assert.match(h.tasks[0].description,/Bereich manuell abgeschlossen/);
+});
+
+test('Fehler und nicht bestätigte Projektverknüpfungen bleiben in der Prozessaufgabe offen',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.window.DataLayer.waitForProjectSave=()=>Promise.resolve(false);
+  await assert.rejects(h.window.ProjectsModule.generateAiKnowledgeForProject('p1'),/Projektverknüpfung wurde nicht bestätigt/);
+  const task=h.tasks[0];
+  assert.equal(task.status,'in-progress');
+  assert.equal(task.subtasks.find(entry=>entry.knowledgeKey==='generation:scan').completed,false);
+  assert.match(task.description,/Projektverknüpfung wurde nicht bestätigt/);
+  assert(task.attachments.some(entry=>entry.knowledgeDocumentId==='raw'));
+});
+
+test('Wissensaufgaben werden pro startendem Mitarbeiter getrennt und Speicherfehler gemeldet',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.window.DataLayer.waitForTaskAndCalendarSave=()=>Promise.resolve(false);
+  await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  assert(h.notifications.some(message=>message.includes('Projektwissen-Aufgabe konnte nicht')));
+  h.window.AuthManager.getCurrentUser=()=>({id:'e2',name:'Sam'});
+  await h.window.ProjectsModule.generateAiKnowledgeForProject('p1');
+  assert.equal(h.tasks.length,2);
+  assert.equal(h.tasks[0].assigneeId,'e1');
+  assert.equal(h.tasks[1].assigneeId,'e2');
 });
 
 test('Codesuche übernimmt nichts, wenn die Fundstellen die Frage nicht belegen',()=>{

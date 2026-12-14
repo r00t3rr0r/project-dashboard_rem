@@ -6840,6 +6840,104 @@ function currentKnowledgeEmployee(){
   return user&&user.id?{id:String(user.id),name:String(user.name||'').trim()}:null;
 }
 
+function knowledgeTrackingTask(project){
+  var data=window.DataLayer, employee=currentKnowledgeEmployee();
+  if(!employee)throw new Error('Der angemeldete Mitarbeiter für die Projektwissen-Aufgabe fehlt.');
+  if(!data||typeof data.getTasks!=='function'||typeof data.createTask!=='function'||typeof data.updateTask!=='function')
+    throw new Error('Die Aufgabenverwaltung ist nicht verfügbar.');
+  var existing=data.getTasks().find(function(task){
+    return task.source==='project-knowledge-process'&&String(task.projectId)===String(project.id)
+      &&String(task.assigneeId)===employee.id&&task.status!=='done';
+  });
+  if(existing)return existing.id;
+  var aiState=ensureProjectAiKnowledge(project);
+  var buildout=ensureKnowledgeBuildout({buildout:JSON.parse(JSON.stringify(aiState.buildout||{}))});
+  var generationDone=!!project.aiKnowledge.filePath;
+  var steps=KNOWLEDGE_RUN_STEPS.map(function(step){
+    return {knowledgeKey:'generation:'+step.id,title:'Erzeugung: '+step.title,completed:generationDone};
+  }).concat(KNOWLEDGE_BUILDOUT_STEPS.map(function(step){
+    return {knowledgeKey:'buildout:'+step.id,title:'Wissensaufbau: '+step.title,completed:buildout.steps[step.id].status==='done'};
+  }));
+  var task=data.createTask({title:'Projektwissen "'+getProjectTitle(project)+'"',projectId:String(project.id),
+    assigneeId:employee.id,assigneeIds:[employee.id],employeeName:employee.name,status:'in-progress',
+    labels:['Projektwissen'],source:'project-knowledge-process',subtasks:steps,attachments:[],
+    description:''});
+  if(!task||!task.id)throw new Error('Die Projektwissen-Aufgabe konnte nicht angelegt werden.');
+  confirmKnowledgeTaskSave();
+  return task.id;
+}
+
+function confirmKnowledgeTaskSave(){
+  var data=window.DataLayer;
+  if(typeof data.waitForTaskAndCalendarSave!=='function')return;
+  data.waitForTaskAndCalendarSave().then(function(saved){
+    if(!saved)notify('Projektwissen-Aufgabe konnte nicht auf dem Server gespeichert werden.','error');
+  },function(error){
+    notify('Projektwissen-Aufgabe konnte nicht auf dem Server gespeichert werden: '+(error.message||String(error)),'error');
+  });
+}
+
+function updateKnowledgeTrackingTask(taskId,options){
+  var data=window.DataLayer, task=data.getTasks().find(function(entry){return entry.id===taskId;});
+  if(!task){notify('Die Projektwissen-Aufgabe wurde entfernt; der Fortschritt kann nicht dokumentiert werden.','error');return;}
+  var next=Object.assign({},task);
+  next.subtasks=(task.subtasks||[]).map(function(entry){return Object.assign({},entry);});
+  next.attachments=(task.attachments||[]).slice();
+  var details=Object.assign({},task.knowledgeProgressDetails||{});
+  (options.steps||[]).forEach(function(change){
+    var subtask=next.subtasks.find(function(entry){return entry.knowledgeKey===change.key;});
+    if(!subtask&&change.title){
+      subtask={knowledgeKey:change.key,title:change.title,completed:false};
+      next.subtasks.push(subtask);
+    }
+    if(!subtask)return;
+    subtask.completed=!!change.completed;
+    if(change.detail!==undefined)details[change.key]=change.detail;
+  });
+  next.knowledgeProgressDetails=details;
+  (options.files||[]).forEach(function(file){
+    if(!file||(!file.dataUrl&&!file.url))return;
+    var attachment={knowledgeDocumentId:file.id,name:file.name,dataUrl:file.dataUrl||'',url:file.url||'',
+      type:'text/markdown',size:file.size||0};
+    var index=next.attachments.findIndex(function(entry){return entry.knowledgeDocumentId===file.id;});
+    if(index<0)next.attachments.push(attachment);
+    else next.attachments[index]=Object.assign({},next.attachments[index],attachment);
+  });
+  var start='--- Projektwissen-Prozess (automatisch) ---',end='--- Ende Projektwissen-Prozess ---';
+  var oldDescription=String(task.description||''),startIndex=oldDescription.indexOf(start),endIndex=oldDescription.indexOf(end);
+  var manual=startIndex!==-1&&endIndex>startIndex
+    ?(oldDescription.slice(0,startIndex)+oldDescription.slice(endIndex+end.length)).trim():oldDescription.trim();
+  var generated=start+'\nErzeugung und Wissensaufbau – aktueller Stand:\n\n'+next.subtasks.filter(function(entry){
+    return entry.knowledgeKey;
+  }).map(function(entry){
+    return (entry.completed?'✓ ':'○ ')+entry.title+(details[entry.knowledgeKey]?' – '+details[entry.knowledgeKey]:'');
+  }).join('\n')+'\n'+end;
+  next.description=(manual?manual+'\n\n':'')+generated;
+  var completed=next.subtasks.length&&next.subtasks.every(function(entry){return entry.completed;});
+  next.status=completed?'done':'in-progress';
+  next.completedAt=completed?(task.completedAt||new Date().toISOString()):'';
+  if(!data.updateTask(next))throw new Error('Die Projektwissen-Aufgabe konnte nicht aktualisiert werden.');
+  confirmKnowledgeTaskSave();
+}
+
+function knowledgeTrackingFiles(project,raw){
+  var files=[];
+  if(typeof raw==='string'&&project.aiKnowledge&&project.aiKnowledge.filePath){
+    files.push({id:'raw',name:'Projektwissen.md',url:'/api/ai/project-knowledge?projectId='+encodeURIComponent(project.id),size:knowledgeBytes(raw)});
+  }
+  var hub=project.infoHub;
+  var buildout=project.aiKnowledge&&project.aiKnowledge.buildout||{};
+  var documentIds=[buildout.indexDocumentId].concat(Object.keys(buildout.steps||{}).map(function(id){
+    return buildout.steps[id].documentId;
+  })).filter(Boolean);
+  if(hub&&Array.isArray(hub.attachments)){
+    hub.attachments.forEach(function(file){
+      if(file&&documentIds.indexOf(file.id)!==-1&&file.dataUrl)files.push({id:'document:'+file.id,name:file.name,dataUrl:file.dataUrl,size:file.size});
+    });
+  }
+  return files;
+}
+
 // Answers to the AI's questions of a finished buildout area become a completed task: the area names the task,
 // every question is a completed subtask, and the questions and answers are stored on the task. Answers already
 // linked to a task (also after a lost progress save) are not recorded twice.
@@ -8709,6 +8807,41 @@ function openProjectKnowledgeEditor(projectId,options){
       slowHint:'Der Server antwortet langsam. Die Anfrage läuft weiter.'},
     {id:'progress',icon:'flag',label:'Fortschritt speichern',slowAfter:15000,slowHint:SLOW_SAVE_HINT}
   ];
+  var buildoutTrackingTaskId='';
+  var buildoutTrackingTimer=null,buildoutTrackingDetail='';
+  function syncBuildoutTracking(detail,confirmed){
+    if(buildoutTrackingTimer){clearTimeout(buildoutTrackingTimer);buildoutTrackingTimer=null;}
+    if(!buildoutTrackingTaskId)return;
+    var project=currentProject();
+    var steps=confirmed?KNOWLEDGE_BUILDOUT_STEPS:[findBuildoutStep(state.buildoutStep)];
+    var process=state.buildoutProcess;
+    var phases=process?process.phases.map(function(phase){
+      var meta=BUILDOUT_PHASES.find(function(entry){return entry.id===phase.id;});
+      return {key:'phase:'+process.stepId+':'+phase.id,title:'Wissensaufbau: '+process.stepTitle+' – '+meta.label,
+        completed:!!phase.manualCompleted||phase.status==='done'||(phase.status==='skipped'&&process.result!=='error'&&process.result!=='aborted'),
+        detail:phase.status+(phase.detail?' · '+phase.detail:'')+(phase.manualCompleted?' · Bereich manuell abgeschlossen':'')};
+    }):[];
+    updateKnowledgeTrackingTask(buildoutTrackingTaskId,{
+      steps:steps.map(function(step){
+        var item=state.buildout.steps[step.id];
+        var text=KNOWLEDGE_BUILDOUT_STATUS[item.status]||item.status;
+        if(item.summary)text+=' · '+item.summary;
+        if(item.questions.length)text+=' · '+item.questions.length+' Rückfrage(n) offen';
+        if(state.buildoutProcess&&state.buildoutProcess.stepId===step.id&&detail)text+=' · '+detail;
+        return {key:'buildout:'+step.id,completed:!!confirmed&&item.status==='done',detail:text};
+      }).concat(phases),
+      files:confirmed?knowledgeTrackingFiles(project,state.rawReady&&project.aiKnowledge.filePath?state.rawExpected:undefined):[]
+    });
+  }
+  function scheduleBuildoutTracking(detail){
+    buildoutTrackingDetail=detail;
+    if(buildoutTrackingTimer)return;
+    buildoutTrackingTimer=setTimeout(function(){
+      buildoutTrackingTimer=null;
+      try{syncBuildoutTracking(buildoutTrackingDetail,false);}
+      catch(error){notify('Projektwissen-Fortschritt konnte nicht dokumentiert werden: '+(error.message||String(error)),'error');}
+    },1000);
+  }
   function buildoutDashboardInteractions(item,questions,drafts){
     var interactions=[];
     (Array.isArray(item.answers)?item.answers.slice(-8):[]).forEach(function(entry){
@@ -8756,6 +8889,7 @@ function openProjectKnowledgeEditor(projectId,options){
       statusId:'buildout-'+Date.now()+'-'+Math.random().toString(36).slice(2),
       phases:BUILDOUT_PHASES.map(function(phase){return {id:phase.id,status:'pending',detail:'',startedAt:0,endedAt:0,log:[],streaming:false};})};
     var lastDashboardUpdate=Date.now();
+    syncBuildoutTracking('Gestartet');
     publishBuildoutRun(false);
     if(state.buildoutTicker)clearInterval(state.buildoutTicker);
     state.buildoutTicker=setInterval(function(){
@@ -8819,6 +8953,7 @@ function openProjectKnowledgeEditor(projectId,options){
   function setBuildoutPhase(id,status,detail){
     var phase=buildoutPhase(id);
     if(!phase)return;
+    var previousStatus=phase.status;
     var now=Date.now();
     if(status==='active'&&!phase.startedAt)phase.startedAt=now;
     if((status==='done'||status==='error'||status==='skipped')&&!phase.endedAt){
@@ -8831,6 +8966,7 @@ function openProjectKnowledgeEditor(projectId,options){
     if(phase.detail&&(!last||last.text!==phase.detail))phase.log.push({at:now,text:phase.detail});
     var label=(BUILDOUT_PHASES.find(function(entry){return entry.id===id;})||{}).label||id;
     if(status==='active')setBuildoutStatus('„'+state.buildoutProcess.stepTitle+'“ · '+label+' …'+(phase.detail?' '+phase.detail:''));
+    if(previousStatus!==status)scheduleBuildoutTracking(label+': '+status+(phase.detail?' · '+phase.detail:''));
     renderBuildoutProcess();
   }
   function finishBuildoutProcess(result,error){
@@ -8848,6 +8984,7 @@ function openProjectKnowledgeEditor(projectId,options){
     });
     process.finishedAt=Date.now();
     process.result=result;
+    syncBuildoutTracking(error?(error.name==='AbortError'?'Abgebrochen':String(error.message||error)):'Durchlauf abgeschlossen',!error);
     publishBuildoutRun(true);
     if(state.buildoutTicker){clearInterval(state.buildoutTicker);state.buildoutTicker=null;}
     renderBuildoutProcess();
@@ -8927,6 +9064,7 @@ function openProjectKnowledgeEditor(projectId,options){
       buildoutExpected=JSON.stringify(ensureProjectAiKnowledge(currentProject()).buildout||{});
       state.buildout=ensureKnowledgeBuildout({buildout:JSON.parse(buildoutExpected)});
       if(tracked)setBuildoutPhase('progress','done','Vom Server bestätigt – der Modus setzt beim nächsten Öffnen hier fort');
+      syncBuildoutTracking('Gespeichert',true);
       renderDocuments();
     });
   }
@@ -9059,6 +9197,8 @@ function openProjectKnowledgeEditor(projectId,options){
       setBuildoutStatus('Der KI-Anbieter ist nicht verfügbar.',true);
       return Promise.resolve(null);
     }
+    try{buildoutTrackingTaskId=knowledgeTrackingTask(currentProject());}
+    catch(error){setBuildoutStatus(error.message||String(error),true);return Promise.resolve(null);}
     var step=findBuildoutStep(stepId);
     var item=state.buildout.steps[step.id];
     var doc=findKnowledgeDocument(item.documentId);
@@ -9440,6 +9580,8 @@ function openProjectKnowledgeEditor(projectId,options){
     });
   }
   function saveBuildoutChange(message,then){
+    try{buildoutTrackingTaskId=knowledgeTrackingTask(currentProject());}
+    catch(error){setBuildoutStatus(error.message||String(error),true);return Promise.resolve();}
     setBusy(true);
     return persistBuildout().then(function(){
       setBuildoutStatus(message);
@@ -9492,7 +9634,19 @@ function openProjectKnowledgeEditor(projectId,options){
       item.updatedAt=new Date().toISOString();
       var answerTasks=recordKnowledgeBuildoutAnswerTasks(projectId,step,item);
       pushBuildoutLog(step.id,step.title+': manuell als erledigt markiert'+(answerTasks.length?' · Antworten als erledigte Aufgabe erfasst':''));
-      saveBuildoutChange('„'+step.title+'“ als erledigt markiert.',function(){renderBuildout();});
+      saveBuildoutChange('„'+step.title+'“ als erledigt markiert.',function(){
+        if(state.buildoutProcess&&state.buildoutProcess.stepId===step.id){
+          state.buildoutProcess.phases.forEach(function(phase){phase.manualCompleted=true;});
+        }
+        var task=window.DataLayer.getTasks().find(function(entry){return entry.id===buildoutTrackingTaskId;});
+        if(task)updateKnowledgeTrackingTask(buildoutTrackingTaskId,{steps:(task.subtasks||[]).filter(function(entry){
+          return entry.knowledgeKey&&entry.knowledgeKey.indexOf('phase:'+step.id+':')===0&&!entry.completed;
+        }).map(function(entry){
+          return {key:entry.knowledgeKey,completed:true,
+            detail:((task.knowledgeProgressDetails||{})[entry.knowledgeKey]||'')+' · Bereich manuell abgeschlossen'};
+        })});
+        renderBuildout();
+      });
       return true;
     }
     if(action==='buildout-next'){
@@ -10278,6 +10432,11 @@ function setKnowledgeRunStep(projectId,id,status,detail){
   }
   run.steps[id]=status;
   if(detail!==undefined)run.stepDetails[id]=detail;
+  if(run.taskId)updateKnowledgeTrackingTask(run.taskId,{steps:KNOWLEDGE_RUN_STEPS.map(function(step){
+    var value=run.steps[step.id]||'pending';
+    return {key:'generation:'+step.id,completed:(value==='done'||value==='skipped')&&(step.id!=='scan'||!!run.projectConfirmed),
+      detail:value+(run.stepDetails[step.id]?' · '+run.stepDetails[step.id]:'')};
+  })});
   updateKnowledgeProgress(projectId);
 }
 
@@ -10886,6 +11045,10 @@ function generateAiKnowledgeForProject(projectId){
     throw new Error('Projekt ist nicht mit einem GitHub-Repository verknuepft.');
   }
 
+  var taskId=knowledgeTrackingTask(project);
+  updateKnowledgeTrackingTask(taskId,{steps:KNOWLEDGE_RUN_STEPS.map(function(step){
+    return {key:'generation:'+step.id,completed:false,detail:'Wartet'};
+  })});
   var aiState=ensureProjectAiKnowledge(project);
   var modelInput=byId('ai-model-'+projectId);
   var model=modelInput&&modelInput.value?modelInput.value.trim():aiState.preferredModel;
@@ -10894,6 +11057,7 @@ function generateAiKnowledgeForProject(projectId){
   var providerSelection=typeof window.LocalOllama.getSelection==='function'?window.LocalOllama.getSelection():provider;
   var run={startedAt:Date.now(),message:'Repository wird untersucht',preview:'',logs:[],completed:0,total:0,
     finished:false,saved:false,controller:new AbortController()};
+  run.taskId=taskId;
   run.provider=provider;
   run.model=provider==='ollama'?model:'';
   run.steps={};run.stepDetails={};run.current=0;
@@ -11207,6 +11371,7 @@ function generateAiKnowledgeForProject(projectId){
     var freshBuildout=ensureKnowledgeBuildout(freshAiState||{});
     run.scan=freshBuildout.rawScan=scanRawKnowledgeForBuildout(body.markdown||'',freshBuildout);
     setKnowledgeRunStep(projectId,'scan','done',run.scan.facts+' Fakten in '+run.scan.areas+' Phasen · '+run.scan.pending+' neu/geändert');
+    updateKnowledgeTrackingTask(run.taskId,{files:knowledgeTrackingFiles(freshProject||project,body.markdown)});
     run.finished=true;run.finishedAt=Date.now();
     updateKnowledgeProgress(projectId,'Rohdatei vollständig durchsucht: '+run.scan.sections+' Abschnitte, '+run.scan.facts+' Fakten, '
       +run.scan.areas+' von '+KNOWLEDGE_BUILDOUT_STEPS.length+' Phasen zugeordnet, '+run.scan.pending+' Abschnitt(e) neu oder geändert.');
@@ -11218,6 +11383,9 @@ function generateAiKnowledgeForProject(projectId){
 
     return window.DataLayer.waitForProjectSave().then(function(saved){
       if(!saved)throw new Error('Rohdatei gespeichert, aber die Projektverknüpfung wurde nicht bestätigt. Bitte Projektwissen erneut laden.');
+      run.projectConfirmed=true;
+      updateKnowledgeTrackingTask(run.taskId,{steps:[{key:'generation:scan',completed:true,
+        detail:run.stepDetails.scan||'Gespeichert'}]});
       if(window.DataLayer.createNotification){
         window.DataLayer.createNotification({
           type:'success',
@@ -11238,6 +11406,8 @@ function generateAiKnowledgeForProject(projectId){
     var failedStep=KNOWLEDGE_RUN_STEPS[run.current];
     if(failedStep&&run.steps[failedStep.id]==='active')run.steps[failedStep.id]=run.aborted?'waiting':'error';
     if(failedStep)run.stepDetails[failedStep.id]=run.aborted?'pausiert':run.error;
+    if(failedStep)updateKnowledgeTrackingTask(run.taskId,{steps:[{key:'generation:'+failedStep.id,completed:false,
+      detail:(run.aborted?'Pausiert: ':'Fehler: ')+run.stepDetails[failedStep.id]}]});
     KNOWLEDGE_GENERATION_AREAS.forEach(function(id){
       if(['pending','collecting','ready','active'].indexOf(run.areas[id].status)!==-1)
         setKnowledgeAreaProgress(run,id,{status:err.name==='AbortError'?'paused':'error'});
