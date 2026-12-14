@@ -2322,7 +2322,7 @@
     return (tasks || []).filter(function(task) {
       if (!task) return false;
       if (normalizeTaskStatus(task) !== 'in-progress') return false;
-      if (String(task.assigneeId || '') === employeeId) return true;
+      if (employeeId && String(task.assigneeId || '') === employeeId) return true;
       if (task.employeeName && String(task.employeeName).trim().toLowerCase() === employeeName) return true;
       return false;
     }).sort(function(a, b) {
@@ -2421,17 +2421,45 @@
     return timestamp > 0 && getLocalDateKey(new Date(timestamp)) === todayKey;
   }
 
+  function matchesCompletionEvent(entry, employeeId, employeeName, task) {
+    var ids = Array.isArray(entry.assigneeIds) ? entry.assigneeIds.map(String).filter(Boolean) : [];
+    if (ids.length || entry.employeeName) return matchesEmployee(employeeId, employeeName, ids, ids.length ? '' : entry.employeeName);
+    return matchesEmployee(employeeId, employeeName, getTaskAssigneeIdList(task), task.employeeName || task.assigneeName);
+  }
+
+  function getTaskCompletionOnDay(task, employeeId, employeeName, todayKey) {
+    var events = (Array.isArray(task.completionEvents) ? task.completionEvents : []).filter(function(entry) {
+      return entry && entry.kind === 'task';
+    });
+    if (events.length) {
+      return events.reduce(function(latest, entry) {
+        var at = parseCompletionTimestamp(entry.at);
+        return isTimestampOnDay(at, todayKey) && matchesCompletionEvent(entry, employeeId, employeeName, task) ? Math.max(latest, at) : latest;
+      }, 0);
+    }
+    if (normalizeTaskStatus(task) === 'done') {
+      var completion = getTaskCompletionDetails(task, employeeId);
+      return isTimestampOnDay(completion.at, todayKey) &&
+        matchesEmployee(employeeId, employeeName, completion.assigneeIds, task.employeeName || task.assigneeName) ? completion.at : 0;
+    }
+    var history = Array.isArray(task.history) ? task.history : [];
+    return history.reduce(function(latest, entry, index) {
+      if (!entry || entry.status !== 'done' || (index && history[index - 1] && history[index - 1].status === 'done')) return latest;
+      var at = parseCompletionTimestamp(entry.at);
+      return isTimestampOnDay(at, todayKey) && matchesEmployee(employeeId, employeeName,
+        entry.assigneeId ? [String(entry.assigneeId)] : [], '') ? Math.max(latest, at) : latest;
+    }, 0);
+  }
+
   function getEmployeeCompletedTodayTasks(employee, tasks, todayKey) {
     var employeeId = String(employee && employee.id || '');
     var employeeName = String(employee && employee.name || '').trim().toLowerCase();
     var entries = [];
 
     (tasks || []).forEach(function(task) {
-      if (!task || normalizeTaskStatus(task) !== 'done') return;
-      var completion = getTaskCompletionDetails(task, employeeId);
-      if (!isTimestampOnDay(completion.at, todayKey)) return;
-      if (!matchesEmployee(employeeId, employeeName, completion.assigneeIds, task.employeeName || task.assigneeName)) return;
-      entries.push({ task: task, at: completion.at });
+      if (!task) return;
+      var at = getTaskCompletionOnDay(task, employeeId, employeeName, todayKey);
+      if (at) entries.push({ task: task, at: at });
     });
 
     return entries.sort(function(a, b) { return b.at - a.at; }).map(function(entry) { return entry.task; });
@@ -2528,6 +2556,7 @@
       var steps = [];
       var importedShas = Object.create(null);
       var knowledgeKeys = Object.create(null);
+      var completedSubtasks = Object.create(null);
       if (task.source === 'project-knowledge-process') {
         (Array.isArray(task.knowledgeActivity) ? task.knowledgeActivity : []).forEach(function(entry) {
           if (!entry || !entry.key || !isTimestampOnDay(parseCompletionTimestamp(entry.at), todayKey)) return;
@@ -2549,8 +2578,18 @@
         steps.push(buildCommitStep(commit));
       });
 
+      (Array.isArray(task.completionEvents) ? task.completionEvents : []).forEach(function(entry) {
+        if (!entry || entry.kind !== 'subtask') return;
+        if (entry.sourceCommitSha && importedShas[String(entry.sourceCommitSha)]) return;
+        var at = parseCompletionTimestamp(entry.at);
+        if (!isTimestampOnDay(at, todayKey) || !matchesCompletionEvent(entry, employeeId, employeeName, task)) return;
+        completedSubtasks[String(entry.subtaskId || '')] = true;
+        steps.push({ type: 'subtask', title: getSubtaskStepTitle(entry), at: at, subtaskId: String(entry.subtaskId || '') });
+      });
+
       (Array.isArray(task.subtasks) ? task.subtasks : []).forEach(function(subtask) {
         if (!subtask || !subtask.completed) return;
+        if (completedSubtasks[String(subtask.id || '')]) return;
         if (task.source === 'project-knowledge-process') {
           var key = String(subtask.knowledgeKey || '');
           var detail = String(task.knowledgeProgressDetails && task.knowledgeProgressDetails[key] || '');
@@ -2574,7 +2613,8 @@
       groups.push({
         kind: isDone ? 'task' : 'progress',
         task: task,
-        at: isDone ? getTaskCompletionDetails(task, employeeId).at : latestStepAt,
+        at: isDone ? getTaskCompletionOnDay(task, employeeId, employeeName, todayKey) : latestStepAt,
+        reopened: isDone && normalizeTaskStatus(task) !== 'done',
         steps: steps,
         subtaskTotal: subtasks.length,
         subtaskDone: subtasks.filter(function(subtask) { return subtask && subtask.completed; }).length
@@ -2650,14 +2690,12 @@
 
     if (rows.length) return rows;
 
-    (tasks || []).forEach(function(task) {
-      if (!task || normalizeTaskStatus(task) !== 'in-progress') return;
-
-      var assigneeId = String(task.assigneeId || task.employeeId || '').trim();
-      var assigneeName = String(task.employeeName || task.assigneeName || '').trim();
+    function addFallbackEmployee(assigneeId, assigneeName) {
+      assigneeId = String(assigneeId || '').trim();
+      assigneeName = String(assigneeName || '').trim();
+      if (!assigneeId && !assigneeName) return;
       var key = assigneeId ? 'id:' + assigneeId : 'name:' + assigneeName.toLowerCase();
-      if (!key || seen[key]) return;
-
+      if (seen[key]) return;
       seen[key] = true;
       var fallbackEmployee = {
         id: assigneeId,
@@ -2667,16 +2705,21 @@
       };
       rows.push({
         employee: fallbackEmployee,
-        activeTasks: (tasks || []).filter(function(candidate) {
-          if (!candidate || normalizeTaskStatus(candidate) !== 'in-progress') return false;
-          if (assigneeId && String(candidate.assigneeId || candidate.employeeId || '').trim() === assigneeId) return true;
-          return assigneeName && String(candidate.employeeName || candidate.assigneeName || '').trim().toLowerCase() === assigneeName.toLowerCase();
-        }).sort(function(a, b) {
-          var diff = getTaskProgressValue(b) - getTaskProgressValue(a);
-          if (diff !== 0) return diff;
-          return String(a.title || '').localeCompare(String(b.title || ''), 'de');
-        }),
+        activeTasks: getEmployeeTeamLoadTasks(fallbackEmployee, tasks),
         dailyLog: getEmployeeDailyWorkLog(fallbackEmployee, tasks, todayKey, undocumentedCommits)
+      });
+    }
+    (tasks || []).forEach(function(task) {
+      if (!task) return;
+      addFallbackEmployee(task.assigneeId || task.employeeId, task.employeeName || task.assigneeName);
+      (Array.isArray(task.completionEvents) ? task.completionEvents : []).forEach(function(entry) {
+        if (!entry || !isTimestampOnDay(parseCompletionTimestamp(entry.at), todayKey)) return;
+        var ids = Array.isArray(entry.assigneeIds) ? entry.assigneeIds : [];
+        if (!ids.length) addFallbackEmployee('', entry.employeeName);
+        ids.forEach(function(id) { addFallbackEmployee(id, ids.length === 1 ? entry.employeeName : ''); });
+      });
+      (Array.isArray(task.knowledgeActivity) ? task.knowledgeActivity : []).forEach(function(entry) {
+        if (entry && isTimestampOnDay(parseCompletionTimestamp(entry.at), todayKey)) addFallbackEmployee(entry.employeeId, '');
       });
     });
 
@@ -2861,6 +2904,7 @@
       html += '<button type="button" class="team-load-done-title team-load-done-open"' + buildTeamLoadDoneOpenAttrs(group) + ' title="' + escapeHtml(title) + '">' + escapeHtml(title) + '</button>';
     }
     if (group.task) html += buildTeamLoadDoneLabelsHtml(group.task, labelsById);
+    if (group.reopened) html += '<span class="team-load-done-progress">Wieder geöffnet</span>';
     if (group.kind === 'progress') html += '<span class="team-load-done-progress">Teilaufgaben ' + group.subtaskDone + '/' + group.subtaskTotal + '</span>';
     if (group.steps.length) {
       html += '<ul class="team-load-done-steps" aria-label="Entwicklungsschritte">';
@@ -3053,11 +3097,6 @@
     var expandedSubtaskTaskIds = getExpandedDashboardSubtaskTaskIds(container);
     var expandedDoneKeys = getExpandedTeamLoadDoneKeys(container);
 
-    if (employees.length === 0) {
-      setHtmlIfChanged(container, '<h3>Aufgabenverteilung</h3><p class="chart-empty">Nicht genügend Daten für Chart.</p>');
-      return;
-    }
-
     var projectsById = {};
     projects.forEach(function(project) {
       if (!project || !project.id) return;
@@ -3089,7 +3128,9 @@
     });
 
     if (employeeRows.length === 0) {
-      setHtmlIfChanged(container, '<h3>Aufgabenverteilung</h3><p class="chart-empty">Heute war noch niemand im Dashboard aktiv.</p>');
+      setHtmlIfChanged(container, employees.length
+        ? '<h3>Aufgabenverteilung</h3><p class="chart-empty">Heute war noch niemand im Dashboard aktiv.</p>'
+        : '<h3>Aufgabenverteilung</h3><p class="chart-empty">Nicht genügend Daten für Chart.</p>');
       return;
     }
 

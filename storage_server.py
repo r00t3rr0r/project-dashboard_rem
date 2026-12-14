@@ -34,6 +34,7 @@ import dev_testdata
 import screenshot_capture
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse, quote
 
@@ -707,7 +708,25 @@ def _merge_storage_value(base, local, remote, latest_wins=False):
         result = {}
         for key in base.keys() | local.keys() | remote.keys():
             values = (base.get(key, _MISSING), local.get(key, _MISSING), remote.get(key, _MISSING))
-            if key in ('dashboardPresenceAt', 'updatedAt') and all(isinstance(value, str) and re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z', value) for value in values[1:]):
+            if key == 'completionEvents' and values[0] is _MISSING and all(isinstance(value, list) for value in values[1:]):
+                values = ([], values[1], values[2])
+            if (key == 'knowledgeActivity' and (values[0] is _MISSING or isinstance(values[0], list))
+                    and all(isinstance(value, list) and all(isinstance(event, dict) for event in value) for value in values[1:])
+                    and values[1] != values[0] and values[2] != values[0] and values[1] != values[2]):
+                def event_key(event):
+                    if isinstance(event.get('id'), (str, int)) and not isinstance(event.get('id'), bool):
+                        return ('id', str(event['id']))
+                    return ('content', json.dumps(event, sort_keys=True, ensure_ascii=False))
+
+                value = list(values[2])
+                remote_counts = Counter(event_key(event) for event in values[2])
+                local_counts = Counter()
+                for event in values[1]:
+                    identity = event_key(event)
+                    local_counts[identity] += 1
+                    if local_counts[identity] > remote_counts[identity]:
+                        value.append(event)
+            elif key in ('dashboardPresenceAt', 'updatedAt') and all(isinstance(value, str) and re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z', value) for value in values[1:]):
                 value = max(values[1:])
             else:
                 value = _merge_storage_value(*values, latest_wins=latest_wins)

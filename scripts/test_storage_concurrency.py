@@ -1240,6 +1240,41 @@ class StorageConcurrencyTest(unittest.TestCase):
         self.assertEqual(merged, [
             {'id': 'b', 'title': 'remote edit'}, {'id': 'a', 'title': 'A'}, {'id': 'c', 'title': 'Remote new'}])
 
+    def test_concurrent_first_completion_events_for_legacy_task_are_merged(self):
+        first, second = self.login_cookie(False), self.login_cookie(False)
+        key = 'completion-event-concurrency'
+        base = json.dumps([{'id': 'task', 'title': 'Legacy'}])
+        one = json.dumps([{'id': 'task', 'title': 'Legacy',
+                           'completionEvents': [{'id': 'event-one', 'kind': 'task'}]}])
+        two = json.dumps([{'id': 'task', 'title': 'Legacy',
+                           'completionEvents': [{'id': 'event-two', 'kind': 'subtask'}]}])
+        self.assertEqual(self.request_json('POST', '/api/kv',
+                         {'key': key, 'value': base, 'baseValue': None}, cookie=first)[0], 200)
+        for value, cookie in ((one, first), (two, second)):
+            self.assertEqual(self.request_json('POST', '/api/kv',
+                             {'key': key, 'value': value, 'baseValue': base}, cookie=cookie)[0], 200)
+        saved = self.request_json('GET', '/api/kv?key=' + key, cookie=first)[1]['value']
+        self.assertEqual({event['id'] for event in json.loads(saved)[0]['completionEvents']},
+                         {'event-one', 'event-two'})
+
+    def test_concurrent_knowledge_activity_preserves_legacy_and_new_entries(self):
+        old = {'key': 'generation:one', 'title': 'Legacy', 'at': '2026-01-01'}
+        first = {'id': 'first', 'key': 'generation:two', 'at': '2026-01-02'}
+        second = {'id': 'second', 'key': 'generation:three', 'at': '2026-01-03'}
+        for base_activity in (None, [old], [old, old]):
+            base = [{'id': 'task'}]
+            if base_activity is not None:
+                base[0]['knowledgeActivity'] = base_activity
+            prefix = base_activity or []
+            local = [{'id': 'task', 'knowledgeActivity': prefix + [first]}]
+            remote = [{'id': 'task', 'knowledgeActivity': prefix + [second]}]
+            merged = storage._merge_storage_value(base, local, remote, latest_wins=True)
+            self.assertEqual(merged[0]['knowledgeActivity'], prefix + [second, first])
+        deleted = storage._merge_storage_value([{'id': 'task', 'knowledgeActivity': [old]}], [],
+                                               [{'id': 'task', 'knowledgeActivity': [old, second]}],
+                                               latest_wins=True)
+        self.assertEqual(deleted, [])
+
     def test_commit_import_is_unique_across_devices_but_not_projects_or_repositories(self):
         first, second = self.login_cookie(False), self.login_cookie(False)
         original = self.request_json('GET', '/api/kv?key=pd_tasks')[1]['value']

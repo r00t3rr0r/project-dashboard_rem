@@ -534,13 +534,204 @@ test('updating a task stamps completedAt only for newly completed subtasks',()=>
   const data = makeDataLayer();
   const task = data.createTask({id:'task',title:'Aufgabe',status:'in-progress',
     subtasks:[{title:'Alt erledigt',completed:true},{title:'Neu'}]});
+  const firstCompletedAt=task.subtasks[0].completedAt;
+  assert.ok(firstCompletedAt);
   task.subtasks[1].completed = true;
   data.updateTask(task);
-  assert.equal(task.subtasks[0].completedAt,'');
+  assert.equal(task.subtasks[0].completedAt,firstCompletedAt);
   assert.ok(task.subtasks[1].completedAt);
   task.subtasks[1].completed = false;
   data.updateTask(task);
   assert.equal(task.subtasks[1].completedAt,'');
+});
+
+test('completed work survives reopen, reassignment, removal of a subtask and reload until local midnight',()=>{
+  const data=makeDataLayer();
+  data.getEmployees=()=>[{id:'one',name:'Alex'},{id:'two',name:'Bea'}];
+  const task=data.createTask({id:'task',title:'Abschluss',status:'in-progress',assigneeId:'one',employeeName:'Alex',
+    subtasks:[{title:'Zurückgesetzt'},{title:'Entfernt'}]});
+  task.subtasks.forEach(subtask=>{subtask.completed=true;});
+  task.status='done';
+  data.updateTask(task);
+  task.status='in-progress';
+  task.assigneeId='two';
+  task.assigneeIds=['two'];
+  task.employeeName='Bea';
+  task.subtasks[0].completed=false;
+  task.subtasks.pop();
+  data.updateTask(task);
+  data.rehydrate();
+  const saved=data.getTaskById('task');
+  assert.equal(saved.completionEvents.filter(entry=>entry.kind==='task').length,1);
+  assert.equal(saved.completionEvents.filter(entry=>entry.kind==='subtask').length,2);
+  const late=new Date();late.setHours(23,59,59,999);
+  let now=late.getTime();
+  class Clock extends Date {
+    constructor(...args){super(...(args.length?args:[now]));}
+    static now(){return now;}
+  }
+  const {dashboard,teamLoadContainer}=makeDashboard(data,Clock);
+  dashboard.renderTeamLoad();
+  const cards=teamLoadContainer.innerHTML.split('<article');
+  const alex=cards.find(card=>card.includes('>Alex'));
+  const bea=cards.find(card=>card.includes('>Bea'));
+  assert.match(alex,/Heute erledigt[^]*Abschluss[^]*Wieder geöffnet/);
+  assert.match(alex,/Zurückgesetzt/);
+  assert.match(alex,/Entfernt/);
+  assert.doesNotMatch(bea.slice(bea.indexOf('aria-label="Heute erledigte')),/Wieder geöffnet|Zurückgesetzt|Entfernt/);
+  const tomorrow=new Date(late);tomorrow.setDate(tomorrow.getDate()+1);tomorrow.setHours(0,0,0,0);
+  now=tomorrow.getTime();
+  dashboard.renderTeamLoad();
+  const tomorrowDone=teamLoadContainer.innerHTML.split('aria-label="Heute erledigte').slice(1).join('');
+  assert.doesNotMatch(tomorrowDone,/Wieder geöffnet|Zurückgesetzt|Entfernt/);
+});
+
+test('completed subtasks created directly and repeated completions are recorded without duplicates on refresh',()=>{
+  const data=makeDataLayer();
+  data.getEmployees=()=>[{id:'one',name:'Alex'}];
+  const task=data.createTask({id:'task',title:'Direkt erledigt',status:'done',assigneeId:'one',
+    subtasks:[{title:'Schritt',completed:true}]});
+  assert.ok(task.subtasks[0].completedAt);
+  task.subtasks[0].completed=false;
+  data.updateTask(task);
+  task.subtasks[0].completed=true;
+  data.updateTask(task);
+  data.rehydrate();
+  const {dashboard,teamLoadContainer}=makeDashboard(data);
+  dashboard.renderTeamLoad();
+  assert.match(teamLoadContainer.innerHTML,/1 Aufgabe · 2 Teilaufgaben/);
+  assert.equal((teamLoadContainer.innerHTML.match(/title="Schritt"/g)||[]).length,2);
+});
+
+test('legacy completion timestamps and task history survive the first reopening',()=>{
+  const data=makeDataLayer();
+  data.getEmployees=()=>[{id:'one',name:'Alex'}];
+  const at=new Date().toISOString();
+  data.setStoredValue('pd_tasks',JSON.stringify([{id:'old',title:'Alt',status:'done',assigneeId:'one',
+    history:[{status:'in-progress',at:'2020-01-01T00:00:00Z'},{status:'done',at,assigneeId:'one'}],
+    subtasks:[{id:'step',title:'Alter Schritt',completed:true,completedAt:at}]}]));
+  data.rehydrate();
+  const task=data.getTaskById('old');
+  task.status='in-progress';
+  task.subtasks[0].completed=false;
+  task.subtasks[0].completedAt='';
+  data.updateTask(task);
+  data.rehydrate();
+  const {dashboard,teamLoadContainer}=makeDashboard(data);
+  dashboard.renderTeamLoad();
+  assert.match(teamLoadContainer.innerHTML,/Heute erledigt[^]*Alt[^]*Wieder geöffnet[^]*Alter Schritt/);
+});
+
+test('legacy completions retain all original assignees and completion time when reassigned',()=>{
+  const data=makeDataLayer();
+  data.getEmployees=()=>[{id:'one',name:'Alex'},{id:'two',name:'Bea'},{id:'three',name:'Chris'}];
+  const at=new Date().toISOString();
+  data.setStoredValue('pd_tasks',JSON.stringify([{id:'old',title:'Alt',status:'done',completedAt:at,
+    assigneeId:'one',assigneeIds:['one','two'],employeeName:'Alex',
+    history:[{status:'done',at:'2020-01-01T00:00:00Z',assigneeId:'one'}],
+    subtasks:[{id:'step',title:'Alter Schritt',completed:true,completedAt:at}]}]));
+  data.rehydrate();
+  const task=data.getTaskById('old');
+  task.status='in-progress';
+  task.assigneeId='three';
+  task.assigneeIds=['three'];
+  task.employeeName='Chris';
+  task.subtasks[0].completed=false;
+  data.updateTask(task);
+  data.rehydrate();
+  const {dashboard,teamLoadContainer}=makeDashboard(data);
+  dashboard.renderTeamLoad();
+  const cards=teamLoadContainer.innerHTML.split('<article');
+  for(const name of ['Alex','Bea']){
+    const card=cards.find(item=>item.includes('>'+name));
+    assert.match(card,/Heute erledigt[^]*Alt[^]*Wieder geöffnet[^]*Alter Schritt/);
+  }
+  const chris=cards.find(item=>item.includes('>Chris'));
+  assert.doesNotMatch(chris.slice(chris.indexOf('aria-label="Heute erledigte')),/Wieder geöffnet|Alter Schritt/);
+});
+
+test('independent migration of the same legacy completions uses stable event identities',()=>{
+  const at=new Date().toISOString();
+  const stored=JSON.stringify([{id:'old',title:'Alt',status:'done',completedAt:at,assigneeId:'one',
+    history:[{status:'done',at,assigneeId:'one'}],
+    subtasks:[{id:'step',title:'Schritt',completed:true,completedAt:at}]}]);
+  const events=[makeDataLayer(),makeDataLayer()].map(data=>{
+    data.setStoredValue('pd_tasks',stored);
+    data.rehydrate();
+    const task=data.getTaskById('old');
+    data.updateTask(task);
+    return Array.from(task.completionEvents,event=>event.id).sort();
+  });
+  assert.deepEqual(events[0],events[1]);
+  assert.equal(events[0].length,2);
+});
+
+test('imported completion dates remain specific to each commit author',()=>{
+  const data=makeDataLayer();
+  data.getEmployees=()=>[{id:'one',name:'Alex'},{id:'two',name:'Bea'}];
+  const today=new Date(), yesterday=new Date(today);
+  yesterday.setDate(yesterday.getDate()-1);
+  data.createTask({id:'import',title:'Import',status:'done',assigneeId:'one',assigneeIds:['one','two'],
+    githubCommitImport:{commits:[
+      {sha:'a',title:'Alt',date:yesterday.toISOString(),employeeId:'one'},
+      {sha:'b',title:'Neu',date:today.toISOString(),employeeId:'two'}
+    ]}});
+  const {dashboard,teamLoadContainer}=makeDashboard(data);
+  dashboard.renderTeamLoad();
+  const cards=teamLoadContainer.innerHTML.split('<article');
+  const alex=cards.find(card=>card.includes('>Alex'));
+  const bea=cards.find(card=>card.includes('>Bea'));
+  if(alex) assert.doesNotMatch(alex.slice(alex.indexOf('aria-label="Heute erledigte')),/Import/);
+  assert.match(bea,/Heute erledigt[^]*Import/);
+});
+
+test('completed work remains visible while the employee list is unavailable',()=>{
+  const data=makeDataLayer();
+  data.getEmployees=()=>[];
+  const task=data.createTask({id:'task',title:'Fertig',status:'done',assigneeId:'one',employeeName:'Alex',
+    subtasks:[{title:'Erledigt',completed:true}]});
+  task.status='in-progress';
+  task.assigneeId='two';
+  task.assigneeIds=['two'];
+  task.employeeName='Bea';
+  data.updateTask(task);
+  data.rehydrate();
+  const {dashboard,teamLoadContainer}=makeDashboard(data);
+  dashboard.renderTeamLoad();
+  const alex=teamLoadContainer.innerHTML.split('<article').find(card=>card.includes('>Alex'));
+  assert.match(alex,/Heute erledigt[^]*Fertig[^]*Wieder geöffnet[^]*Erledigt/);
+});
+
+test('a stale task draft cannot erase recorded completion events',()=>{
+  const data=makeDataLayer();
+  data.getEmployees=()=>[{id:'one',name:'Alex'}];
+  const task=data.createTask({id:'task',title:'Aufgabe',status:'in-progress',assigneeId:'one',subtasks:[{title:'Schritt'}]});
+  const stale=JSON.parse(JSON.stringify(task));
+  task.status='done';
+  task.subtasks[0].completed=true;
+  data.updateTask(task);
+  stale.description='Nachträglich bearbeitet';
+  data.updateTask(stale);
+  data.rehydrate();
+  const saved=data.getTaskById('task');
+  assert.equal(saved.completionEvents.filter(entry=>entry.kind==='task').length,1);
+  assert.equal(saved.completionEvents.filter(entry=>entry.kind==='subtask').length,1);
+  const {dashboard,teamLoadContainer}=makeDashboard(data);
+  dashboard.renderTeamLoad();
+  assert.match(teamLoadContainer.innerHTML,/Heute erledigt[^]*Aufgabe[^]*Wieder geöffnet[^]*Schritt/);
+});
+
+test('completion without an assignee is shown after an employee is assigned',()=>{
+  const data=makeDataLayer();
+  data.getEmployees=()=>[{id:'one',name:'Alex'}];
+  const task=data.createTask({id:'task',title:'Später zugewiesen',status:'done',subtasks:[{title:'Schritt',completed:true}]});
+  task.assigneeId='one';
+  task.assigneeIds=['one'];
+  data.updateTask(task);
+  data.rehydrate();
+  const {dashboard,teamLoadContainer}=makeDashboard(data);
+  dashboard.renderTeamLoad();
+  assert.match(teamLoadContainer.innerHTML,/Heute erledigt[^]*Später zugewiesen[^]*Schritt/);
 });
 
 test('project progress shows only tasks in progress, regardless of subtasks or recent activity',()=>{

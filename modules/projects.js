@@ -6897,7 +6897,7 @@ function updateKnowledgeTrackingTask(taskId,options){
     var detail=String(change.detail||'');
     if(meaningful&&change.completed&&!subtask.completed&&!/^skipped\b/.test(detail)
       &&!/\bmanuell abgeschlossen\b/.test(detail)){
-      activity.push({key:change.key,title:subtask.title,detail:detail.replace(/^done\s*·?\s*/,'').slice(0,500),
+      activity.push({id:data.generateId(),key:change.key,title:subtask.title,detail:detail.replace(/^done\s*·?\s*/,'').slice(0,500),
         at:new Date().toISOString(),employeeId:String(task.assigneeId||'')});
     }
     subtask.completed=!!change.completed;

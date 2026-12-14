@@ -2490,14 +2490,33 @@
   // Last persisted completion state per subtask; tasks are often mutated in place before
   // updateTask(), so the previous state cannot be read from the task object itself.
   var subtaskCompletionSnapshot = Object.create(null);
+  var subtaskCompletionDetailsSnapshot = Object.create(null);
+  var taskCompletionEventSnapshot = Object.create(null);
+  var taskCompletionStatusSnapshot = Object.create(null);
+  var taskCompletionAssigneeSnapshot = Object.create(null);
 
   function rememberSubtaskCompletion(task) {
     if (!task || !task.id) return;
     var state = Object.create(null);
+    var details = Object.create(null);
     (task.subtasks || []).forEach(function (st) {
-      if (st && st.id) state[String(st.id)] = !!st.completed;
+      if (st && st.id) {
+        state[String(st.id)] = !!st.completed;
+        if (st.completed && st.completedAt) details[String(st.id)] = {
+          id: String(st.id), title: st.title, completedAt: st.completedAt, assigneeId: st.assigneeId,
+          sourceCommitSha: st.sourceCommitSha
+        };
+      }
     });
     subtaskCompletionSnapshot[String(task.id)] = state;
+    subtaskCompletionDetailsSnapshot[String(task.id)] = details;
+    taskCompletionEventSnapshot[String(task.id)] = Array.isArray(task.completionEvents)
+      ? task.completionEvents.map(function (entry) { return Object.assign({}, entry); }) : null;
+    taskCompletionStatusSnapshot[String(task.id)] = task.status || 'backlog';
+    taskCompletionAssigneeSnapshot[String(task.id)] = {
+      ids: taskCompletionAssignees(task), name: String(task.employeeName || task.assigneeName || ''),
+      completedAt: task.completedAt || ''
+    };
   }
 
   function stampSubtaskCompletionTimes(task, nowIso) {
@@ -2507,6 +2526,102 @@
       if (previous && previous[String(st.id)] === true) return;
       st.completedAt = nowIso;
     });
+  }
+
+  function taskCompletionAssignees(task, subtask) {
+    if (subtask && subtask.assigneeId) return [String(subtask.assigneeId)];
+    var ids = (Array.isArray(task.assigneeIds) ? task.assigneeIds : []).concat(task.assigneeId || [], task.employeeId || []);
+    return ids.map(String).filter(function (id, index, list) { return id && list.indexOf(id) === index; });
+  }
+
+  function completionCommitTime(task, subtask, employeeId) {
+    var commits = task.githubCommitImport && Array.isArray(task.githubCommitImport.commits) ? task.githubCommitImport.commits : [];
+    if (subtask) commits = commits.filter(function (commit) { return commit && String(commit.sha || '') === String(subtask.sourceCommitSha || ''); });
+    if (employeeId) {
+      var ownCommits = commits.filter(function (commit) { return commit && String(commit.employeeId || '') === employeeId; });
+      if (ownCommits.length) commits = ownCommits;
+    }
+    return commits.reduce(function (latest, commit) {
+      var at = Date.parse(String(commit && commit.date || ''));
+      return isFinite(at) && at > latest ? at : latest;
+    }, 0);
+  }
+
+  function recordTaskCompletionEvents(task, previousStatus, previousSubtasks, nowIso, created) {
+    var snapshot = taskCompletionEventSnapshot[String(task.id)];
+    var hasEvents = Array.isArray(task.completionEvents) || Array.isArray(snapshot);
+    var events = [], seen = Object.create(null);
+    (Array.isArray(snapshot) ? snapshot : []).concat(Array.isArray(task.completionEvents) ? task.completionEvents : []).forEach(function (entry) {
+      if (!entry || typeof entry !== 'object') return;
+      var key = entry.id ? 'id:' + String(entry.id) : 'legacy:' + JSON.stringify(entry);
+      if (!seen[key]) { seen[key] = true; events.push(entry); }
+    });
+    function add(kind, id, title, at, subtask, previousAssignees, eventId) {
+      events.push({ id: eventId || generateId(), kind: kind, subtaskId: id || '', title: String(title || ''), at: at,
+        assigneeIds: previousAssignees && !(subtask && subtask.assigneeId)
+          ? previousAssignees.ids.slice() : taskCompletionAssignees(task, subtask),
+        sourceCommitSha: subtask ? String(subtask.sourceCommitSha || '') : '',
+        employeeName: subtask && subtask.assigneeId ? '' : (previousAssignees ? previousAssignees.name : String(task.employeeName || task.assigneeName || '')) });
+    }
+    if (!created && !hasEvents) {
+      var history = Array.isArray(task.history) ? task.history : [];
+      var lastDone = -1;
+      history.forEach(function (entry, index) {
+        if (entry && entry.status === 'done' && (!index || !history[index - 1] || history[index - 1].status !== 'done')) lastDone = index;
+      });
+      var oldAssignees = taskCompletionAssigneeSnapshot[String(task.id)];
+      var previousEntry = null;
+      history.forEach(function (entry, index) {
+        if (entry && entry.status === 'done' && (!previousEntry || previousEntry.status !== 'done') && entry.at) {
+          var currentCompletion = index === lastDone && taskCompletionStatusSnapshot[String(task.id)] === 'done' && oldAssignees;
+          events.push({ id: 'legacy-task-' + index + '-' + encodeURIComponent(entry.at), kind: 'task', subtaskId: '', title: task.title,
+            at: currentCompletion && oldAssignees.completedAt ? oldAssignees.completedAt : entry.at,
+            assigneeIds: currentCompletion ? oldAssignees.ids.slice() : (entry.assigneeId ? [String(entry.assigneeId)] : []),
+            employeeName: currentCompletion ? oldAssignees.name : '' });
+        }
+        previousEntry = entry;
+      });
+      if (task.source !== 'project-knowledge-process') {
+        var oldSubtasks = subtaskCompletionDetailsSnapshot[String(task.id)] || {};
+        Object.keys(oldSubtasks).forEach(function (id) {
+          var old = oldSubtasks[id];
+          add('subtask', id, old.title, old.completedAt, old, oldAssignees,
+            'legacy-subtask-' + encodeURIComponent(id) + '-' + encodeURIComponent(old.completedAt));
+        });
+      }
+    }
+    if (task.status === 'done' && previousStatus !== 'done') {
+      var commits = task.githubCommitImport && Array.isArray(task.githubCommitImport.commits) ? task.githubCommitImport.commits : [];
+      var commitAt = created && commits.length ? completionCommitTime(task) : 0;
+      var completedAt = created
+        ? (task.completedAt || (commits.length ? (commitAt ? new Date(commitAt).toISOString() : '') : task.updatedAt || nowIso))
+        : nowIso;
+      if (created && commits.length && !task.completedAt) {
+        var commitAssignees = taskCompletionAssignees(task);
+        commits.forEach(function (commit) {
+          var id = String(commit && commit.employeeId || '').trim();
+          if (id && commitAssignees.indexOf(id) === -1) commitAssignees.push(id);
+        });
+        if (commitAssignees.length) {
+          commitAssignees.forEach(function (id) {
+            var ownAt = completionCommitTime(task, null, id);
+            if (ownAt) add('task', '', task.title, new Date(ownAt).toISOString(), null, { ids: [id], name: '' });
+          });
+        } else if (completedAt) add('task', '', task.title, completedAt);
+      } else if (completedAt) add('task', '', task.title, completedAt);
+    }
+    if (task.source !== 'project-knowledge-process') {
+      (task.subtasks || []).forEach(function (subtask) {
+        if (!subtask.completed || previousSubtasks && previousSubtasks[String(subtask.id)] === true) return;
+        var commitAt = subtask.sourceCommitSha ? completionCommitTime(task, subtask) : 0;
+        var at = subtask.completedAt || (subtask.sourceCommitSha
+          ? (commitAt ? new Date(commitAt).toISOString() : '') : (created ? subtask.createdAt || nowIso : nowIso));
+        if (!at) return;
+        if (!subtask.completedAt) subtask.completedAt = at;
+        add('subtask', String(subtask.id), subtask.title, at, subtask);
+      });
+    }
+    task.completionEvents = events;
   }
 
   function normalizeTasksCollection() {
@@ -3114,6 +3229,7 @@
       if (!task.createdAt) task.createdAt = nowIso;
       if (!task.updatedAt) task.updatedAt = task.createdAt;
       task = normalizeTask(task);
+      recordTaskCompletionEvents(task, '', null, nowIso, true);
       rememberSubtaskCompletion(task);
       updateTaskAssignmentResponses(task, null);
       return task;
@@ -3141,9 +3257,15 @@
     var idx = tasks.findIndex(function (t) { return t.id === task.id; });
     if (idx !== -1) {
       var previousTask = tasks[idx];
+      var previousHistory = getLatestTaskHistorySnapshot(task);
+      var previousSubtasks = subtaskCompletionSnapshot[String(task.id)];
+      if (!Array.isArray(task.completionEvents) && Array.isArray(previousTask.completionEvents))
+        task.completionEvents = previousTask.completionEvents.slice();
       task.updatedAt = new Date().toISOString();
       task = normalizeTask(task);
       stampSubtaskCompletionTimes(task, task.updatedAt);
+      recordTaskCompletionEvents(task, taskCompletionStatusSnapshot[String(task.id)] ||
+        (previousHistory ? previousHistory.status : ''), previousSubtasks, task.updatedAt, false);
       rememberSubtaskCompletion(task);
       updateTaskAssignmentResponses(task, previousTask);
       appendTaskHistoryUpdate(task);
@@ -3172,6 +3294,11 @@
     var idx = tasks.findIndex(function (t) { return t.id === id; });
     if (idx !== -1) {
       tasks.splice(idx, 1);
+      delete subtaskCompletionSnapshot[String(id)];
+      delete subtaskCompletionDetailsSnapshot[String(id)];
+      delete taskCompletionEventSnapshot[String(id)];
+      delete taskCompletionStatusSnapshot[String(id)];
+      delete taskCompletionAssigneeSnapshot[String(id)];
       reconcileTaskDependencies();
       var calendarChanged = removeTaskCalendarEvents(id);
       saveTasks();
