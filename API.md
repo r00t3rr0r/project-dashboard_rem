@@ -218,12 +218,14 @@ Geschuetzte Storage-Endpunkte erwarten ein gueltiges HttpOnly-Sitzungscookie. `P
 |----------|--------------|
 | `GET /api/kv` | Vollstaendiger KV-Snapshot mit ETag-/Gzip-Unterstuetzung |
 | `GET /api/kv?key=pd_tasks` | Einzelwert als `{ key, exists, value, updatedAt }` |
-| `POST /api/kv` | Wert setzen/loeschen: `{key, value, baseValue}`; `baseValue` ist der zuletzt gelesene Wert bzw. `null`, wenn der Key fehlte. Antwort `{ok, key, value}` enthaelt den tatsaechlich gespeicherten Wert. Fehlender Ausgangsstand: HTTP 428. `{clear:true}` leert weiterhin den gesamten Storage. |
+| `POST /api/kv` | Wert setzen/loeschen: `{key, value, baseValue}`; `baseValue` ist der zuletzt gelesene Wert bzw. `null`, wenn der Key fehlte. Antwort `{ok, key, value}` enthaelt den tatsaechlich gespeicherten Wert. Fehlender Ausgangsstand: HTTP 428. `{clear:true}` leert den gesamten Storage und ist Administratoren vorbehalten. |
 | `GET /api/kv/stream` | SSE-Ereignisse mit `action`, `key`, `seq` und `updatedAt` |
 
 Schnelle Ereignisfolgen werden clientseitig je Key zusammengefuehrt und geordnet abgearbeitet. `clear` und unbekannte Ereignisse fallen auf einen Vollsnapshot zurueck.
 
 Die Pruefung und Zusammenfuehrung erfolgen atomar. Unabhaengige Objektfelder und Eintraege von Arrays mit eindeutiger `id` werden aus Ausgangsstand, lokalem und aktuellem Serverstand zusammengefuehrt. Bei konkurrierenden Aenderungen derselben Eigenschaft gewinnt der zuletzt vom Server verarbeitete Schreibvorgang; unabhaengige Aenderungen des anderen Standes bleiben erhalten. Bei Aenderung gegen Loeschung wird ebenfalls der zuletzt verarbeitete Vorgang angewandt. Nicht eindeutig identifizierbare oder umsortierte Arrays werden als Ganzes nach dieser Regel behandelt. Der Server liefert den tatsaechlich zusammengefuehrten Wert zurueck, den der Browser sofort uebernimmt. Das verhindert normale KV-Speicherkonflikte, kann aber bei gleichzeitig unterschiedlichen Aenderungen desselben Wertes die fruehere Aenderung ersetzen. Ereigniszeitstempel (`updatedAt`, `dashboardPresenceAt`) behalten weiterhin den groesseren Zeitwert. Explizite fachliche Ablehnungen (zum Beispiel doppelter Commit-Import) bleiben HTTP 409, werden aber nicht als Synchronisationskonflikt klassifiziert. Alte Clients ohne `baseValue` muessen neu geladen werden. Ausdrueckliches Leeren des gesamten Storage ist kein konfliktgeschuetztes Zusammenfuehren.
+
+Bei `pd_employees` duerfen nur Administratoren Mitarbeiter hinzufuegen oder entfernen, Rollen oder fremde Anmeldedaten aendern. Andere Mitarbeiter duerfen ihre eigenen Login-Daten und Profilfelder bearbeiten, aber keine fremden GitHub-Tokens oder KI-Schluessel aendern. Die Berechtigungspruefung erfolgt nach der Zusammenfuehrung atomar gegen den aktuellen Stand; unzulaessige Aenderungen ergeben HTTP 403. Diese Schreibbeschraenkung schuetzt nicht die Vertraulichkeit der weiterhin gemeinsam lesbaren KV-Daten.
 
 Für `pd_tasks` wird außerdem innerhalb derselben SQLite-Transaktion geprüft, ob ein
 GitHub-Commit (`githubCommitImport`, vollständiger SHA) neu mehreren Aufgaben desselben

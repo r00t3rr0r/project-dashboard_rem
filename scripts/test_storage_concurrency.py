@@ -262,6 +262,80 @@ class StorageConcurrencyTest(unittest.TestCase):
                 urllib.request.urlopen(request, timeout=10)
             self.assertEqual(caught.exception.code, 401)
 
+    def test_employee_cannot_change_authentication_or_roles_of_other_accounts(self):
+        conn = storage.open_db_connection()
+        old = conn.execute('SELECT value, updatedAt FROM kv_store WHERE key = ?', ('pd_employees',)).fetchone()
+        employees = json.loads(old[0])
+        employees[0]['github'] = {'privateAccessToken': 'admin-test-token'}
+        employees[0]['aiKeys'] = {'openai': 'admin-test-key'}
+        employees.append({'id': 'test-employee', 'name': 'Employee',
+                          'auth': {'accessLevel': 'employee', 'login': {
+                              'enabled': True, 'username': 'test.employee',
+                              'passwordHash': hashlib.sha256(b'employee-password').hexdigest()}}})
+        base = json.dumps(employees)
+        conn.execute('UPDATE kv_store SET value=? WHERE key=?', (base, 'pd_employees'))
+        conn.commit()
+        conn.close()
+        try:
+            cookie = self.employee_cookie()
+            for alteration in ('own-role', 'admin-password', 'delete-admin', 'admin-token', 'admin-ai-key', 'duplicate'):
+                modified = json.loads(base)
+                if alteration == 'own-role':
+                    modified[1]['auth']['accessLevel'] = 'admin'
+                elif alteration == 'admin-password':
+                    modified[0]['auth']['login']['passwordHash'] = 'replacement'
+                elif alteration == 'delete-admin':
+                    modified.pop(0)
+                elif alteration == 'admin-token':
+                    modified[0]['github']['privateAccessToken'] = 'replacement'
+                elif alteration == 'admin-ai-key':
+                    modified[0]['aiKeys']['openai'] = 'replacement'
+                else:
+                    modified.append(modified[0])
+                with self.subTest(alteration=alteration):
+                    with self.assertRaises(urllib.error.HTTPError) as caught:
+                        self.request_json('POST', '/api/kv', {'key': 'pd_employees', 'value': json.dumps(modified),
+                                                              'baseValue': base}, cookie=cookie)
+                    self.assertEqual(caught.exception.code, 403)
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.request_json('POST', '/api/kv', {'clear': True}, cookie=cookie)
+            self.assertEqual(caught.exception.code, 403)
+
+            modified = json.loads(base)
+            modified[1]['currentActivity'] = 'Eigene Tätigkeit'
+            status, result = self.request_json('POST', '/api/kv', {'key': 'pd_employees',
+                'value': json.dumps(modified), 'baseValue': base}, cookie=cookie)
+            self.assertEqual(status, 200)
+            stale = json.loads(base)
+            stale[1]['auth']['accessLevel'] = 'admin'
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.request_json('POST', '/api/kv', {'key': 'pd_employees', 'value': json.dumps(stale),
+                                                      'baseValue': base}, cookie=cookie)
+            self.assertEqual(caught.exception.code, 403)
+            modified = json.loads(result['value'])
+            modified[1]['auth']['login']['username'] = 'new.employee'
+            modified[1]['auth']['login']['passwordHash'] = hashlib.sha256(b'new-password').hexdigest()
+            status, result = self.request_json('POST', '/api/kv', {'key': 'pd_employees',
+                'value': json.dumps(modified), 'baseValue': result['value']}, cookie=cookie)
+            self.assertEqual(status, 200)
+            request = urllib.request.Request(self.base_url + '/api/auth/login', data=json.dumps({
+                'username': 'new.employee', 'password': 'new-password'
+            }).encode(), headers={'Content-Type': 'application/json'})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                self.assertEqual(response.status, 200)
+
+            modified = json.loads(result['value'])
+            modified[1]['auth']['accessLevel'] = 'admin'
+            status, result = self.request_json('POST', '/api/kv', {'key': 'pd_employees',
+                'value': json.dumps(modified), 'baseValue': result['value']})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(result['value'])[1]['auth']['accessLevel'], 'admin')
+        finally:
+            conn = storage.open_db_connection()
+            conn.execute('UPDATE kv_store SET value=?, updatedAt=? WHERE key=?', (*old, 'pd_employees'))
+            conn.commit()
+            conn.close()
+
     def test_knowledge_run_status_lifecycle_and_expiry(self):
         steps = [{'title': str(index), 'status': 'pending'} for index in range(7)]
         payload = {'runId': 'run-1', 'projectId': 'p1', 'percent': 23,

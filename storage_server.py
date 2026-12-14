@@ -1203,8 +1203,13 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
 
         if payload.get('clear') is True:
+            if not self._require_admin():
+                return
             try:
                 self._clear_all_values()
+            except PermissionError as exc:
+                self._send_json({'error': str(exc)}, status=403)
+                return
             except Exception as exc:
                 print('[Storage] Durable clear failed: ' + str(exc))
                 self._send_json({'error': 'Serverseitige Speicherung fehlgeschlagen.'}, status=500)
@@ -1230,6 +1235,9 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         try:
             saved_value = self._write_value(key, value, payload['baseValue'], True)
+        except PermissionError as exc:
+            self._send_json({'error': str(exc)}, status=403)
+            return
         except StorageConflict as exc:
             self._send_json({'error': str(exc) or 'Der Schreibvorgang wurde aus fachlichen Gruenden abgewiesen.',
                              'conflict': False}, status=409)
@@ -4587,6 +4595,64 @@ class StorageHandler(BaseHTTPRequestHandler):
             KV_SNAPSHOT_REVISION += 1
             KV_SNAPSHOT_METADATA = None
 
+    def _authorize_employee_write(self, previous, proposed):
+        def employees(value):
+            try:
+                data = json.loads(value)
+            except (TypeError, ValueError):
+                raise PermissionError('Ungueltige Mitarbeiterdaten.')
+            if not isinstance(data, list):
+                raise PermissionError('Ungueltige Mitarbeiterdaten.')
+            result = {}
+            for item in data:
+                if not isinstance(item, dict) or not item.get('id') or str(item['id']) in result:
+                    raise PermissionError('Ungueltige Mitarbeiterdaten.')
+                result[str(item['id'])] = item
+            return result
+
+        before = employees(previous)
+        session = getattr(self, '_verified_session', None)
+        actor_id = str(session[0]) if session else ''
+        actor = before.get(actor_id) or {}
+        actor_auth = actor.get('auth') or {}
+        actor_login = actor_auth.get('login') or {}
+        password_tag = hashlib.sha256(str(actor_login.get('passwordHash', '')).encode()).hexdigest()
+        if not session or not actor_login.get('enabled') or not hmac.compare_digest(password_tag, session[2]):
+            raise PermissionError('Anmeldung nicht mehr gueltig.')
+        if actor_auth.get('accessLevel') == 'admin':
+            return
+        after = employees(proposed)
+        if before.keys() != after.keys():
+            raise PermissionError('Nur Administratoren duerfen Mitarbeiter anlegen oder entfernen.')
+
+        def auth_fields(employee, own):
+            auth = employee.get('auth') or {}
+            if not isinstance(auth, dict):
+                raise PermissionError('Ungueltige Mitarbeiterdaten.')
+            auth = dict(auth)
+            login = auth.get('login') or {}
+            if not isinstance(login, dict):
+                raise PermissionError('Ungueltige Mitarbeiterdaten.')
+            login = dict(login)
+            if own:
+                login.pop('username', None)
+                login.pop('passwordHash', None)
+            auth['login'] = login
+            return auth
+
+        for employee_id, previous_employee in before.items():
+            proposed_employee = after[employee_id]
+            own = employee_id == actor_id
+            if auth_fields(previous_employee, own) != auth_fields(proposed_employee, own):
+                raise PermissionError('Keine Berechtigung fuer diese Anmeldedaten oder Rolle.')
+            if not own:
+                old_github = previous_employee.get('github') or {}
+                new_github = proposed_employee.get('github') or {}
+                if (not isinstance(old_github, dict) or not isinstance(new_github, dict)
+                        or old_github.get('privateAccessToken') != new_github.get('privateAccessToken')
+                        or previous_employee.get('aiKeys') != proposed_employee.get('aiKeys')):
+                    raise PermissionError('Keine Berechtigung fuer fremde Zugangsdaten.')
+
     def _write_value(self, key, value, base_value=None, check_base=False):
         with STORAGE_LOCK:
             conn = open_db_connection(DB_PATH)
@@ -4595,6 +4661,8 @@ class StorageHandler(BaseHTTPRequestHandler):
                 if check_base:
                     row = conn.execute('SELECT value FROM kv_store WHERE key = ?', (key,)).fetchone()
                     value = _merge_storage_text(base_value, value, row[0] if row else None, latest_wins=True)
+                    if key == 'pd_employees':
+                        self._authorize_employee_write(row[0] if row else None, value)
                     if key == 'pd_tasks' and value is not None:
                         previous_owners = _commit_import_owners(row[0] if row else None)
                         for commit, owners in _commit_import_owners(value).items():
@@ -4618,6 +4686,9 @@ class StorageHandler(BaseHTTPRequestHandler):
         with STORAGE_LOCK:
             conn = open_db_connection(DB_PATH)
             try:
+                conn.execute('BEGIN IMMEDIATE')
+                row = conn.execute('SELECT value FROM kv_store WHERE key = ?', ('pd_employees',)).fetchone()
+                self._authorize_employee_write(row[0] if row else None, '[]')
                 conn.execute('DELETE FROM kv_store')
                 _commit_durably(conn)
             finally:
