@@ -50,7 +50,8 @@ function makeDashboard(data, DateCtor) {
     addEventListener(){},
     classList:{toggle(){}}
   };
-  container.querySelectorAll = selector=>(selector.includes('commits-more')?container.expandedCommitTaskIds:container.expandedSubtaskTaskIds).map(taskId=>({
+  container.querySelectorAll = selector=>(selector.includes('commits-more')?container.expandedCommitTaskIds:
+    (selector.includes('dashboard-subtasks-more')?container.expandedSubtaskTaskIds:[])).map(taskId=>({
     getAttribute:()=>taskId
   }));
   const teamLoadContainer = {innerHTML:'',expandedSubtaskTaskIds:[]};
@@ -94,6 +95,54 @@ test('team load lists answered Projektwissen questions as a completed task with 
   assert.match(html,/Heute erledigt<\/span><span class="team-load-section-count is-done">1</);
   assert.match(html,/1 Aufgabe · 2 Teilaufgaben/);
   assert.match(html,/team-load-done-item is-task[^]*Rückfragen der KI beantwortet[^]*Teilaufgabe[^]*Welche DB\?[^]*Welcher Cache\?/);
+});
+
+test('team load shows repeated knowledge milestones and details without treating an ongoing task as done',()=>{
+  const data=makeDataLayer();
+  data.getEmployees=()=>[{id:'employee',name:'Alex'},{id:'other',name:'Bea'}];
+  data.createProject({id:'project',title:'Projekt & Team'});
+  const today=new Date(),earlier=new Date(today.getTime()-1000),yesterday=new Date(today.getTime()-86400000);
+  data.createTask({id:'knowledge',title:'Projektwissen "Demo"',projectId:'project',status:'in-progress',assigneeId:'employee',
+    source:'project-knowledge-process',
+    knowledgeActivity:[
+      {key:'phase:goal:document',title:'Bereichsdokument',detail:'Datei erstellt',at:earlier.toISOString(),employeeId:'employee'},
+      {key:'phase:goal:document',title:'Bereichsdokument',detail:'Datei <aktualisiert>',at:today.toISOString(),employeeId:'employee'},
+      {key:'generation:save',title:'Alter Stand',at:yesterday.toISOString(),employeeId:'employee'},
+      {key:'generation:scan',title:'Anderer Mitarbeiter',at:today.toISOString(),employeeId:'other'}
+    ],
+    knowledgeProgressDetails:{'phase:goal:document':'done · Datei aktualisiert','phase:goal:repo':'skipped · Kein Repository'},
+    subtasks:[
+      {knowledgeKey:'phase:goal:document',title:'Bereichsdokument',completed:false},
+      {knowledgeKey:'phase:goal:repo',title:'Übersprungen',completed:true,completedAt:today.toISOString()},
+      {knowledgeKey:'buildout:goal',title:'Offener Bereich',completed:false}
+    ]});
+  data.rehydrate();
+  const {dashboard,teamLoadContainer}=makeDashboard(data);
+  dashboard.renderTeamLoad();
+  const html=teamLoadContainer.innerHTML;
+  const alex=html.slice(0,html.indexOf('<article class="team-load-card"',html.indexOf('<article class="team-load-card"')+1));
+  const bea=html.slice(alex.length);
+  assert.match(alex,/team-load-done-item is-progress/);
+  assert.match(alex,/2 Wissensschritte/);
+  assert.match(alex,/Datei &lt;aktualisiert&gt;/);
+  assert.match(alex,/Datei erstellt/);
+  assert(alex.indexOf('Datei &lt;aktualisiert&gt;')<alex.indexOf('Datei erstellt'));
+  assert.doesNotMatch(alex,/Alter Stand|Anderer Mitarbeiter|Übersprungen/);
+  assert.match(bea,/Anderer Mitarbeiter/);
+  assert.equal((alex.match(/class="team-load-done-step is-knowledge"/g)||[]).length,2);
+  assert.match(alex,/data-open-done-task="knowledge" data-focus-subtask=/);
+});
+
+test('team load shows previously completed knowledge steps when no activity log exists',()=>{
+  const data=makeDataLayer();
+  data.getEmployees=()=>[{id:'employee',name:'Alex'}];
+  data.createTask({id:'legacy',title:'Projektwissen',source:'project-knowledge-process',status:'in-progress',assigneeId:'employee',
+    knowledgeProgressDetails:{'generation:save':'done · Rohdatei gespeichert'},
+    subtasks:[{knowledgeKey:'generation:save',title:'Wissensdatei speichern',completed:true,completedAt:new Date().toISOString()}]});
+  const {dashboard,teamLoadContainer}=makeDashboard(data);
+  dashboard.renderTeamLoad();
+  assert.match(teamLoadContainer.innerHTML,/1 Wissensschritt/);
+  assert.match(teamLoadContainer.innerHTML,/Rohdatei gespeichert/);
 });
 
 test('team load shows Projektwissen work as the current status of the reporting employee',()=>{

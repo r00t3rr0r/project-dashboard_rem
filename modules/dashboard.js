@@ -2520,13 +2520,25 @@
     var employeeName = String(employee && employee.name || '').trim().toLowerCase();
     var doneTasks = getEmployeeCompletedTodayTasks(employee, tasks, todayKey);
     var groups = [];
-    var counts = { tasks: 0, subtasks: 0, commits: 0 };
+    var counts = { tasks: 0, subtasks: 0, commits: 0, knowledge: 0 };
 
     (tasks || []).forEach(function(task) {
       if (!task) return;
       var isDone = doneTasks.indexOf(task) !== -1;
       var steps = [];
       var importedShas = Object.create(null);
+      var knowledgeKeys = Object.create(null);
+      if (task.source === 'project-knowledge-process') {
+        (Array.isArray(task.knowledgeActivity) ? task.knowledgeActivity : []).forEach(function(entry) {
+          if (!entry || !entry.key || !isTimestampOnDay(parseCompletionTimestamp(entry.at), todayKey)) return;
+          if (!matchesEmployee(employeeId, employeeName, entry.employeeId ? [String(entry.employeeId)] : getTaskAssigneeIdList(task),
+            entry.employeeId ? '' : (task.employeeName || task.assigneeName))) return;
+          var subtask = (task.subtasks || []).find(function(item) { return item && item.knowledgeKey === entry.key; });
+          knowledgeKeys[entry.key] = true;
+          steps.push({ type: 'knowledge', title: String(entry.title || 'Projektwissen'), detail: String(entry.detail || ''),
+            at: parseCompletionTimestamp(entry.at), subtaskId: subtask ? String(subtask.id || '') : '' });
+        });
+      }
 
       getTaskImportedCommits(task).forEach(function(commit) {
         importedShas[String(commit.sha || '')] = true;
@@ -2539,16 +2551,24 @@
 
       (Array.isArray(task.subtasks) ? task.subtasks : []).forEach(function(subtask) {
         if (!subtask || !subtask.completed) return;
+        if (task.source === 'project-knowledge-process') {
+          var key = String(subtask.knowledgeKey || '');
+          var detail = String(task.knowledgeProgressDetails && task.knowledgeProgressDetails[key] || '');
+          if (!key || knowledgeKeys[key] || /^skipped\b/.test(detail) || /\bmanuell abgeschlossen\b/.test(detail)) return;
+          if (key.indexOf('generation:') !== 0 && key.indexOf('buildout:') !== 0 && !/^phase:[^:]+:(document|progress)$/.test(key)) return;
+        }
         if (subtask.sourceCommitSha && importedShas[String(subtask.sourceCommitSha)]) return;
         var completion = getSubtaskCompletionDetails(task, subtask);
         if (!isTimestampOnDay(completion.at, todayKey)) return;
         var assigneeName = completion.ownAssignee ? '' : (task.employeeName || task.assigneeName);
         if (!matchesEmployee(employeeId, employeeName, completion.assigneeIds, assigneeName)) return;
-        steps.push({ type: 'subtask', title: getSubtaskStepTitle(subtask), at: completion.at, subtaskId: String(subtask.id || '') });
+        steps.push({ type: task.source === 'project-knowledge-process' ? 'knowledge' : 'subtask',
+          title: getSubtaskStepTitle(subtask), at: completion.at, subtaskId: String(subtask.id || ''),
+          detail: task.source === 'project-knowledge-process' ? detail.replace(/^done\s*·?\s*/, '') : '' });
       });
 
       if (!isDone && !steps.length) return;
-      steps.sort(function(a, b) { return a.at - b.at; });
+      steps.sort(function(a, b) { return task.source === 'project-knowledge-process' ? b.at - a.at : a.at - b.at; });
       var latestStepAt = steps.reduce(function(max, step) { return Math.max(max, step.at); }, 0);
       var subtasks = Array.isArray(task.subtasks) ? task.subtasks : [];
       groups.push({
@@ -2560,7 +2580,7 @@
         subtaskDone: subtasks.filter(function(subtask) { return subtask && subtask.completed; }).length
       });
       if (isDone) counts.tasks++;
-      steps.forEach(function(step) { counts[step.type === 'commit' ? 'commits' : 'subtasks']++; });
+      steps.forEach(function(step) { counts[step.type === 'commit' ? 'commits' : (step.type === 'knowledge' ? 'knowledge' : 'subtasks')]++; });
     });
 
     var commitsByProject = Object.create(null);
@@ -2763,7 +2783,7 @@
       return ' data-open-done-commit="' + escapeHtml(step ? step.sha : '') + '" data-project-id="' + escapeHtml(String(group.project && group.project.id || '')) + '"';
     }
     var attrs = ' data-open-done-task="' + escapeHtml(String(group.task.id || '')) + '"';
-    if (step && step.type === 'subtask' && step.subtaskId) attrs += ' data-focus-subtask="' + escapeHtml(step.subtaskId) + '"';
+    if (step && (step.type === 'subtask' || step.type === 'knowledge') && step.subtaskId) attrs += ' data-focus-subtask="' + escapeHtml(step.subtaskId) + '"';
     if (step && step.type === 'commit' && step.sha) attrs += ' data-focus-sha="' + escapeHtml(step.sha) + '"';
     return attrs;
   }
@@ -2782,10 +2802,17 @@
         var branchLabel = step.branches.join(', ');
         html += '<span class="team-load-done-step-branch" title="Branch: ' + escapeHtml(branchLabel) + '"><span class="material-symbols-rounded" aria-hidden="true">call_split</span>' + escapeHtml(step.branches[0]) + (step.branches.length > 1 ? ' +' + (step.branches.length - 1) : '') + '</span>';
       }
+    } else if (step.type === 'knowledge') {
+      html += '<span class="team-load-done-step-badge">Projektwissen</span>';
     } else {
       html += '<span class="team-load-done-step-badge">Teilaufgabe</span>';
     }
+    if (step.type === 'knowledge') html += '<span class="team-load-done-step-copy">';
     html += '<button type="button" class="team-load-done-step-title team-load-done-open"' + buildTeamLoadDoneOpenAttrs(group, step) + ' title="' + escapeHtml(step.title) + '">' + escapeHtml(step.title) + '</button>';
+    if (step.type === 'knowledge') {
+      if (step.detail) html += '<span class="team-load-done-step-detail" title="' + escapeHtml(step.detail) + '">' + escapeHtml(step.detail) + '</span>';
+      html += '</span>';
+    }
     return html + '</li>';
   }
 
@@ -3199,6 +3226,7 @@
       var summaryParts = [];
       if (dailyLog.counts.tasks) summaryParts.push(dailyLog.counts.tasks + (dailyLog.counts.tasks === 1 ? ' Aufgabe' : ' Aufgaben'));
       if (dailyLog.counts.subtasks) summaryParts.push(dailyLog.counts.subtasks + (dailyLog.counts.subtasks === 1 ? ' Teilaufgabe' : ' Teilaufgaben'));
+      if (dailyLog.counts.knowledge) summaryParts.push(dailyLog.counts.knowledge + (dailyLog.counts.knowledge === 1 ? ' Wissensschritt' : ' Wissensschritte'));
       if (dailyLog.counts.commits) summaryParts.push(dailyLog.counts.commits + (dailyLog.counts.commits === 1 ? ' Commit' : ' Commits'));
 
       html += '<section class="team-load-done-section" aria-label="Heute erledigte Aufgaben und Entwicklungsschritte">';

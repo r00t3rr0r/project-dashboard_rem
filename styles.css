@@ -4729,6 +4729,21 @@ a.team-load-done-step-sha:hover {
   white-space: nowrap;
 }
 
+.team-load-done-step-copy {
+  display: grid;
+  min-width: 0;
+  gap: 0.1rem;
+}
+
+.team-load-done-step-detail {
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
 .team-load-done-section button.team-load-done-open,
 body.light-mode .team-load-done-section button.team-load-done-open {
   display: block;

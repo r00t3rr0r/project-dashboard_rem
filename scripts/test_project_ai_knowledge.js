@@ -1901,6 +1901,7 @@ test('Erzeugung und Wissensaufbau dokumentieren Fortschritt und Dateien in der A
   const raw=task.attachments.find(entry=>entry.knowledgeDocumentId==='raw');
   assert.equal(raw.url,'/api/ai/project-knowledge?projectId=p1');
   assert.equal(raw.dataUrl,'');
+  assert(task.knowledgeActivity.some(entry=>entry.key==='generation:save'&&entry.employeeId==='e1'&&entry.at));
   task.description+='\n\nEigene Notiz';
 
   delete h.project.github;
@@ -1922,6 +1923,16 @@ test('Erzeugung und Wissensaufbau dokumentieren Fortschritt und Dateien in der A
   assert(task.attachments.some(entry=>/Wissensbasis-01-/.test(entry.name)&&decodeURIComponent(entry.dataUrl).includes('Projektziel.')));
   assert(task.attachments.some(entry=>entry.name==='Wissensbasis-00-Index.md'));
   assert(task.attachments.some(entry=>entry.knowledgeDocumentId==='raw'));
+  assert(task.knowledgeActivity.some(entry=>entry.key==='phase:goal:document'&&/erstellt/.test(entry.detail)));
+  assert(task.knowledgeActivity.some(entry=>entry.key==='phase:goal:progress'&&/Ziel erfasst/.test(entry.detail)));
+  assert(!task.knowledgeActivity.some(entry=>/^skipped\b/.test(entry.detail)));
+
+  h.window.LocalOllama.generate=async()=>({markdown:'===DOKUMENT===\n# Ziel\nProjektziel erweitert.\n===ZUSAMMENFASSUNG===\nZiel erweitert.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'});
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-run':null})}});
+  await flush();
+  const documents=h.tasks[0].knowledgeActivity.filter(entry=>entry.key==='phase:goal:document');
+  assert.equal(documents.length,2);
+  assert.match(documents[1].detail,/aktualisiert/);
 });
 
 test('Prozessaufgabe wird erst nach Abschluss aller Wissensbereiche erledigt',async()=>{
@@ -1967,6 +1978,7 @@ test('Manueller Abschluss kennzeichnet fehlgeschlagene Prozessphasen und schlie�
   assert.equal(h.tasks[0].status,'done');
   assert(h.tasks[0].subtasks.every(entry=>entry.completed));
   assert.match(h.tasks[0].description,/Bereich manuell abgeschlossen/);
+  assert(!h.tasks[0].knowledgeActivity.some(entry=>entry.key==='phase:goal:document'));
 });
 
 test('Fehler und nicht bestätigte Projektverknüpfungen bleiben in der Prozessaufgabe offen',async()=>{
