@@ -76,6 +76,53 @@ function makeDashboard(data, DateCtor) {
   return {dashboard:window.DashboardManager,container,teamLoadContainer,knowledge:window.testKnowledge};
 }
 
+test('workflow history survives more than 200 edits, stale drafts and rehydration',()=>{
+  const data=makeDataLayer();
+  const history=Array.from({length:205},(_,index)=>({id:'h'+index,type:'updated',
+    at:new Date(Date.UTC(2020,0,1,index)).toISOString(),status:'in-progress',progress:0,assigneeId:'one'}));
+  data.setStoredValue('pd_tasks',JSON.stringify([{id:'long',title:'Historie',status:'in-progress',
+    assigneeId:'one',history}]));
+  data.rehydrate();
+  const task=data.getTaskById('long');
+  assert.equal(task.history.length,205);
+  const stale=JSON.parse(JSON.stringify(task));
+  task.progress=10;
+  data.updateTask(task);
+  const newId=task.history[task.history.length-1].id;
+  stale.title='Neu';
+  data.updateTask(stale);
+  data.rehydrate();
+  const saved=data.getTaskById('long');
+  assert(saved.history.some(entry=>entry.id==='h0'));
+  assert(saved.history.some(entry=>entry.id===newId));
+  assert.equal(saved.history.length,207);
+});
+
+test('workflow history retains all employees assigned at the time of each change',()=>{
+  const data=makeDataLayer();
+  const task=data.createTask({id:'team',title:'Team',status:'in-progress',
+    assigneeId:'one',assigneeIds:['one','two']});
+  task.assigneeId='three';
+  task.assigneeIds=['three'];
+  data.updateTask(task);
+  data.rehydrate();
+  const history=data.getTaskById('team').history;
+  assert.equal(history[0].assigneeIds.join(','),'one,two');
+  assert.equal(history[history.length-1].assigneeIds.join(','),'three');
+});
+
+test('independent loading of an older task creates the same history seed',()=>{
+  const stored=JSON.stringify([{id:'old',title:'Alt',status:'in-progress',assigneeId:'one',
+    createdAt:'2020-01-01T10:00:00Z',updatedAt:'2020-01-02T10:00:00Z'}]);
+  const ids=[makeDataLayer(),makeDataLayer()].map(data=>{
+    data.setStoredValue('pd_tasks',stored);
+    data.rehydrate();
+    return Array.from(data.getTaskById('old').history,entry=>entry.id);
+  });
+  assert.deepEqual(ids[0],ids[1]);
+  assert.equal(ids[0].length,2);
+});
+
 test('team load lists answered Projektwissen questions as a completed task with subtasks',()=>{
   const data = makeDataLayer();
   data.getEmployees = ()=>[{id:'employee',name:'Alex'}];

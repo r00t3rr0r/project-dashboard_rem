@@ -43,6 +43,16 @@ test('calendar activity chips show the project and distinguish missing assignmen
   assert.equal(badge('deleted').children[1].textContent,'Projekt: Unbekanntes Projekt');
 });
 
+test('recovered completion with unknown progress does not invent a percentage',()=>{
+  const {api,list}=harness();
+  const entry={...activity('p1'),type:'completed',progress:null,completionRecord:true};
+  const chip=api.createDayActivityChip(entry);
+  assert.match(chip.children[3].innerHTML,/Fortschritt nicht dokumentiert/);
+  assert.equal(chip.children.length,4);
+  api.renderActivityList(new Date(2020,0,1),[entry]);
+  assert.match(list.innerHTML,/Ø Fortschritt<\/span><strong>–</);
+});
+
 function graphBodies(list) {
   const wrap=list.children.find(child=>child.className==='calendar-gitgraph-wrap');
   return wrap.children[1].children.filter(row=>row.children[2].innerHTML.includes('calendar-gitgraph-badge'));

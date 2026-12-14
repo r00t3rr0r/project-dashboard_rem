@@ -57,6 +57,43 @@ test('project colors are exposed from the calendar legend mapping',()=>{
   assert.equal(window.CalendarModule.getProjectColor('p2'),'var(--accent-red)');
 });
 
+test('workflow keeps completion after reopening and retains historical employee attribution',()=>{
+  const task={id:'t1',title:'Alte Aufgabe',projectId:'p1',status:'in-progress',assigneeId:'bob',assigneeIds:['bob'],
+    history:[
+      {id:'h1',type:'completed',at:'2020-01-02T10:00:00Z',status:'done',progress:100,assigneeId:'alice',assigneeIds:['alice']},
+      {id:'h2',type:'started',at:'2020-01-02T11:00:00Z',status:'in-progress',progress:50,assigneeId:'bob',assigneeIds:['bob']}
+    ],
+    completionEvents:[{id:'e1',kind:'task',at:'2020-01-02T10:00:00Z',assigneeIds:['alice']},
+      {id:'e2',kind:'task',at:'2019-12-01T10:00:00Z',assigneeIds:['alice']}]};
+  const {api}=harness([],[task]);
+  api.setEmployee('alice');
+  const alice=api.buildTaskActivityEntries();
+  assert(alice.some(entry=>entry.date==='2020-01-02'&&entry.type==='completed'&&entry.assigneeIds.includes('alice')));
+  assert(alice.some(entry=>entry.date==='2019-12-01'&&entry.type==='completed'));
+  api.setEmployee('bob');
+  const bob=api.buildTaskActivityEntries();
+  assert(bob.some(entry=>entry.date==='2020-01-02'&&entry.type==='started'));
+  assert(!bob.some(entry=>entry.type==='completed'));
+  api.setEmployee('');
+  const all=api.buildTaskActivityEntries();
+  assert(all.some(entry=>entry.date==='2020-01-02'&&entry.type==='completed'));
+  assert(all.some(entry=>entry.date==='2020-01-02'&&entry.type==='started'));
+  assert(api.buildWorkflowDays(all,[],{})['2019-12-01'].items.some(entry=>entry.taskId==='t1'));
+  assert.equal(all.find(entry=>entry.date==='2019-12-01').progress,null);
+});
+
+test('workflow employee filter respects historical unassigned entries',()=>{
+  const task={id:'t1',title:'Aufgabe',status:'in-progress',assigneeId:'bob',assigneeIds:['bob'],
+    history:[{type:'created',at:'2020-01-02T10:00:00Z',status:'todo',progress:0,assigneeId:'',assigneeIds:[]},
+      {type:'reassigned',at:'2020-01-03T10:00:00Z',status:'in-progress',progress:0,assigneeId:'bob',assigneeIds:['bob']}]};
+  const {api}=harness([],[task]);
+  api.setEmployee('__unassigned__');
+  const entries=api.buildTaskActivityEntries();
+  assert.equal(entries.length,1);
+  assert.equal(entries[0].date,'2020-01-02');
+  assert.equal(entries[0].assigneeIds.length,0);
+});
+
 test('branch task is visible on each commit day and spans the same task across days',()=>{
   const commits=[
     {sha:'a'.repeat(40),date:'2020-01-02T10:00:00Z',calendarDate:'2020-01-02',calendarTime:'10:00',employeeId:'alice'},

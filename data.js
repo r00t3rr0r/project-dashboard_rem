@@ -2267,7 +2267,7 @@
 
   function normalizeTaskHistoryEntry(entry) {
     if (!entry || typeof entry !== 'object') entry = {};
-    return {
+    var normalized = {
       id: entry.id || generateId(),
       type: typeof entry.type === 'string' && entry.type ? entry.type : 'updated',
       at: typeof entry.at === 'string' && entry.at ? entry.at : new Date().toISOString(),
@@ -2276,6 +2276,8 @@
       assigneeId: typeof entry.assigneeId === 'string' ? entry.assigneeId : '',
       actorId: typeof entry.actorId === 'string' ? entry.actorId : ''
     };
+    if (Array.isArray(entry.assigneeIds)) normalized.assigneeIds = entry.assigneeIds.map(String).filter(Boolean);
+    return normalized;
   }
 
   function getCurrentTaskHistoryActorId() {
@@ -2288,20 +2290,24 @@
     var createdAt = task.createdAt || new Date().toISOString();
     var updatedAt = task.updatedAt || createdAt;
     var history = [normalizeTaskHistoryEntry({
+      id: 'seed-created-' + encodeURIComponent(String(task.id)),
       type: 'created',
       at: createdAt,
       status: task.status || 'backlog',
       progress: task.progress,
-      assigneeId: task.assigneeId || ''
+      assigneeId: task.assigneeId || '',
+      assigneeIds: taskCompletionAssignees(task)
     })];
 
     if (updatedAt !== createdAt) {
       history.push(normalizeTaskHistoryEntry({
+        id: 'seed-updated-' + encodeURIComponent(String(task.id)) + '-' + encodeURIComponent(updatedAt),
         type: task.status === 'done' ? 'completed' : 'updated',
         at: updatedAt,
         status: task.status || 'backlog',
         progress: task.progress,
-        assigneeId: task.assigneeId || ''
+        assigneeId: task.assigneeId || '',
+        assigneeIds: taskCompletionAssignees(task)
       }));
     }
 
@@ -2310,7 +2316,12 @@
 
   function normalizeTaskHistory(task) {
     var history = Array.isArray(task.history)
-      ? task.history.map(normalizeTaskHistoryEntry)
+      ? task.history.map(function (entry, index) {
+        if (entry && typeof entry === 'object' && !entry.id) {
+          entry = Object.assign({}, entry, { id: 'legacy-history-' + index + '-' + encodeURIComponent(entry.at || '') });
+        }
+        return normalizeTaskHistoryEntry(entry);
+      })
       : [];
 
     if (!history.length) history = buildSeedTaskHistory(task);
@@ -2319,7 +2330,7 @@
       return String(a.at || '').localeCompare(String(b.at || ''));
     });
 
-    return history.slice(-200);
+    return history;
   }
 
   function getLatestTaskHistorySnapshot(task) {
@@ -2340,7 +2351,6 @@
     task.history.sort(function (a, b) {
       return String(a.at || '').localeCompare(String(b.at || ''));
     });
-    if (task.history.length > 200) task.history = task.history.slice(-200);
   }
 
   function appendTaskHistoryUpdate(task) {
@@ -2372,6 +2382,7 @@
       status: nextStatus,
       progress: nextProgress,
       assigneeId: nextAssigneeId,
+      assigneeIds: taskCompletionAssignees(task),
       actorId: getCurrentTaskHistoryActorId()
     });
   }
@@ -2494,6 +2505,7 @@
   var taskCompletionEventSnapshot = Object.create(null);
   var taskCompletionStatusSnapshot = Object.create(null);
   var taskCompletionAssigneeSnapshot = Object.create(null);
+  var taskHistorySnapshot = Object.create(null);
 
   function rememberSubtaskCompletion(task) {
     if (!task || !task.id) return;
@@ -2517,6 +2529,23 @@
       ids: taskCompletionAssignees(task), name: String(task.employeeName || task.assigneeName || ''),
       completedAt: task.completedAt || ''
     };
+    taskHistorySnapshot[String(task.id)] = (Array.isArray(task.history) ? task.history : []).map(function (entry) {
+      return Object.assign({}, entry, { assigneeIds: Array.isArray(entry.assigneeIds) ? entry.assigneeIds.slice() : undefined });
+    });
+  }
+
+  function restoreTaskHistory(task) {
+    var seen = Object.create(null);
+    task.history = (taskHistorySnapshot[String(task.id)] || []).concat(Array.isArray(task.history) ? task.history : [])
+      .filter(function (entry) {
+        if (!entry || !entry.id) return true;
+        var id = String(entry.id);
+        if (seen[id]) return false;
+        seen[id] = true;
+        return true;
+      }).sort(function (a, b) {
+        return String(a && a.at || '').localeCompare(String(b && b.at || ''));
+      });
   }
 
   function stampSubtaskCompletionTimes(task, nowIso) {
@@ -3257,6 +3286,7 @@
     var idx = tasks.findIndex(function (t) { return t.id === task.id; });
     if (idx !== -1) {
       var previousTask = tasks[idx];
+      restoreTaskHistory(task);
       var previousHistory = getLatestTaskHistorySnapshot(task);
       var previousSubtasks = subtaskCompletionSnapshot[String(task.id)];
       if (!Array.isArray(task.completionEvents) && Array.isArray(previousTask.completionEvents))
@@ -3266,9 +3296,9 @@
       stampSubtaskCompletionTimes(task, task.updatedAt);
       recordTaskCompletionEvents(task, taskCompletionStatusSnapshot[String(task.id)] ||
         (previousHistory ? previousHistory.status : ''), previousSubtasks, task.updatedAt, false);
-      rememberSubtaskCompletion(task);
       updateTaskAssignmentResponses(task, previousTask);
       appendTaskHistoryUpdate(task);
+      rememberSubtaskCompletion(task);
       tasks[idx] = task;
       reconcileTaskDependencies();
       var calendarChanged = syncTaskCalendarEvents(task);
@@ -3299,6 +3329,7 @@
       delete taskCompletionEventSnapshot[String(id)];
       delete taskCompletionStatusSnapshot[String(id)];
       delete taskCompletionAssigneeSnapshot[String(id)];
+      delete taskHistorySnapshot[String(id)];
       reconcileTaskDependencies();
       var calendarChanged = removeTaskCalendarEvents(id);
       saveTasks();

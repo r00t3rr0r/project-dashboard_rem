@@ -655,7 +655,7 @@
           calendarTime: entry.calendarTime || '',
           status: entry.status || task.status || 'todo',
           progress: clampProgress(typeof entry.progress === 'number' ? entry.progress : task.progress),
-          assigneeId: entry.assigneeId || task.assigneeId || '',
+          assigneeId: typeof entry.assigneeId === 'string' ? entry.assigneeId : (task.assigneeId || ''),
           assigneeIds: Array.isArray(entry.assigneeIds) ? entry.assigneeIds.slice() : null
         };
       })
@@ -672,11 +672,12 @@
     var sequence = 0;
 
     getTasks().forEach(function (task) {
-      if (!taskMatchesEmployeeFilter(task, selectedEmployeeId) || !taskPassesWorkflowFilters(task)) return;
+      if (!taskPassesWorkflowFilters(task)) return;
       var previousProgress = 0;
       var dayStartProgressByDate = Object.create(null);
+      var historyEntries = getTaskHistoryEntries(task);
 
-      getTaskHistoryEntries(task).forEach(function (entry, index) {
+      historyEntries.forEach(function (entry, index) {
         var dateKey = entry.calendarDate || getDateKeyFromValue(entry.at);
         if (!dateKey) return;
         var entryProgress = clampProgress(entry.progress);
@@ -699,10 +700,10 @@
           dayStartProgress: entry.type === 'github-commit' ? entryProgress : dayStartProgressByDate[dateKey],
           dayProgressGain: dayProgressGain,
           dayGainSharePercent: dayGainSharePercent,
-          assigneeId: entry.assigneeId || task.assigneeId || '',
-          assigneeIds: entry.type === 'github-commit' && Array.isArray(entry.assigneeIds)
-            ? entry.assigneeIds.slice() : (entry.type === 'github-commit' && Array.isArray(task.assigneeIds) && task.assigneeIds.length
-              ? task.assigneeIds.slice() : (entry.assigneeId || task.assigneeId ? [entry.assigneeId || task.assigneeId] : [])),
+          assigneeId: entry.assigneeId,
+          assigneeIds: Array.isArray(entry.assigneeIds) ? entry.assigneeIds.slice()
+            : (entry.type === 'github-commit' && Array.isArray(task.assigneeIds) && task.assigneeIds.length
+              ? task.assigneeIds.slice() : (entry.assigneeId ? [entry.assigneeId] : [])),
           projectId: task.projectId || null,
           updatedAt: entry.at || '',
           calendarTime: entry.calendarTime || '',
@@ -710,14 +711,54 @@
           _sequence: sequence++
         };
 
-        var taskKey = String(task.id || (task.title || 'Aufgabe'));
-        var groupKey = dateKey + '::' + taskKey;
-        var existing = latestByTaskDay[groupKey];
-        if (!existing || activity._timestamp > existing._timestamp || (activity._timestamp === existing._timestamp && activity._sequence > existing._sequence)) {
-          latestByTaskDay[groupKey] = activity;
+        if (taskMatchesEmployeeFilter(activity, selectedEmployeeId)) {
+          var taskKey = String(task.id || (task.title || 'Aufgabe'));
+          var groupKey = dateKey + '::' + taskKey;
+          var existing = latestByTaskDay[groupKey];
+          if (!existing || activity._timestamp > existing._timestamp || (activity._timestamp === existing._timestamp && activity._sequence > existing._sequence)) {
+            latestByTaskDay[groupKey] = activity;
+          }
         }
 
         previousProgress = entryProgress;
+      });
+
+      (Array.isArray(task.completionEvents) ? task.completionEvents : []).forEach(function (event) {
+        if (!event || event.kind !== 'task') return;
+        var dateKey = getDateKeyFromValue(event.at);
+        if (!dateKey || getSortableTimestamp(event.at) < 0) return;
+        var ids = Array.isArray(event.assigneeIds) ? event.assigneeIds.map(String).filter(Boolean) : [];
+        if (!ids.length) ids = (Array.isArray(task.assigneeIds) ? task.assigneeIds : []).concat(task.assigneeId || []).map(String).filter(Boolean);
+        var groupKey = dateKey + '::' + String(task.id || (task.title || 'Aufgabe'));
+        var existing = latestByTaskDay[groupKey];
+        var historicalEntry = historyEntries.find(function (entry) {
+          return entry.status === 'done' && getSortableTimestamp(entry.at) === getSortableTimestamp(event.at);
+        });
+        var recordedProgress = historicalEntry ? historicalEntry.progress : null;
+        var activity = {
+          id: String(task.id || 'task') + '-completion-' + String(event.id || event.at),
+          taskId: task.id, taskTitle: task.title || 'Aufgabe', date: dateKey, type: 'completed',
+          completionRecord: true,
+          status: 'done', progress: recordedProgress, dayStartProgress: recordedProgress, dayProgressGain: 0, dayGainSharePercent: 0,
+          assigneeId: ids[0] || '', assigneeIds: ids, projectId: task.projectId || null,
+          updatedAt: event.at, calendarTime: '', _timestamp: getSortableTimestamp(event.at), _sequence: sequence++
+        };
+        if (!taskMatchesEmployeeFilter(activity, selectedEmployeeId)) return;
+        if (existing && (existing.type === 'completed' || existing.type === 'github-commit') &&
+            ids.every(function (id) { return existing.assigneeIds.indexOf(id) !== -1; })) return;
+        var completionKey = groupKey + '::completion';
+        var prior = latestByTaskDay[completionKey];
+        if (prior) {
+          ids.forEach(function (id) { if (prior.assigneeIds.indexOf(id) === -1) prior.assigneeIds.push(id); });
+          if (activity._timestamp > prior._timestamp) {
+            prior.updatedAt = activity.updatedAt;
+            prior._timestamp = activity._timestamp;
+            prior.progress = activity.progress;
+            prior.dayStartProgress = activity.dayStartProgress;
+          }
+        } else {
+          latestByTaskDay[completionKey] = activity;
+        }
       });
     });
 
@@ -959,7 +1000,8 @@
     var workplace = assigneeIds.length === 1 ? getEmployeeWorkplace(assigneeIds[0]) : '';
     var metaParts = [meta.label, assigneeName];
     if (workplace) metaParts.push(workplace);
-    metaParts.push(activity.progress + '%');
+    var hasProgress = typeof activity.progress === 'number' && isFinite(activity.progress);
+    if (hasProgress) metaParts.push(activity.progress + '%');
     var totalProgress = clampProgress(activity.progress);
     var dayStart = clampProgress(activity.dayStartProgress);
     var dayGain = Math.max(0, totalProgress - dayStart);
@@ -981,8 +1023,9 @@
 
     var gainEl = document.createElement('span');
     gainEl.className = 'calendar-event-chip-gain';
-    gainEl.innerHTML = activity.type === 'github-commit'
+    gainEl.innerHTML = !hasProgress ? '<span>Fortschritt nicht dokumentiert</span>' : activity.type === 'github-commit'
       ? '<span>Rueckwirkende Dokumentation</span>'
+      : activity.completionRecord ? '<span>Gesamt ' + escapeHtml(String(totalProgress)) + '%</span>'
       : '<span>Gesamt ' + escapeHtml(String(totalProgress)) + '%</span><span class="calendar-progress-today">Plus +' + escapeHtml(String(dayGain)) + '%</span>';
 
     var growthBar = document.createElement('span');
@@ -998,7 +1041,7 @@
     chip.appendChild(titleEl);
     chip.appendChild(metaEl);
     chip.appendChild(gainEl);
-    chip.appendChild(growthBar);
+    if (hasProgress) chip.appendChild(growthBar);
 
     chip.dataset.taskId = String(activity.taskId || '');
     chip.tabIndex = 0;
@@ -1019,7 +1062,7 @@
     chip.addEventListener('mouseleave', function () { highlightTaskSpan(activity.taskId, false); });
 
     requestAnimationFrame(function () {
-      updateChipTooltip(chip, titleEl, projectText + ' | ' + (activity.taskTitle || 'Aufgabe') + ' | ' + metaParts.join(' | ') + (activity.type === 'github-commit' ? ' | Rueckwirkende Dokumentation' : ' | Gesamt ' + totalProgress + '% | Plus +' + dayGain + '%'));
+      updateChipTooltip(chip, titleEl, projectText + ' | ' + (activity.taskTitle || 'Aufgabe') + ' | ' + metaParts.join(' | ') + (!hasProgress ? ' | Fortschritt nicht dokumentiert' : (activity.type === 'github-commit' ? ' | Rueckwirkende Dokumentation' : ' | Gesamt ' + totalProgress + '%' + (activity.completionRecord ? '' : ' | Plus +' + dayGain + '%'))));
     });
 
     return chip;
@@ -1655,7 +1698,7 @@
       var day = dayMap[date];
       var items = day.activities.map(function (a) {
         var m = getActivityTypeMeta(a.type);
-        return '<li><span class="calendar-flow-tag" style="color:' + m.color + '">' + escapeHtml(m.label) + '</span> ' + escapeHtml(String(a.progress)) + '%' + (a.calendarTime || a.updatedAt ? ' <em>' + escapeHtml(a.calendarTime || getDisplayTime(a.updatedAt)) + '</em>' : '') + '</li>';
+        return '<li><span class="calendar-flow-tag" style="color:' + m.color + '">' + escapeHtml(m.label) + '</span> ' + (typeof a.progress === 'number' ? escapeHtml(String(a.progress)) + '%' : 'Fortschritt nicht dokumentiert') + (a.calendarTime || a.updatedAt ? ' <em>' + escapeHtml(a.calendarTime || getDisplayTime(a.updatedAt)) + '</em>' : '') + '</li>';
       }).concat(day.commits.map(function (c) {
         var sha = String(c.sha || '').slice(0, 7);
         var label = escapeHtml(c.title || c.message || 'Commit');
@@ -2140,15 +2183,19 @@
     var uniqueEmployeeIds = Object.create(null);
     var completedCount = 0;
     var progressTotal = 0;
+    var progressCount = 0;
 
     activities.forEach(function (activity) {
       if (activity.taskId) uniqueTaskIds[activity.taskId] = true;
       (activity.assigneeIds || (activity.assigneeId ? [activity.assigneeId] : [])).forEach(function (id) { uniqueEmployeeIds[id] = true; });
       if (activity.type === 'completed') completedCount += 1;
-      progressTotal += clampProgress(activity.progress);
+      if (typeof activity.progress === 'number' && isFinite(activity.progress)) {
+        progressTotal += clampProgress(activity.progress);
+        progressCount++;
+      }
     });
 
-    var avgProgress = activities.length ? Math.round(progressTotal / activities.length) : 0;
+    var avgProgress = progressCount ? Math.round(progressTotal / progressCount) + '%' : '–';
 
     return '' +
       '<article class="calendar-activity-summary">' +
@@ -2156,7 +2203,7 @@
       '<div class="calendar-activity-summary-item"><span>Aufgaben</span><strong>' + Object.keys(uniqueTaskIds).length + '</strong></div>' +
       '<div class="calendar-activity-summary-item"><span>Mitarbeiter</span><strong>' + Object.keys(uniqueEmployeeIds).length + '</strong></div>' +
       '<div class="calendar-activity-summary-item"><span>Erledigt</span><strong>' + completedCount + '</strong></div>' +
-      '<div class="calendar-activity-summary-item"><span>Ø Fortschritt</span><strong>' + avgProgress + '%</strong></div>' +
+      '<div class="calendar-activity-summary-item"><span>Ø Fortschritt</span><strong>' + avgProgress + '</strong></div>' +
       '</article>';
   }
 
@@ -2339,7 +2386,8 @@
           meta: graphMetaParts(item.calendarTime || getDisplayTime(item.updatedAt), ids, item.projectId, getTaskStatusLabel(item.status)),
           labels: getGraphTaskLabels(item.taskId ? getTasks().find(function (t) { return String(t.id) === String(item.taskId); }) : null),
           taskId: item.taskId, date: dateKey,
-          progress: item.type === 'github-commit' ? null : total, gain: Math.max(0, total - clampProgress(item.dayStartProgress))
+          progress: item.type === 'github-commit' || typeof item.progress !== 'number' ? null : total,
+          gain: item.completionRecord ? null : Math.max(0, total - clampProgress(item.dayStartProgress))
         });
       });
     });
@@ -2452,7 +2500,7 @@
               return '<span class="calendar-gitgraph-label" style="--label-color:' + label.color + '" title="Label: ' + escapeHtml(label.name) + '">' + escapeHtml(label.name) + '</span>';
             }).join('') + '</span>' : '') +
           (row.progress !== undefined && row.progress !== null
-            ? '<span class="calendar-gitgraph-progress" title="Gesamt ' + row.progress + '% | Plus +' + row.gain + '%"><span style="width:' + row.progress + '%"></span></span>' : '');
+            ? '<span class="calendar-gitgraph-progress" title="Gesamt ' + row.progress + '%' + (row.gain === null ? '' : ' | Plus +' + row.gain + '%') + '"><span style="width:' + row.progress + '%"></span></span>' : '');
       }
       el.appendChild(body);
       graph.appendChild(el);

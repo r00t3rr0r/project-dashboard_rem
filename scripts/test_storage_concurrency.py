@@ -1257,6 +1257,16 @@ class StorageConcurrencyTest(unittest.TestCase):
         self.assertEqual({event['id'] for event in json.loads(saved)[0]['completionEvents']},
                          {'event-one', 'event-two'})
 
+    def test_concurrent_first_task_history_entries_are_merged(self):
+        base = [{'id': 'task', 'title': 'Legacy', 'status': 'in-progress'}]
+        seed = {'id': 'seed-created-task', 'type': 'created', 'at': '2020-01-01T10:00:00Z', 'status': 'in-progress'}
+        first = {'id': 'first', 'type': 'progress', 'at': '2020-01-02T10:00:00Z', 'status': 'in-progress'}
+        second = {'id': 'second', 'type': 'progress', 'at': '2020-01-03T10:00:00Z', 'status': 'in-progress'}
+        local = [dict(base[0], history=[seed, first])]
+        remote = [dict(base[0], history=[seed, second])]
+        merged = storage._merge_storage_value(base, local, remote, latest_wins=True)
+        self.assertEqual({entry['id'] for entry in merged[0]['history']}, {'seed-created-task', 'first', 'second'})
+
     def test_concurrent_knowledge_activity_preserves_legacy_and_new_entries(self):
         old = {'key': 'generation:one', 'title': 'Legacy', 'at': '2026-01-01'}
         first = {'id': 'first', 'key': 'generation:two', 'at': '2026-01-02'}

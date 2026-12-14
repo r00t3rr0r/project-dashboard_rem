@@ -708,7 +708,12 @@ def _merge_storage_value(base, local, remote, latest_wins=False):
         result = {}
         for key in base.keys() | local.keys() | remote.keys():
             values = (base.get(key, _MISSING), local.get(key, _MISSING), remote.get(key, _MISSING))
-            if key == 'completionEvents' and values[0] is _MISSING and all(isinstance(value, list) for value in values[1:]):
+            first_task_history = (key == 'history' and base.get('id') is not None
+                                  and 'status' in local and 'status' in remote
+                                  and all(isinstance(value, list) and all(
+                                      isinstance(entry, dict) and 'id' in entry and 'status' in entry and 'at' in entry
+                                      for entry in value) for value in values[1:]))
+            if (key == 'completionEvents' or first_task_history) and values[0] is _MISSING and all(isinstance(value, list) for value in values[1:]):
                 values = ([], values[1], values[2])
             if (key == 'knowledgeActivity' and (values[0] is _MISSING or isinstance(values[0], list))
                     and all(isinstance(value, list) and all(isinstance(event, dict) for event in value) for value in values[1:])
