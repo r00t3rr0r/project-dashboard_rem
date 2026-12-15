@@ -1358,6 +1358,63 @@ test('Eingesortierte Erkenntnisse landen geprüft in den Projektablagen',async()
   assert.throws(()=>h.window.testParseKnowledgeInsights('keine Daten'),/keine gueltige Einsortierung/);
 });
 
+test('KI-Werkbank setzt abgeschnittene Antworten fort und hält das Kontextbudget ein',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen\n'+'Kontext '.repeat(2000));
+  const prompts=[];
+  h.window.LocalOllama.generate=async(path,payload,options)=>{
+    prompts.push(payload.knowledgePrompt);
+    if(prompts.length===1){
+      options.onProgress('# Ergebnis\n\n## Erster Teil\nVollständig.\n\n## Zweiter Teil\nUnvollst');
+      throw Object.assign(new Error('Die Ollama-Antwort wurde abgeschnitten.'),{code:'AI_OUTPUT_TRUNCATED'});
+    }
+    if(prompts.length===2){
+      options.onProgress('## Zweiter Teil\nWeiter geht es.\n\n## Dritter Teil\nUnvollst');
+      throw Object.assign(new Error('Die KI-Antwort wurde abgeschnitten.'),{code:'AI_OUTPUT_TRUNCATED'});
+    }
+    return {markdown:'## Dritter Teil\nAbgeschlossen.'};
+  };
+  h.window.testOpenProjectKnowledgeEditor('p1');
+  await new Promise(resolve=>setImmediate(resolve));
+  const dialog=h.dialogs[0],q=selector=>dialog.querySelector(selector);
+  q('[data-knowledge-workbench-instruction]').value='Erstelle ein ausführliches Dokument';
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'workbench-run':null})}});
+  for(let i=0;i<10;i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(prompts.length,3);
+  assert(prompts.every(prompt=>new TextEncoder().encode(prompt).length<=5120));
+  assert.match(prompts[1],/Fortsetzung \(Teil 2\)/);
+  assert.match(prompts[2],/Weiter geht es/);
+  assert.equal(q('[data-knowledge-answer]').value,
+    '# Ergebnis\n\n## Erster Teil\nVollständig.\n\n## Zweiter Teil\nWeiter geht es.\n\n## Dritter Teil\nAbgeschlossen.');
+});
+
+test('KI-Werkbank behält die vorherige Antwort bei fehlgeschlagener Fortsetzung',async()=>{
+  const h=harness('ollama',{tree:[]});
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('# Rohwissen');
+  h.window.testOpenProjectKnowledgeEditor('p1');
+  await new Promise(resolve=>setImmediate(resolve));
+  const dialog=h.dialogs[0],q=selector=>dialog.querySelector(selector);
+  const click=()=>dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'workbench-run':null})}});
+  q('[data-knowledge-workbench-instruction]').value='Bearbeiten';
+  click();
+  for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));
+  const answer=q('[data-knowledge-answer]');
+  assert.equal(answer.value,'Dokumentierter Abschnitt 1');
+  let calls=0;
+  h.window.LocalOllama.generate=async(path,payload,options)=>{
+    calls++;
+    options.onProgress('Einzelne unvollständige Zeile');
+    throw Object.assign(new Error('abgeschnitten'),{code:'AI_OUTPUT_TRUNCATED'});
+  };
+  click();
+  for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,1);
+  assert.equal(answer.value,'Dokumentierter Abschnitt 1');
+  assert.match(q('[data-knowledge-workbench-status]').textContent,/nicht vollständig fortgesetzt/);
+});
+
 test('KI-Werkbank nutzt gewählte Dateien, verkettet Antworten und legt Ergebnisse ab',async()=>{
   const h=harness('ollama',{tree:[]});
   h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};

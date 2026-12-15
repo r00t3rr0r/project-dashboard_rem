@@ -8433,21 +8433,57 @@ function openProjectKnowledgeEditor(projectId,options){
   }
   function runWorkbench(){
     if(state.busy||!workbenchAvailable())return;
-    var built;
+    var built,promptOptions,budget=knowledgeWorkbenchBudget(currentProvider());
     try{
-      built=buildKnowledgeWorkbenchPrompt({project:currentProject(),instruction:workbench.instruction.value,
-        input:workbenchInput(),contexts:selectedContexts(),maxBytes:knowledgeWorkbenchBudget(currentProvider())});
+      promptOptions={project:currentProject(),instruction:workbench.instruction.value,
+        input:workbenchInput(),contexts:selectedContexts()};
+      built=buildKnowledgeWorkbenchPrompt(Object.assign({},promptOptions,{maxBytes:budget}));
     }catch(error){
       setWorkbenchStatus(error.message||String(error),true);
       return;
     }
     startWorkbenchJob();
     setWorkbenchStatus('KI bearbeitet den Auftrag …');
-    requestKnowledgeAi(built.prompt,0.3).then(function(text){
+    var received='',part=1,truncated=built.truncated.slice();
+    function requestPart(){
+      var prompt=built.prompt,lastText='';
+      if(part>1){
+        var head='\n\n=== Fortsetzung (Teil '+part+') ===\nDie Antwort wurde am Ausgabelimit unterbrochen. '
+          +'Setze sie unmittelbar nach der letzten vollständigen Zeile fort. Wiederhole keine bereits ausgegebenen Inhalte.\n'
+          +'Ende der bisherigen Antwort:\n<<<\n';
+        var foot='\n>>>\nGib ausschließlich die Fortsetzung als Markdown aus.';
+        var tail=knowledgeUtf8Slice(received.replace(/\s+$/,''),1200,true);
+        if(tail.length<received.replace(/\s+$/,'').length&&tail.indexOf('\n')!==-1)tail=tail.slice(tail.indexOf('\n')+1);
+        var appendix=head+tail+foot;
+        var next=buildKnowledgeWorkbenchPrompt(Object.assign({},promptOptions,{maxBytes:budget-knowledgeBytes(appendix)}));
+        truncated=truncated.concat(next.truncated);
+        prompt=next.prompt+appendix;
+      }
+      return requestKnowledgeAi(prompt,0.3,function(text){lastText=String(text||'');}).then(function(text){
+        if(part===1)return text;
+        var combined=joinKnowledgeContinuation(received,text);
+        if(!text.trim()||combined.length<=received.length){
+          throw new Error('Die KI-Antwort konnte nicht vollständig fortgesetzt werden. Die bisherige Antwort bleibt unverändert.');
+        }
+        return combined;
+      },function(error){
+        if(!(error&&(error.code==='AI_OUTPUT_TRUNCATED'||/abgeschnitten/i.test(String(error.message||'')))))throw error;
+        var complete=cutKnowledgeOutputAtLine(lastText);
+        var combined=part===1?complete:joinKnowledgeContinuation(received,complete);
+        if(!complete.trim()||combined.length<=received.length||part>=KNOWLEDGE_BUILDOUT_MAX_PARTS){
+          throw new Error('Die KI-Antwort konnte nicht vollständig fortgesetzt werden. Die bisherige Antwort bleibt unverändert.');
+        }
+        received=combined;
+        part++;
+        setWorkbenchStatus('Ausgabelimit erreicht – Teil '+part+' wird angefordert …');
+        return requestPart();
+      });
+    }
+    requestPart().then(function(text){
       if(!dialog.open)return;
       if(!text)throw new Error('Die KI hat kein Ergebnis geliefert.');
       pushAnswer(text);
-      setWorkbenchStatus('Antwort erhalten'+(built.truncated.length?' (gekürzt übertragen: '+built.truncated.join(', ')+')':'')
+      setWorkbenchStatus('Antwort erhalten'+(truncated.length?' (gekürzt übertragen: '+Array.from(new Set(truncated)).join(', ')+')':'')
         +'. Prüfen, weiter bearbeiten oder ablegen.');
     }).catch(function(error){
       setWorkbenchStatus(error&&error.name==='AbortError'?'Abgebrochen. Die bisherige Antwort bleibt unverändert.'
