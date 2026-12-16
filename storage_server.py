@@ -1463,11 +1463,13 @@ class StorageHandler(BaseHTTPRequestHandler):
 
         prompt = self._build_project_prompt(project_title, github, snapshot)
         knowledge_tokens = 4096
+        knowledge_context_tokens = 8192
         if payload.get('analysisOnly') is True:
             prompt = str(payload.get('knowledgePrompt') or '').strip()
             config = payload.get('promptConfig') if isinstance(payload.get('promptConfig'), dict) else {}
             knowledge_tokens = self._read_max_tokens({'maxTokens': config.get('maxTokens', 4096)})
-            if not prompt or len(prompt.encode('utf-8')) + knowledge_tokens + 1024 > 8192:
+            knowledge_context_tokens = self._read_context_tokens(config)
+            if not prompt or len(prompt.encode('utf-8')) + knowledge_tokens + 1024 > knowledge_context_tokens:
                 self._send_json({'error': 'Projektwissen-Chunk ueberschreitet das Kontextbudget.',
                                  'code': 'AI_CONTEXT_LIMIT'}, status=400)
                 return
@@ -1487,6 +1489,7 @@ class StorageHandler(BaseHTTPRequestHandler):
 
             try:
                 self._call_ollama(model, prompt, max_tokens=knowledge_tokens, require_complete=True,
+                                  num_ctx=knowledge_context_tokens, timeout=900,
                                   on_chunk=lambda text: send_chunk({'type': 'delta', 'text': text}))
                 send_chunk({'type': 'done', 'model': model})
             except RuntimeError as exc:
@@ -1494,11 +1497,15 @@ class StorageHandler(BaseHTTPRequestHandler):
                 code = ('AI_OUTPUT_TRUNCATED' if 'abgeschnitten' in message else
                         'AI_CONTEXT_LIMIT' if re.search(r'context.{0,30}(?:length|window|limit)|maximum context|prompt.{0,20}too long', message, re.I) else '')
                 send_chunk({'type': 'error', 'error': message, 'code': code})
+            except TimeoutError:
+                send_chunk({'type': 'error', 'error': 'Die KI-Anfrage hat nach 15 Minuten das Zeitlimit erreicht. Bitte erneut versuchen.',
+                            'code': 'AI_TIMEOUT'})
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
         try:
-            ai_text, _ai_chunks = self._call_ollama(model, prompt, max_tokens=knowledge_tokens, require_complete=True) if payload.get('analysisOnly') is True else self._call_ollama(model, prompt)
+            ai_text, _ai_chunks = self._call_ollama(model, prompt, max_tokens=knowledge_tokens, require_complete=True,
+                                                     num_ctx=knowledge_context_tokens, timeout=900) if payload.get('analysisOnly') is True else self._call_ollama(model, prompt)
         except RuntimeError as exc:
             result = {'error': str(exc)}
             if 'abgeschnitten' in str(exc):
@@ -2602,6 +2609,14 @@ class StorageHandler(BaseHTTPRequestHandler):
         except Exception:
             return default
         return max(200, min(6000, parsed))
+
+    def _read_context_tokens(self, prompt_config):
+        raw = prompt_config.get('contextTokens')
+        try:
+            parsed = int(raw)
+        except Exception:
+            return 8192
+        return max(8192, min(32768, parsed))
 
     def _meeting_notes_markdown(self, payload):
         markdown = str(payload.get('meetingNotesMarkdown') or '').strip()
@@ -4025,7 +4040,7 @@ class StorageHandler(BaseHTTPRequestHandler):
                 OLLAMA_ACTIVE_REQUESTS[instance] = max(0, OLLAMA_ACTIVE_REQUESTS.get(instance, 0) - 1)
 
     def _generate_ollama(self, model, prompt, temperature=0.2, max_tokens=1400, response_format=None, require_complete=False, on_chunk=None,
-                         num_ctx=None, predict_cap=6000):
+                         num_ctx=None, predict_cap=6000, timeout=180):
         payload = {
             'model': model,
             'prompt': prompt,
@@ -4054,7 +4069,7 @@ class StorageHandler(BaseHTTPRequestHandler):
                 headers={'Content-Type': 'application/json'}
             )
             try:
-                with urllib.request.urlopen(request, timeout=180) as response:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
                     chunks = []
                     collected = []
                     completed = False

@@ -490,6 +490,7 @@ test('private analysis forces local model resolution without remote fallback',as
   const request=JSON.parse(calls[1].init.body);
   assert.equal(request.model,'text-a:latest:local');
   assert.equal(request.truncate,false);
+  assert.equal(request.options.num_ctx,262144);
   await assert.rejects(client.api.privateLocalGenerate('private source','example:cloud'),/Cloud-Modelle/);
   assert.equal(calls.length,2);
 });
@@ -551,9 +552,9 @@ for(const hostname of ['127.0.0.1','178.105.213.50']){
       return {ok:true,json:async()=>({response:'Wissen'})};
     };
     await client.api.generate('/api/ai/project-knowledge',{model:'test',knowledgePrompt:'Abschnitt',
-      promptConfig:{maxTokens:4096,temperature:0.2,contextTokens:8192}});
+      promptConfig:{maxTokens:4096,temperature:0.2,contextTokens:262144}});
     assert.equal(request.options.num_predict,4096);
-    assert.equal(request.options.num_ctx,8192);
+    assert.equal(request.options.num_ctx,262144);
     assert.equal(request.options.temperature,0.2);
   });
 }

@@ -6144,8 +6144,12 @@ function trimKnowledgeToBytes(text,budget){
   return {text:knowledgeUtf8Slice(text,head,false)+marker+knowledgeUtf8Slice(text,content-head,true),truncated:true};
 }
 
+var PROJECT_KNOWLEDGE_OLLAMA_CONTEXT_TOKENS=262144;
+var PROJECT_KNOWLEDGE_OLLAMA_OUTPUT_TOKENS=4096;
+var PROJECT_KNOWLEDGE_TOKEN_RESERVE=1024;
+var PROJECT_KNOWLEDGE_OLLAMA_PROMPT_BYTES=5120;
 function knowledgeWorkbenchBudget(provider){
-  return provider==='ollama'?8192-2048-1024:48000;
+  return provider==='ollama'?PROJECT_KNOWLEDGE_OLLAMA_PROMPT_BYTES:48000;
 }
 
 // Fair-share allocation: small parts stay complete, large parts split the remaining budget.
@@ -8462,7 +8466,9 @@ function openProjectKnowledgeEditor(projectId,options){
     var modelInput=byId('ai-model-'+projectId);
     var model=modelInput&&modelInput.value?modelInput.value.trim():aiState.preferredModel;
     var payload={projectId:project.id,projectTitle:getProjectTitle(project),analysisOnly:true,knowledgePrompt:prompt,
-      promptConfig:{temperature:temperature,maxTokens:provider==='ollama'?2048:6000,contextTokens:8192}};
+      promptConfig:{temperature:temperature,
+        maxTokens:provider==='ollama'?PROJECT_KNOWLEDGE_OLLAMA_OUTPUT_TOKENS:6000,
+        contextTokens:provider==='ollama'?PROJECT_KNOWLEDGE_OLLAMA_CONTEXT_TOKENS:8192}};
     if(provider==='ollama'&&model)payload.model=model;
     var signal=state.controller.signal;
     return Promise.resolve().then(function(){
@@ -11279,7 +11285,7 @@ function generateAiKnowledgeForProject(projectId){
   var commitCount=0;
   return Promise.resolve().then(function(){
     openKnowledgeProgressDialog(project,run);
-    updateKnowledgeProgress(projectId,'Start · Anbieter: '+provider+' · Kontext: 8192 Tokens · Antwortbudget: 4096 Tokens · Reserve: 1024 Tokens');
+    updateKnowledgeProgress(projectId,'Start · Anbieter: '+provider+' · Kontext: '+PROJECT_KNOWLEDGE_OLLAMA_CONTEXT_TOKENS+' Tokens · Antwortbudget: '+PROJECT_KNOWLEDGE_OLLAMA_OUTPUT_TOKENS+' Tokens · Reserve: '+PROJECT_KNOWLEDGE_TOKEN_RESERVE+' Tokens');
     setKnowledgeRunStep(projectId,'prepare','active');
     return readKnowledgeForUpdate(projectId,!!existingPath);
   }).then(function(markdown){
@@ -11426,13 +11432,13 @@ function generateAiKnowledgeForProject(projectId){
           var known=splitKnowledgeSection(section);
           if(known)return processSplit(section,known);
         }
-        if(inputBound+4096+1024>8192)throw new Error('Chunk ueberschreitet das reservierte KI-Kontextfenster.');
+        if(inputBound+PROJECT_KNOWLEDGE_OLLAMA_OUTPUT_TOKENS+PROJECT_KNOWLEDGE_TOKEN_RESERVE>PROJECT_KNOWLEDGE_OLLAMA_CONTEXT_TOKENS)throw new Error('Chunk ueberschreitet das reservierte KI-Kontextfenster.');
         updateKnowledgeProgress(projectId,'KI erstellt Abschnitt '+(run.completed+1)+' von '+run.total+': '+section.label
           +' · Eingabe <= '+inputBound+' Tokens (konservative UTF-8-Grenze) · Teilungstiefe '+section.depth);
         return window.LocalOllama.generate('/api/ai/project-knowledge',{
           projectId:project.id,projectTitle:getProjectTitle(project),github:project.github,
           model:model,analysisOnly:true,knowledgePrompt:prompt,
-          promptConfig:{temperature:0.2,maxTokens:4096,contextTokens:8192}
+          promptConfig:{temperature:0.2,maxTokens:PROJECT_KNOWLEDGE_OLLAMA_OUTPUT_TOKENS,contextTokens:PROJECT_KNOWLEDGE_OLLAMA_CONTEXT_TOKENS}
         },{selection:providerSelection,provider:provider,signal:run.controller.signal,onProgress:function(text){
           if(!run.controller.signal.aborted)updateKnowledgeProgress(projectId,null,text?previewPart(section,text,false):previewBase);
         }}).then(function(result){
