@@ -1550,6 +1550,107 @@ test('Wissensaufbau kürzt das bisherige Bereichsdokument nie mitten im Text und
   assert.match(merge(previous,'## Zielgruppe\nB2B',['zielgruppe']).markdown,/## Zielgruppe\nAgenturen\nB2B/);
 });
 
+test('Wissensaufbau begrenzt auch sehr viele und sehr lange Dokumentüberschriften',()=>{
+  const h=harness('ollama',{tree:[]});
+  const {prompt,ensure,steps,merge}=h.window.testBuildout;
+  const previous='# Projektziel\n\n'+Array.from({length:200},(_,i)=>'## Abschnitt '+i+' '+('ü'.repeat(100))+'\n- Fakt '+i).join('\n\n');
+  const built=prompt({project:h.project,step:steps[0],buildout:ensure({}),sources:[],stepDocument:previous,maxBytes:5120});
+  assert(Buffer.byteLength(built.prompt)<=5120);
+  assert.equal(built.documentPlan.complete,false);
+  assert.match(merge(previous,'## Neuer Bereich\n- Neuer Fakt',built.documentPlan.visibleKeys).markdown,/- Fakt 199/);
+  const duplicates='# Projektziel\n\n## Gleich\nKurz\n\n## Gleich\n'+('x'.repeat(10000));
+  const repeated=prompt({project:h.project,step:steps[0],buildout:ensure({}),sources:[],stepDocument:duplicates,maxBytes:3000});
+  assert(Buffer.byteLength(repeated.prompt)<=3000);
+  assert(!Array.from(repeated.documentPlan.visibleKeys).includes('gleich'));
+});
+
+test('Wissensaufbau verarbeitet übergroße Projektinformationen und Antworten vollständig in verbundenen Portionen',async()=>{
+  const h=harness('ollama',{tree:[]});
+  delete h.project.github;
+  const answer='Anfang '+('ä'.repeat(3000))+' Ende';
+  h.project.hosting={url:'https://example.test/'+('x'.repeat(5000))};
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md',buildout:{steps:{goal:{
+    answers:[{question:'Welche Details?',answer}]
+  }}}};
+  h.setKnowledge('# Rohwissen');
+  const prompts=[];
+  h.window.LocalOllama.generate=async(_path,payload)=>{
+    prompts.push(payload.knowledgePrompt);
+    const n=prompts.length;
+    return {markdown:'===DOKUMENT===\n'+(n===1?'# Projektziel & Umfang\n\n':'')+'## Abschnitt'+n+'\n- Inhalt'+n
+      +'\n===ZUSAMMENFASSUNG===\nStand '+n+'.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'};
+  };
+  const flush=async()=>{for(let i=0;i<200;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-run':null})}});
+  await flush();
+  assert(prompts.length>5);
+  assert(prompts.every(prompt=>Buffer.byteLength(prompt)<=8192-2048-1024));
+  const fragments=prompts.map(prompt=>prompt.match(/=== Quelle: Antwort 1 \(Teil \d+\/\d+\) ===\n([\s\S]*?)\n=== Ende ===/))
+    .filter(Boolean).map(match=>match[1].replace(/^Kontext vom Ende des vorigen Teils:\n[\s\S]*?\n\nFortsetzung:\n/,''));
+  assert.equal(fragments.join(''),'- Frage: Welche Details?\n  Antwort: '+answer);
+  assert(prompts.some(prompt=>/Kontext vom Ende des vorigen Teils/.test(prompt)));
+  assert.match(prompts[1],/Bisheriges Bereichsdokument/);
+  const saved=h.documentHistory.find(entry=>entry.name==='Wissensbasis-01-Projektziel-und-Umfang.md');
+  assert(saved);
+  assert.match(saved.markdown,/## Abschnitt1\n- Inhalt1/);
+  assert.match(saved.markdown,new RegExp('## Abschnitt'+prompts.length+'\\n- Inhalt'+prompts.length));
+  assert.equal(h.project.aiKnowledge.buildout.steps.goal.status,'done');
+});
+
+test('Wissensaufbau markiert bei Fehler in einer Kontextportion keine Rohdaten als verarbeitet',async()=>{
+  const h=harness('ollama',{tree:[]});
+  delete h.project.github;
+  h.project.hosting={url:'https://example.test/'+('x'.repeat(5000))};
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('## Projektziel und Zweck\nZiel ist eine Plattform.');
+  let calls=0;
+  h.window.LocalOllama.generate=async()=>{
+    if(++calls===2)throw new Error('Anbieter nicht erreichbar');
+    return {markdown:'===DOKUMENT===\n# Projektziel\n\n## Zweck\nPlattform.\n===ZUSAMMENFASSUNG===\nStand.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'};
+  };
+  const flush=async()=>{for(let i=0;i<80;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-run':null})}});
+  await flush();
+  assert.equal(calls,2);
+  assert.equal(h.documentHistory.filter(entry=>/^Wissensbasis-01/.test(entry.name)).length,0);
+  assert.match(dialog.querySelector('[data-buildout-status]').textContent,/Anbieter nicht erreichbar/);
+});
+
+test('Wissensaufbau reagiert auf ein kleineres Modell-Kontextfenster mit kleineren Portionen',async()=>{
+  const h=harness('ollama',{tree:[]});
+  delete h.project.github;
+  h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
+  h.setKnowledge('## Projektziel und Zweck\nZiel ist eine Plattform.');
+  const prompts=[];
+  h.window.LocalOllama.generate=async(_path,payload)=>{
+    prompts.push(payload.knowledgePrompt);
+    if(prompts.length===1)throw new Error('maximum context length exceeded');
+    const n=prompts.length;
+    return {markdown:'===DOKUMENT===\n'+(n===2?'# Projektziel\n\n':'')+'## Abschnitt'+n+'\n- Inhalt'+n
+      +'\n===ZUSAMMENFASSUNG===\nStand.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'};
+  };
+  const flush=async()=>{for(let i=0;i<80;i++)await new Promise(resolve=>setImmediate(resolve));};
+  h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
+  await flush();
+  const dialog=h.dialogs[0];
+  dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
+  dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-run':null})}});
+  await flush();
+  assert(prompts.length>=3);
+  assert(prompts.slice(1).every(prompt=>Buffer.byteLength(prompt)<=Math.floor((8192-2048-1024)*0.75)));
+  assert.equal(h.project.aiKnowledge.buildout.steps.goal.status,'done');
+  assert(Object.keys(h.project.aiKnowledge.buildout.steps.goal.rawSeen).length>0);
+  assert(h.documentHistory.some(entry=>/^Wissensbasis-01/.test(entry.name)));
+});
+
 test('Bereichsdokumente führen doppelte Fakten zusammen statt sie zu wiederholen',()=>{
   const {dedupe}=harness('ollama',{tree:[]}).window.testBuildout;
   const doc=['# Architektur','',
