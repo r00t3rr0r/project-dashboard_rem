@@ -506,12 +506,13 @@ test('private analysis rejects truncated output and never retries on a remote se
   assert.equal(urls.join(','),'http://127.0.0.1:11434/api/generate');
 });
 
-test('project knowledge preserves the selected Ollama model and rejects truncated answers',async()=>{
+test('project knowledge disables reasoning, preserves the selected model, and rejects truncated answers',async()=>{
   const client=makeClient('127.0.0.1',{routing:'fixed',primaryModel:'text-b'});
   client.sandbox.fetch=async(url,init)=>{
     const request=JSON.parse(init.body);
     assert.equal(request.model,'text-a');
     assert.equal(request.prompt,'Abschnitt');
+    assert.equal(request.think,false);
     return {ok:true,json:async()=>({response:'Unvollstaendig',done_reason:'length'})};
   };
   await assert.rejects(client.api.generate('/api/ai/project-knowledge',{model:'text-a',knowledgePrompt:'Abschnitt'}),/abgeschnitten/);

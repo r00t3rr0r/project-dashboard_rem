@@ -841,10 +841,10 @@ function generateCore(path,payload,options){
     }
     if(path==='/api/ai/project-knowledge'){
       requestBody.truncate=false;
+      requestBody.think=false;
       requestBody.options.num_ctx=config.contextTokens;
       if(options&&typeof options.onProgress==='function'){
         requestBody.stream=true;
-        requestBody.think=false;
         return localKnowledgeStream(requestBody,options).then(function(result){return wrapResult(path,payload,result.text);});
       }
     }

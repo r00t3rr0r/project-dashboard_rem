@@ -4055,8 +4055,7 @@ class StorageHandler(BaseHTTPRequestHandler):
         if require_complete:
             payload['truncate'] = False
             payload['options']['num_ctx'] = num_ctx or 8192
-            if on_chunk:
-                payload['think'] = False
+            payload['think'] = False
         data = json.dumps(payload).encode('utf-8')
         errors = []
         for base_url in self._ollama_base_urls():

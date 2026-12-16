@@ -82,8 +82,10 @@ class GitHubCommitQueryTest(unittest.TestCase):
                     mock.patch.object(storage.urllib.request, 'urlopen', return_value=response) as urlopen:
                 with self.assertRaises(RuntimeError):
                     handler._call_ollama('model', 'prompt', require_complete=True)
-                self.assertFalse(json.loads(urlopen.call_args.args[0].data)['truncate'])
-                self.assertEqual(json.loads(urlopen.call_args.args[0].data)['options']['num_ctx'], 8192)
+                payload = json.loads(urlopen.call_args.args[0].data)
+                self.assertFalse(payload['truncate'])
+                self.assertFalse(payload['think'])
+                self.assertEqual(payload['options']['num_ctx'], 8192)
 
     def test_project_knowledge_stream_does_not_retry_after_partial_output(self):
         handler = object.__new__(storage.StorageHandler)

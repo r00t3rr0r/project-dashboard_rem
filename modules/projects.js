@@ -8221,7 +8221,9 @@ function openProjectKnowledgeEditor(projectId,options){
       function attempt(retry){
         if(controller.signal.aborted)return Promise.reject(Object.assign(new Error('Abgebrochen'),{name:'AbortError'}));
         if(retry){chatStatus.textContent=status+' Quellenangaben werden erneut angefordert …';payload.promptConfig.temperature=0;}
-        return Promise.resolve(window.LocalOllama.generate('/api/ai/project-knowledge',payload,{selection:providerSelection,provider:provider,signal:controller.signal})).then(function(result){
+        return Promise.resolve(window.LocalOllama.generate('/api/ai/project-knowledge',payload,{
+          selection:providerSelection,provider:provider,signal:controller.signal,onProgress:function(){}
+        })).then(function(result){
           if(controller.signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});
           try{return parseKnowledgeChatAnswer(result&&result.markdown,sources);}
           catch(error){

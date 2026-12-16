@@ -1212,8 +1212,10 @@ test('Ungültige Quellenkennungen werden erneut angefordert und durch Originalte
 test('Projektwissen-Dialog belegt Antworten, führt Anschlussfragen und schützt geänderten Editorstand',async()=>{
   const h=harness('ollama',{tree:[]});
   const prompts=[];
-  h.window.LocalOllama.generate=async(path,payload)=>{
+  const options=[];
+  h.window.LocalOllama.generate=async(path,payload,requestOptions)=>{
     prompts.push(payload.knowledgePrompt);
+    options.push(requestOptions);
     return {markdown:JSON.stringify({found:true,answer:'Die Entscheidung war A.',sourceIds:[1]})};
   };
   h.window.testOpenProjectKnowledgeEditor('p1');
@@ -1229,6 +1231,8 @@ test('Projektwissen-Dialog belegt Antworten, führt Anschlussfragen und schützt
   await new Promise(resolve=>setImmediate(resolve));
   assert.match(messages.innerHTML,/Entscheidung A/);
   assert.match(messages.innerHTML,/Zeile 1/);
+  assert.equal(typeof options[0].onProgress,'function');
+  assert.equal(options[0].signal.aborted,false);
   let selection;
   markdown.focus=()=>{};
   markdown.setSelectionRange=(start,end)=>{selection=[start,end];};
