@@ -3,6 +3,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const {test} = require('node:test');
+const {webcrypto,createHash} = require('node:crypto');
+const {TextEncoder} = require('node:util');
 
 function makeDataLayer(server) {
   const storage = new Map();
@@ -11,13 +13,13 @@ function makeDataLayer(server) {
     localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,String(value)),
       removeItem:key=>storage.delete(key),clear:()=>storage.clear(),key:index=>Array.from(storage.keys())[index]??null,get length(){return storage.size;}},
     location:{hostname:'dashboard.example',origin:'https://dashboard.example'},
-    dispatchEvent(){},addEventListener(){},alert:message=>alerts.push(message)
+    dispatchEvent(){},addEventListener(){},alert:message=>alerts.push(message),crypto:webcrypto
   };
   let source = fs.readFileSync(path.join(__dirname,'../data.js'),'utf8');
   source = source.replace('window.DataLayer.ready = runStartupHydration();','window.DataLayer.ready = Promise.resolve();');
   source = source.replace(/runStartupHydration\(\)\.finally\(function \(\) \{\s*startRemoteSyncLoop\(\);\s*startRemoteKvStream\(\);\s*\}\);/, '');
   const fetch = (url,options={})=>server(url,options);
-  vm.runInNewContext(source,{window,console,URL,Promise,fetch,setTimeout,clearTimeout,AbortController,CustomEvent:class{}});
+  vm.runInNewContext(source,{window,console,URL,Promise,fetch,setTimeout,clearTimeout,AbortController,TextEncoder,CustomEvent:class{}});
   window.DataLayer.testAlerts=alerts;
   return window.DataLayer;
 }
@@ -119,6 +121,80 @@ test('zusammengeführter Serverstand wird übernommen und als Basis der nächste
   assert.equal((await data.confirmProjectSave()).ok,true);
   assert.equal(posts[1].baseValue,merged);
   assert.equal(data.getStorageStatus().unsavedKeys.length,0);
+});
+
+test('große Projektänderungen übertragen nur die Differenz und bestätigen den vollständigen Stand',async()=>{
+  let stored=null;
+  const posts=[];
+  const data=makeDataLayer((url,options)=>{
+    const body=JSON.parse(options.body);
+    posts.push(body);
+    if(body.patch){
+      assert.equal(body.patch.baseHash,createHash('sha256').update(stored).digest('hex'));
+      stored=stored.slice(0,body.patch.prefix)+body.patch.text+stored.slice(stored.length-body.patch.suffix);
+    }else stored=body.value;
+    return Promise.resolve({ok:true,status:200,headers:{get:name=>name==='X-PD-KV-Patch'?'1':''},
+      json:()=>Promise.resolve(body.patch?{ok:true,key:body.key}:{ok:true,value:stored})});
+  });
+  const original='😀'+'a'.repeat(10*1024*1024)+'😀ende';
+  data.setStoredValue('pd_projects',original);
+  assert.equal((await data.confirmProjectSave()).ok,true);
+  const changed=original.replace('😀','😁');
+  data.setStoredValue('pd_projects',changed);
+  assert.equal((await data.confirmProjectSave()).ok,true);
+  assert.equal(stored,changed);
+  assert.ok(JSON.stringify(posts[1]).length < 500);
+  assert.equal(data.getStorageStatus().unsavedKeys.length,0);
+});
+
+test('geänderter Serverstand löst bei einer Differenz die vollständige Zusammenführung aus',async()=>{
+  let stored=null;
+  const posts=[];
+  const data=makeDataLayer((url,options)=>{
+    const body=JSON.parse(options.body);
+    posts.push(body);
+    const headers={get:name=>name==='X-PD-KV-Patch'?'1':''};
+    if(body.patch)return Promise.resolve({ok:false,status:409,headers,json:()=>Promise.resolve({code:'base_mismatch'})});
+    stored=body.value;
+    return Promise.resolve({ok:true,status:200,headers,json:()=>Promise.resolve({ok:true,value:stored})});
+  });
+  const original='x'.repeat(300000);
+  data.setStoredValue('pd_projects',original);
+  assert.equal((await data.confirmProjectSave()).ok,true);
+  data.setStoredValue('pd_projects',original+'!');
+  assert.equal((await data.confirmProjectSave()).ok,true);
+  assert.ok(posts[1].patch);
+  assert.equal(posts[2].baseValue,original);
+  assert.equal(stored,original+'!');
+});
+
+test('eine ungültige Differenzantwort wird nicht als Speicherung bestätigt',async()=>{
+  let stored=null;
+  const data=makeDataLayer((url,options)=>{
+    if(options.method==='GET')return response(200,{key:'pd_projects',exists:true,value:stored});
+    const body=JSON.parse(options.body);
+    if(!body.patch)stored=body.value;
+    return Promise.resolve({ok:true,status:200,headers:{get:name=>name==='X-PD-KV-Patch'?'1':''},
+      json:()=>Promise.resolve(body.patch?{}:{ok:true,value:stored})});
+  });
+  const original='x'.repeat(300000);
+  data.setStoredValue('pd_projects',original);
+  assert.equal((await data.confirmProjectSave()).ok,true);
+  data.setStoredValue('pd_projects',original+'!');
+  const result=await data.confirmProjectSave({attempts:1});
+  assert.equal(result.ok,false);
+  assert.match(result.error,/Ungueltige Speicherbestaetigung/);
+  assert.deepEqual(Array.from(data.getStorageStatus().unsavedKeys),['pd_projects']);
+});
+
+test('HTTP 413 wird sofort als Ablehnung statt als wiederholter Verbindungsfehler gemeldet',async()=>{
+  let calls=0;
+  const data=makeDataLayer(()=>{calls++;return response(413,{});});
+  data.createProject({id:'p1'});
+  const result=await data.confirmProjectSave({retryDelayMs:0});
+  assert.equal(result.ok,false);
+  assert.match(result.error,/HTTP 413/);
+  assert.equal(calls,1);
 });
 
 test('Konflikte werden nicht erneut gesendet oder als gespeichert bestätigt',async()=>{

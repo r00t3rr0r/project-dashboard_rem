@@ -61,6 +61,7 @@
   var remoteKvLastCheckedAt = '';
   var remoteKvLastError = '';
   var remoteKvSnapshotEtag = '';
+  var remoteKvPatchSupported = false;
   var remoteKvGetInFlight = null;
   var startupReadyPromise = null;
   var remoteSyncTimer = null;
@@ -268,6 +269,9 @@
           if (timeoutId) clearTimeout(timeoutId);
         })
         .then(function (res) {
+          if (res.headers && typeof res.headers.get === 'function' && res.headers.get('X-PD-KV-Patch') === '1') {
+            remoteKvPatchSupported = true;
+          }
           receivedEtag = res.headers && typeof res.headers.get === 'function'
             ? String(res.headers.get('ETag') || '')
             : '';
@@ -286,7 +290,13 @@
           }
           if (res.status === 409) {
             return res.json().then(function (body) {
+              if (body.code === 'base_mismatch') return { __baseMismatch: true };
               return { __conflict: true, conflict: body.conflict, message: String(body.error || 'Speicherkonflikt') };
+            });
+          }
+          if (res.status >= 400 && res.status < 500) {
+            return res.json().catch(function () { return {}; }).then(function (body) {
+              return { __rejected: true, message: body.error || 'HTTP ' + res.status + ' von ' + endpoint };
             });
           }
           if (!res.ok) {
@@ -296,6 +306,12 @@
           return res.json().catch(function () { return {}; });
         })
         .then(function (json) {
+          if (json && json.__baseMismatch) return { ok: false, baseMismatch: true, path: endpoint };
+          if (json && json.__rejected) {
+            remoteKvLastError = String(json.message);
+            emitStorageStatusChanged();
+            return { ok: false, rejected: true, error: remoteKvLastError, path: endpoint };
+          }
           if (json && json.__conflict) {
             remoteKvLastError = json.message;
             remoteKvReachable = true;
@@ -869,7 +885,39 @@
   }
 
   function persistRemoteValueAsync(key, value) {
-    return fetchRemoteKv('POST', { key: key, value: value, baseValue: remoteKvBaseValues[key] === undefined ? null : remoteKvBaseValues[key] }).then(function (result) {
+    var base = remoteKvBaseValues[key] === undefined ? null : remoteKvBaseValues[key];
+    var fullPayload = { key: key, value: value, baseValue: base, omitUnchangedValue: true };
+    var cryptoApi = window.crypto;
+    var usePatch = remoteKvPatchSupported && typeof base === 'string' && typeof value === 'string' &&
+      base.length >= 262144 && cryptoApi && cryptoApi.subtle && typeof TextEncoder === 'function';
+    var request;
+    if (usePatch) {
+      var start = 0, end = 0;
+      while (start < base.length && start < value.length && base.charCodeAt(start) === value.charCodeAt(start)) start++;
+      while (end < base.length - start && end < value.length - start &&
+             base.charCodeAt(base.length - end - 1) === value.charCodeAt(value.length - end - 1)) end++;
+      var replacement = value.slice(start, value.length - end);
+      if (replacement.length < value.length / 2) {
+        request = cryptoApi.subtle.digest('SHA-256', new TextEncoder().encode(base)).then(function (hash) {
+          var hex = Array.prototype.map.call(new Uint8Array(hash), function (byte) {
+            return byte.toString(16).padStart(2, '0');
+          }).join('');
+          return fetchRemoteKv('POST', { key: key, patch: { baseHash: hex, prefix: start, suffix: end, text: replacement } }).then(function (result) {
+            if (result.ok && (!result.payload || result.payload.ok !== true || result.payload.key !== key)) {
+              return { ok: false, error: 'Ungueltige Speicherbestaetigung vom Server' };
+            }
+            return result;
+          });
+        }, function (err) {
+          console.warn('[DataLayer] Speicherdifferenz konnte nicht berechnet werden:', err);
+          return fetchRemoteKv('POST', fullPayload);
+        }).then(function (result) {
+          return result.baseMismatch ? fetchRemoteKv('POST', fullPayload) : result;
+        });
+      }
+    }
+    if (!request) request = fetchRemoteKv('POST', fullPayload);
+    return request.then(function (result) {
       if (result && result.ok) delete remoteKvLastWriteFailure[key];
       else remoteKvLastWriteFailure[key] = { error: result && result.error || '',
         authRequired: !!(result && result.authRequired), conflict: !!(result && result.conflict),

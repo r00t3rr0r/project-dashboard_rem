@@ -676,6 +676,31 @@ class StorageConflict(Exception):
 _MISSING = object()
 
 
+class StorageBaseMismatch(Exception):
+    pass
+
+
+def _apply_storage_patch(current, patch):
+    if not isinstance(patch, dict):
+        raise ValueError('Ungueltige Speicherdifferenz.')
+    digest, prefix, suffix, text = (patch.get('baseHash'), patch.get('prefix'),
+                                    patch.get('suffix'), patch.get('text'))
+    if (not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)
+            or type(prefix) is not int or type(suffix) is not int or prefix < 0 or suffix < 0
+            or not isinstance(text, str)):
+        raise ValueError('Ungueltige Speicherdifferenz.')
+    if current is None or hashlib.sha256(current.encode('utf-8')).hexdigest() != digest:
+        raise StorageBaseMismatch()
+    encoded = current.encode('utf-16-le')
+    if (prefix + suffix) * 2 > len(encoded):
+        raise ValueError('Ungueltige Speicherdifferenz.')
+    tail = encoded[len(encoded) - suffix * 2:] if suffix else b''
+    try:
+        return (encoded[:prefix * 2] + text.encode('utf-16-le', 'surrogatepass') + tail).decode('utf-16-le')
+    except UnicodeError as exc:
+        raise ValueError('Ungueltige Speicherdifferenz.') from exc
+
+
 def _commit_import_owners(value):
     owners = {}
     tasks = json.loads(value or '[]')
@@ -1248,7 +1273,11 @@ class StorageHandler(BaseHTTPRequestHandler):
             self._send_json({'error': 'Missing key'}, status=400)
             return
 
-        if 'baseValue' not in payload:
+        patch = payload.get('patch')
+        if patch is not None and ('baseValue' in payload or 'value' in payload):
+            self._send_json({'error': 'Ungueltige Speicherdifferenz.'}, status=400)
+            return
+        if patch is None and 'baseValue' not in payload:
             self._send_json({'error': 'Ausgangsstand fehlt. Bitte die Anwendung neu laden.'}, status=428)
             return
         if 'baseValue' in payload and (payload['baseValue'] is not None and not isinstance(payload['baseValue'], str)):
@@ -1258,7 +1287,13 @@ class StorageHandler(BaseHTTPRequestHandler):
             self._send_json({'error': 'Ungueltiger Speicherwert.'}, status=400)
             return
         try:
-            saved_value = self._write_value(key, value, payload['baseValue'], True)
+            saved_value = self._write_value(key, value, payload.get('baseValue'), True, patch=patch)
+        except StorageBaseMismatch:
+            self._send_json({'error': 'Ausgangsstand hat sich geaendert.', 'code': 'base_mismatch'}, status=409)
+            return
+        except ValueError as exc:
+            self._send_json({'error': str(exc)}, status=400)
+            return
         except PermissionError as exc:
             self._send_json({'error': str(exc)}, status=403)
             return
@@ -1271,7 +1306,10 @@ class StorageHandler(BaseHTTPRequestHandler):
             self._send_json({'error': 'Serverseitige Speicherung fehlgeschlagen.'}, status=500)
             return
         _next_kv_stream_event('delete' if saved_value is None else 'set', key)
-        self._send_json({'ok': True, 'key': key, 'value': saved_value})
+        response = {'ok': True, 'key': key}
+        if patch is None and (payload.get('omitUnchangedValue') is not True or saved_value != value):
+            response['value'] = saved_value
+        self._send_json(response)
 
     def _send_dashboard_updates(self):
         try:
@@ -4473,12 +4511,14 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         if self._is_allowed_origin(origin):
             self.send_header('Access-Control-Allow-Origin', origin)
+            self.send_header('Access-Control-Expose-Headers', 'X-PD-KV-Patch, ETag')
             self.send_header('Vary', 'Origin')
 
     def _apply_security_headers(self):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-PD-KV-Patch', '1')
 
     def _read_all(self):
         conn = open_db_connection(DB_PATH)
@@ -4677,14 +4717,16 @@ class StorageHandler(BaseHTTPRequestHandler):
                         or previous_employee.get('aiKeys') != proposed_employee.get('aiKeys')):
                     raise PermissionError('Keine Berechtigung fuer fremde Zugangsdaten.')
 
-    def _write_value(self, key, value, base_value=None, check_base=False):
+    def _write_value(self, key, value, base_value=None, check_base=False, patch=None):
         with STORAGE_LOCK:
             conn = open_db_connection(DB_PATH)
             try:
                 conn.execute('BEGIN IMMEDIATE')
                 if check_base:
                     row = conn.execute('SELECT value FROM kv_store WHERE key = ?', (key,)).fetchone()
-                    value = _merge_storage_text(base_value, value, row[0] if row else None, latest_wins=True)
+                    current = row[0] if row else None
+                    value = (_apply_storage_patch(current, patch) if patch is not None else
+                             _merge_storage_text(base_value, value, current, latest_wins=True))
                     if key == 'pd_employees':
                         self._authorize_employee_write(row[0] if row else None, value)
                     if key == 'pd_tasks' and value is not None:

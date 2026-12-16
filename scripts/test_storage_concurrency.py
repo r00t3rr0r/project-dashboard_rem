@@ -1232,6 +1232,63 @@ class StorageConcurrencyTest(unittest.TestCase):
             self.request_json('POST', '/api/kv', {'key': key, 'value': 'legacy'}, cookie=first)
         self.assertEqual(caught.exception.code, 428)
 
+    def test_patch_applies_atomically_and_rejects_stale_or_invalid_bases(self):
+        key = 'patch-concurrency'
+        base = 'Hallo 😀 alt 🌍'
+        self.request_json('POST', '/api/kv', {'key': key, 'value': base, 'baseValue': None})
+        patch = {'baseHash': hashlib.sha256(base.encode()).hexdigest(),
+                 'prefix': len('Hallo 😀 '.encode('utf-16-le')) // 2,
+                 'suffix': len(' 🌍'.encode('utf-16-le')) // 2, 'text': 'neu'}
+        status, response = self.request_json('POST', '/api/kv', {'key': key, 'patch': patch})
+        self.assertEqual(status, 200)
+        self.assertNotIn('value', response)
+        self.assertEqual(self.request_json('GET', '/api/kv?key=' + key)[1]['value'], 'Hallo 😀 neu 🌍')
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.request_json('POST', '/api/kv', {'key': key, 'patch': patch})
+        self.assertEqual(caught.exception.code, 409)
+        self.assertEqual(json.loads(caught.exception.read())['code'], 'base_mismatch')
+        current = 'Hallo 😀 neu 🌍'
+        patch.update(baseHash=hashlib.sha256(current.encode()).hexdigest(), prefix=999)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.request_json('POST', '/api/kv', {'key': key, 'patch': patch})
+        self.assertEqual(caught.exception.code, 400)
+        self.assertEqual(self.request_json('GET', '/api/kv?key=' + key)[1]['value'], current)
+
+    def test_patch_can_split_utf16_surrogate_pair(self):
+        base = '😀x'
+        patch = {'baseHash': hashlib.sha256(base.encode()).hexdigest(),
+                 'prefix': 1, 'suffix': 1, 'text': '\ude01'}
+        self.assertEqual(storage._apply_storage_patch(base, patch), '😁x')
+
+    def test_full_write_omits_value_only_if_saved_value_is_unchanged(self):
+        key = 'compact-response'
+        base = json.dumps([{'id': 'a', 'first': 0, 'second': 0}])
+        first = json.dumps([{'id': 'a', 'first': 1, 'second': 0}])
+        second = json.dumps([{'id': 'a', 'first': 0, 'second': 2}])
+        _, response = self.request_json('POST', '/api/kv', {
+            'key': key, 'value': base, 'baseValue': None, 'omitUnchangedValue': True})
+        self.assertNotIn('value', response)
+        self.request_json('POST', '/api/kv', {'key': key, 'value': first, 'baseValue': base})
+        _, response = self.request_json('POST', '/api/kv', {
+            'key': key, 'value': second, 'baseValue': base, 'omitUnchangedValue': True})
+        self.assertEqual(json.loads(response['value']), [{'id': 'a', 'first': 1, 'second': 2}])
+
+    def test_simultaneous_patches_cannot_overwrite_the_same_base(self):
+        key = 'concurrent-patches'
+        base = 'original'
+        self.request_json('POST', '/api/kv', {'key': key, 'value': base, 'baseValue': None})
+        def send(text):
+            patch = {'baseHash': hashlib.sha256(base.encode()).hexdigest(),
+                     'prefix': 0, 'suffix': 0, 'text': text}
+            try:
+                return self.request_json('POST', '/api/kv', {'key': key, 'patch': patch})[0]
+            except urllib.error.HTTPError as error:
+                return error.code
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            statuses = list(executor.map(send, ('first', 'second')))
+        self.assertEqual(sorted(statuses), [200, 409])
+        self.assertIn(self.request_json('GET', '/api/kv?key=' + key)[1]['value'], ('first', 'second'))
+
     def test_latest_wins_reordering_preserves_remote_additions_and_independent_edits(self):
         base = [{'id': 'a', 'title': 'A'}, {'id': 'b', 'title': 'B'}]
         local = [{'id': 'b', 'title': 'B'}, {'id': 'a', 'title': 'A'}]
