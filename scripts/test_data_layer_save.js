@@ -81,6 +81,41 @@ test('Projektstart übernimmt Startvorlagen-Abhängigkeiten in den echten DataLa
   assert.ok(taskA.dependencyTaskIds.includes(taskB.id));
 });
 
+test('Projektstart erhält Teilaufgaben-Mitarbeiter und Aufgabenfelder',()=>{
+  const server=kvServer(0);
+  const data=makeDataLayer(server.handler);
+  data.createLabel({id:'label1',name:'Backend'});
+  data.createProject({id:'p1',title:'Projekt',status:'planning',executionPlanDraft:{
+    queuedTasks:[{id:'a',title:'Aufgabe',assigneeId:'main',assigneeIds:['main','second'],urgency:'critical',priority:'high',effortHours:4,labels:['Backend','label1','unbekannt'],
+      schedule:{mode:'deadline',deadline:'2026-04-04',fixedAt:'',rangeStart:'',rangeEnd:''},
+      notes:[{id:'note1',text:'Hinweis',createdAt:'2026-01-01T10:00:00Z'}],
+      subtasks:[{id:'sub1',title:'Prüfen',assigneeId:'subuser',completed:true,completedAt:'2026-01-02T10:00:00Z',custom:'erhalten'}]}],
+    queuedEvents:[],milestoneDraft:{items:[]}
+  }});
+  require('../modules/start-plan.js');
+  const window={location:{origin:'http://localhost'},DataLayer:data,StartPlanLogic:globalThis.StartPlanLogic};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/projects.js'),'utf8')
+    .replace('window[NAMESPACE]={','window[NAMESPACE]={_test:{start:applyProjectStart},');
+  vm.runInNewContext(source,{window,console,URL,Date,document:{readyState:'loading',addEventListener(){}}});
+  window.ProjectsModule._test.start('p1',[]);
+  const task=data.getTasks().find(item=>item.title==='Aufgabe');
+  assert.equal(task.assigneeId,'main');
+  assert.deepEqual(Array.from(task.assigneeIds),['main','second']);
+  assert.equal(task.urgency,'critical');
+  assert.equal(task.priority,'high');
+  assert.equal(task.effortHours,4);
+  assert.deepEqual(Array.from(task.labels),['label1','unbekannt']);
+  assert.equal(task.schedule.mode,'deadline');
+  assert.equal(task.schedule.deadline,'2026-04-04');
+  assert.equal(task.notes[0].text,'Hinweis');
+  assert.equal(task.notes[0].id,'note1');
+  assert.equal(task.subtasks[0].assigneeId,'subuser');
+  assert.equal(task.subtasks[0].id,'sub1');
+  assert.equal(task.subtasks[0].completed,true);
+  assert.equal(task.subtasks[0].completedAt,'2026-01-02T10:00:00Z');
+  assert.equal(task.subtasks[0].custom,'erhalten');
+});
+
 test('confirmProjectSave sendet einen unbestätigten Projektstand erneut und meldet jeden Schritt',async()=>{
   // Each attempt tries both KV endpoints (relative path and origin URL); the first two attempts fail completely.
   const server=kvServer(4);

@@ -1962,6 +1962,11 @@
 
   function normalizeExecutionPlanTask(entry) {
     if (!entry || typeof entry !== 'object') entry = {};
+    var assigneeIds = [];
+    (Array.isArray(entry.assigneeIds) ? entry.assigneeIds : []).concat(entry.assigneeId || []).forEach(function (value) {
+      var id = typeof value === 'string' ? value.trim() : '';
+      if (id && assigneeIds.indexOf(id) === -1) assigneeIds.push(id);
+    });
     return {
       id: entry.id || generateId(),
       title: typeof entry.title === 'string' ? entry.title.trim() : '',
@@ -1978,7 +1983,8 @@
       externalDependencyTaskId: typeof entry.externalDependencyTaskId === 'string' ? entry.externalDependencyTaskId : '',
       subtasks: Array.isArray(entry.subtasks) ? entry.subtasks.filter(Boolean) : [],
       notes: Array.isArray(entry.notes) ? entry.notes : [],
-      assigneeId: typeof entry.assigneeId === 'string' ? entry.assigneeId : ''
+      assigneeId: assigneeIds[0] || '',
+      assigneeIds: assigneeIds
     };
   }
 

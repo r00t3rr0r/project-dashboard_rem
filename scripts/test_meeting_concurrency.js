@@ -109,3 +109,31 @@ test('empty AI draft does not invent an appointment and is persisted',async()=>{
   assert.equal(api.state.taskDraft.task.titleDe,'');
   assert.ok(storage.has('meeting_workflow_selected'));
 });
+
+test('meeting draft transfers selected employees to planned subtasks',()=>{
+  const project={id:'project',title:'Projekt'};
+  const elements={
+    'meeting-draft-title-de':{value:'Hauptaufgabe'},
+    'meeting-draft-subtasks-de':{value:'Erste Teilaufgabe'},
+    'meeting-draft-assignee-mode':{value:'per-task'},
+    'meeting-draft-assignee-main':{value:'main'},
+    'meeting-draft-assignee-subtasks':{value:'bulk'},
+    'meeting-draft-sugg-use-0':{checked:true},
+    'meeting-draft-sugg-title-de-0':{value:'Vorgeschlagene Teilaufgabe'},
+    'meeting-draft-sugg-assignee-0':{value:'individual'}
+  };
+  const window={location:{origin:'http://localhost'},
+    DataLayer:{getProjectById:()=>project,updateProject:()=>true,getLabels:()=>[],getEmployees:()=>[{id:'main'},{id:'bulk'},{id:'individual'}]},
+    QuickTaskModule:{showToast:()=>{}}};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/meeting.js'),'utf8')
+    .replace('window[NAMESPACE]={','window[NAMESPACE]={_test:{state:state,bulk:applyTaskDraftBulk,suggested:applySuggestedTasks},');
+  vm.runInNewContext(source,{window,console,document:{readyState:'loading',addEventListener(){},getElementById:id=>elements[id]||null}});
+  const api=window.MeetingModule._test;
+  api.state.projectId='project';
+  api.state.taskDraft={task:{},events:[],taskSuggestions:[{}]};
+  api.bulk();
+  api.suggested();
+  assert.equal(project.executionPlanDraft.queuedTasks[0].assigneeId,'main');
+  assert.equal(project.executionPlanDraft.queuedTasks[0].subtasks[0].assigneeId,'bulk');
+  assert.equal(project.executionPlanDraft.queuedTasks[1].subtasks[0].assigneeId,'individual');
+});

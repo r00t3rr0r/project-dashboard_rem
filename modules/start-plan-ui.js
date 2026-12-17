@@ -10,6 +10,21 @@ function clone(value){return JSON.parse(JSON.stringify(value));}
 function today(){var value=new Date();return value.getFullYear()+'-'+String(value.getMonth()+1).padStart(2,'0')+'-'+String(value.getDate()).padStart(2,'0');}
 function formatDate(value){return value?new Date(value+'T12:00:00').toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit',year:'numeric'}):'Ohne Datum';}
 function makeId(){return window.DataLayer.generateId?window.DataLayer.generateId():'plan_'+Date.now().toString(36)+Math.random().toString(36).slice(2,9);}
+function employeeOptions(employees,selected){
+  var found=employees.some(function(employee){return String(employee.id)===String(selected||'');});
+  return '<option value="">Nicht zugewiesen</option>'+(selected&&!found?'<option value="'+escapeHtml(selected)+'" selected>Unbekannter Mitarbeiter ('+escapeHtml(selected)+')</option>':'')+employees.map(function(employee){return '<option value="'+escapeHtml(employee.id)+'"'+(String(employee.id)===String(selected||'')?' selected':'')+'>'+escapeHtml(employee.name||employee.displayName||employee.id)+'</option>';}).join('');
+}
+function subtaskRow(subtask,index,employees){
+  var item=typeof subtask==='string'?{title:subtask}:subtask||{};
+  return '<div class="start-plan-subtask" data-plan-subtask data-source-index="'+escapeHtml(index)+'" data-subtask-id="'+escapeHtml(item.id||makeId())+'">'
+    +'<div class="start-plan-subtask-top"><label class="start-plan-check"><input type="checkbox" data-subtask-completed'+(item.completed?' checked':'')+'> Erledigt</label><button type="button" class="start-plan-icon" data-action="remove-subtask" title="Teilaufgabe entfernen" aria-label="Teilaufgabe entfernen"><span class="material-symbols-rounded">delete</span></button></div>'
+    +'<label>Teilaufgabe<input type="text" data-subtask-title value="'+escapeHtml(item.title||item.text||'')+'"></label>'
+    +'<label>Mitarbeiter<select data-subtask-assignee>'+employeeOptions(employees,item.assigneeId||'')+'</select></label></div>';
+}
+function noteRow(note,index){
+  var item=typeof note==='string'?{text:note}:note||{};
+  return '<div class="start-plan-note" data-plan-note data-source-index="'+escapeHtml(index)+'" data-note-id="'+escapeHtml(item.id||makeId())+'"><label>Notiz<textarea rows="2" data-note-text>'+escapeHtml(item.text||'')+'</textarea></label><button type="button" class="start-plan-icon" data-action="remove-note" title="Notiz entfernen" aria-label="Notiz entfernen"><span class="material-symbols-rounded">delete</span></button></div>';
+}
 
 function open(projectId,options){
   options=options||{};
@@ -116,13 +131,29 @@ function open(projectId,options){
     var entry=find(selected);
     if(!entry){inspector.innerHTML='<div class="start-plan-inspector-empty"><span class="material-symbols-rounded">edit_calendar</span><h3>Eintrag auswählen</h3><p>Aufgaben, Termine und Meilensteine</p></div>';return;}
     var item=entry.item,schedule=item.schedule||{},dependency=logic.predecessor(entry);
+    var scheduleMode=['none','deadline','fixed','range','asap'].indexOf(schedule.mode)!==-1?schedule.mode:'none';
     var optionsHtml='<option value="">Kein Vorgänger</option>'+logic.items(draft).filter(function(other){return logic.key(other)!==selected;}).map(function(other){var id=logic.key(other);return '<option value="'+escapeHtml(id)+'"'+(dependency===id?' selected':'')+'>'+escapeHtml(labels[other.kind]+': '+(other.item.title||'Ohne Titel'))+'</option>';}).join('');
     var employees=window.DataLayer.getEmployees?window.DataLayer.getEmployees():[];
-    var employeesHtml='<option value="">Nicht zugewiesen</option>'+employees.map(function(employee){return '<option value="'+escapeHtml(employee.id)+'"'+(String(item.assigneeId||'')===String(employee.id)?' selected':'')+'>'+escapeHtml(employee.name||employee.displayName||employee.id)+'</option>';}).join('');
+    var assigned=(Array.isArray(item.assigneeIds)?item.assigneeIds:[]).concat(item.assigneeId||[]).map(String).filter(function(id,index,list){return id&&list.indexOf(id)===index;});
+    var employeeChoices=employees.map(function(employee){return {id:String(employee.id),name:employee.name||employee.displayName||employee.id};});
+    assigned.forEach(function(id){if(!employeeChoices.some(function(employee){return employee.id===id;}))employeeChoices.push({id:id,name:'Unbekannter Mitarbeiter ('+id+')'});});
+    var employeeChecks=employeeChoices.map(function(employee){return '<label class="start-plan-check"><input type="checkbox" name="assignees" value="'+escapeHtml(employee.id)+'"'+(assigned.indexOf(employee.id)!==-1?' checked':'')+'> '+escapeHtml(employee.name)+'</label>';}).join('');
+    var availableLabels=window.DataLayer.getLabels?window.DataLayer.getLabels():[];
+    var selectedLabels=(Array.isArray(item.labels)?item.labels:[]).map(function(value){
+      var match=availableLabels.find(function(label){return String(label.id)===String(value)||String(label.name||'').trim().toLowerCase()===String(value).trim().toLowerCase();});
+      return String(match?match.id:value);
+    }).filter(function(value,index,list){return value&&list.indexOf(value)===index;});
+    var labelChoices=availableLabels.map(function(label){return {id:String(label.id),name:label.name||label.id};});
+    selectedLabels.forEach(function(id){if(!labelChoices.some(function(label){return label.id===id;}))labelChoices.push({id:id,name:'Unbekanntes Label ('+id+')'});});
+    var labelChecks=labelChoices.map(function(label){return '<label class="start-plan-check"><input type="checkbox" name="labels" value="'+escapeHtml(label.id)+'"'+(selectedLabels.indexOf(label.id)!==-1?' checked':'')+'> '+escapeHtml(label.name)+'</label>';}).join('');
+    var subtasks=(Array.isArray(item.subtasks)?item.subtasks:[]).map(function(subtask,index){return subtaskRow(subtask,index,employees);}).join('');
+    var notes=(Array.isArray(item.notes)?item.notes:[]).map(noteRow).join('');
     inspector.innerHTML='<div class="start-plan-inspector-head"><div><span class="start-plan-kind is-'+entry.kind+'">'+labels[entry.kind]+'</span><h3>Eintrag bearbeiten</h3></div><button type="button" class="start-plan-icon" data-action="delete" aria-label="Eintrag löschen" title="Eintrag löschen"><span class="material-symbols-rounded">delete</span></button></div>'
       +'<form class="start-plan-form"><label>Titel<input name="title" required value="'+escapeHtml(item.title||'')+'"></label><label>Beschreibung<textarea name="description" rows="3">'+escapeHtml(item.description||'')+'</textarea></label>'
-      +'<div class="start-plan-form-row"><label>'+((entry.kind==='task'&&schedule.mode==='deadline')?'Frist':'Datum')+'<input type="date" name="date" value="'+escapeHtml(logic.date(entry))+'"></label>'+(entry.kind==='task'?'<label>Ende<input type="date" name="end" value="'+escapeHtml(schedule.rangeEnd||'')+'"></label>':'<label>Uhrzeit<input type="time" name="time" value="'+escapeHtml(item.startTime||'')+'"></label>')+'</div>'
-      +(entry.kind==='task'?'<div class="start-plan-form-row"><label>Aufwand (h)<input type="number" min="0" step="0.5" name="effort" value="'+escapeHtml(item.effortHours||0)+'"></label><label>Priorität<select name="priority">'+['low','medium','high','blocker'].map(function(value){return '<option value="'+value+'"'+((item.priority||'medium')===value?' selected':'')+'>'+({low:'Niedrig',medium:'Mittel',high:'Hoch',blocker:'Blocker'})[value]+'</option>';}).join('')+'</select></label></div><label>Zuständig<select name="assignee">'+employeesHtml+'</select></label>':'<label>Ende<input type="time" name="endTime" value="'+escapeHtml(item.endTime||'')+'"></label>'+(entry.kind==='event'?'<label>Termintyp<select name="type">'+['meeting','deadline','release','task','other'].map(function(value){return '<option value="'+value+'"'+((item.type||'meeting')===value?' selected':'')+'>'+({meeting:'Meeting',deadline:'Frist',release:'Release',task:'Aufgabe',other:'Sonstiges'})[value]+'</option>';}).join('')+'</select></label>':''))
+      +(entry.kind==='task'?'<label>Terminlogik<select name="scheduleMode">'+['none','deadline','fixed','range','asap'].map(function(value){return '<option value="'+value+'"'+(scheduleMode===value?' selected':'')+'>'+({none:'Kein Termin',deadline:'Deadline',fixed:'Fester Termin',range:'Zeitraum',asap:'Umgehend'})[value]+'</option>';}).join('')+'</select></label>':'')
+      +'<div class="start-plan-form-row"><label><span data-date-label>'+((entry.kind==='task'&&scheduleMode==='deadline')?'Frist':'Datum')+'</span><input type="date" name="date" value="'+escapeHtml(logic.date(entry))+'"></label>'+(entry.kind==='task'?'<label>Ende<input type="date" name="end" value="'+escapeHtml(schedule.rangeEnd||'')+'"></label>':'<label>Uhrzeit<input type="time" name="time" value="'+escapeHtml(item.startTime||'')+'"></label>')+'</div>'
+      +(entry.kind==='task'?'<div class="start-plan-form-row"><label>Aufwand (h)<input type="number" min="0" step="0.5" name="effort" value="'+escapeHtml(item.effortHours||0)+'"></label><label>Priorität<select name="priority">'+['low','medium','high','blocker'].map(function(value){return '<option value="'+value+'"'+((item.priority||'medium')===value?' selected':'')+'>'+({low:'Niedrig',medium:'Mittel',high:'Hoch',blocker:'Blocker'})[value]+'</option>';}).join('')+'</select></label></div><label>Dringlichkeit<select name="urgency">'+['low','normal','high','critical'].map(function(value){return '<option value="'+value+'"'+((item.urgency||'normal')===value?' selected':'')+'>'+({low:'Niedrig',normal:'Normal',high:'Hoch',critical:'Kritisch'})[value]+'</option>';}).join('')+'</select></label><fieldset class="start-plan-choice-group"><legend>Mitarbeiter</legend><div class="start-plan-choices">'+(employeeChecks||'<span>Keine Mitarbeiter vorhanden</span>')+'</div></fieldset><fieldset class="start-plan-choice-group"><legend>Labels</legend><div class="start-plan-choices">'+(labelChecks||'<span>Keine Labels vorhanden</span>')+'</div></fieldset><fieldset class="start-plan-subtasks"><legend>Teilaufgaben</legend><div class="start-plan-subtask-list">'+subtasks+'</div><button type="button" class="btn btn-secondary" data-action="add-subtask"><span class="material-symbols-rounded" aria-hidden="true">add</span> Teilaufgabe</button></fieldset>':'<label>Ende<input type="time" name="endTime" value="'+escapeHtml(item.endTime||'')+'"></label>'+(entry.kind==='event'?'<label>Termintyp<select name="type">'+['meeting','deadline','release','task','other'].map(function(value){return '<option value="'+value+'"'+((item.type||'meeting')===value?' selected':'')+'>'+({meeting:'Meeting',deadline:'Frist',release:'Release',task:'Aufgabe',other:'Sonstiges'})[value]+'</option>';}).join('')+'</select></label>':''))
+      +(entry.kind==='task'?'<fieldset class="start-plan-notes"><legend>Notizen</legend><div class="start-plan-note-list">'+notes+'</div><button type="button" class="btn btn-secondary" data-action="add-note"><span class="material-symbols-rounded" aria-hidden="true">add</span> Notiz</button></fieldset>':'')
       +'<label>Vorgänger<select name="dependency">'+optionsHtml+'</select></label><div class="start-plan-form-actions"><button type="button" class="btn btn-secondary" data-action="discard">Verwerfen</button><button type="submit" class="btn btn-primary">Änderungen speichern</button></div></form>';
   }
   function render(){
@@ -163,25 +194,48 @@ function open(projectId,options){
   function saveForm(form){
     var entry=find(selected);if(!entry)return;
     var data=new FormData(form),title=String(data.get('title')||'').trim(),date=String(data.get('date')||''),end=String(data.get('end')||'');
+    var scheduleMode=String(data.get('scheduleMode')||'none');
     if(!title){message('Bitte einen Titel eingeben.',true);return;}
     if(entry.kind==='task'&&date&&logic.date(entry)&&date!==logic.date(entry)&&entry.item.schedule&&end&&end===entry.item.schedule.rangeEnd){
       var delta=Math.round((Date.parse(date+'T00:00:00Z')-Date.parse(logic.date(entry)+'T00:00:00Z'))/86400000);
       end=logic.addDays(end,delta);
     }
     if(end&&(!date||end<date)){message('Das Ende muss am oder nach dem Start liegen.',true);return;}
+    if(entry.kind==='task'&&((scheduleMode==='deadline'||scheduleMode==='fixed')&&!date||scheduleMode==='range'&&(!date||!end))){message('Bitte die Daten für die gewählte Terminlogik ausfüllen.',true);return;}
     if(entry.kind!=='task'&&data.get('time')&&data.get('endTime')&&data.get('endTime')<=data.get('time')){message('Die Endzeit muss nach der Startzeit liegen.',true);return;}
+    if(entry.kind==='task'&&Array.prototype.some.call(form.querySelectorAll('[data-subtask-title]'),function(input){return !input.value.trim();})){message('Bitte alle Teilaufgaben benennen oder leere Einträge entfernen.',true);return;}
+    if(entry.kind==='task'&&Array.prototype.some.call(form.querySelectorAll('[data-note-text]'),function(input){return !input.value.trim();})){message('Bitte alle Notizen ausfüllen oder leere Einträge entfernen.',true);return;}
     try{
       var result=date&&date!==logic.date(entry)?logic.shift(draft,selected,date):{draft:clone(draft),affected:[],undated:[]};
       var target=find(selected,result.draft).item;
       target.title=title;target.description=String(data.get('description')||'').trim();target.planDependencyId=String(data.get('dependency')||'');
       if(entry.kind==='task'){
         target.chainWithPrevious=false;target.dependsOnPrevious=false;
-        target.effortHours=Number(data.get('effort')||0);target.priority=String(data.get('priority')||'medium');target.assigneeId=String(data.get('assignee')||'');
+        target.effortHours=Number(data.get('effort')||0);target.priority=String(data.get('priority')||'medium');target.urgency=String(data.get('urgency')||'normal');
+        target.assigneeIds=data.getAll('assignees').map(String);target.assigneeId=target.assigneeIds[0]||'';target.labels=data.getAll('labels').map(String);
+        target.subtasks=Array.prototype.map.call(form.querySelectorAll('[data-plan-subtask]'),function(row){
+          var index=row.dataset.sourceIndex,source=index!==''&&Array.isArray(entry.item.subtasks)?entry.item.subtasks[Number(index)]:null;
+          var subtask=source&&typeof source==='object'?clone(source):{};
+          var completed=row.querySelector('[data-subtask-completed]').checked;
+          subtask.id=row.dataset.subtaskId;subtask.title=row.querySelector('[data-subtask-title]').value.trim();
+          subtask.assigneeId=row.querySelector('[data-subtask-assignee]').value;subtask.completed=completed;
+          if(completed&&!subtask.completedAt)subtask.completedAt=new Date().toISOString();
+          if(!completed)subtask.completedAt='';
+          return subtask;
+        });
+        target.notes=Array.prototype.map.call(form.querySelectorAll('[data-plan-note]'),function(row){
+          var index=row.dataset.sourceIndex,source=index!==''&&Array.isArray(entry.item.notes)?entry.item.notes[Number(index)]:null;
+          var note=source&&typeof source==='object'?clone(source):{};
+          note.id=row.dataset.noteId;note.text=row.querySelector('[data-note-text]').value.trim();note.createdAt=note.createdAt||new Date().toISOString();
+          return note;
+        });
         target.schedule=target.schedule||{};
-        if(!date)target.schedule={mode:'none',deadline:'',fixedAt:'',rangeStart:'',rangeEnd:''};
-        else if(end){target.schedule={mode:'range',deadline:'',fixedAt:'',rangeStart:date,rangeEnd:end};}
-        else if(target.schedule.mode==='deadline'){target.schedule={mode:'deadline',deadline:date,fixedAt:'',rangeStart:'',rangeEnd:''};}
-        else{target.schedule={mode:'fixed',deadline:'',fixedAt:date,rangeStart:'',rangeEnd:''};}
+        if(date!==logic.date(entry)||end!==String((entry.item.schedule||{}).rangeEnd||'')||scheduleMode!==String((entry.item.schedule||{}).mode||'none')){
+          target.schedule={mode:scheduleMode,deadline:'',fixedAt:'',rangeStart:'',rangeEnd:''};
+          if(scheduleMode==='deadline')target.schedule.deadline=date;
+          else if(scheduleMode==='fixed')target.schedule.fixedAt=date;
+          else if(scheduleMode==='range'){target.schedule.rangeStart=date;target.schedule.rangeEnd=end;}
+        }
       }else{target.date=date;target.startTime=String(data.get('time')||'');target.endTime=String(data.get('endTime')||'');if(entry.kind==='event')target.type=String(data.get('type')||'meeting');if(target.startDate)target.startDate=date;}
       if(entry.kind==='milestone')result.draft.milestoneDraft.status='ready';
       logic.validate(result.draft);
@@ -201,7 +255,18 @@ function open(projectId,options){
   function close(){if(busy){message('Bitte die KI-Anfrage zuerst abschließen.',true);return;}if(dirty&&!window.confirm('Ungespeicherte Änderungen verwerfen?'))return;if(calendar)calendar.destroy();if(externalDraggable)externalDraggable.destroy();dialog.close();dialog.remove();}
   dialog.addEventListener('cancel',function(event){event.preventDefault();close();});
   dialog.addEventListener('input',function(event){if(event.target.closest('.start-plan-form'))dirty=true;});
-  dialog.addEventListener('change',function(event){if(event.target.closest('.start-plan-form'))dirty=true;});
+  dialog.addEventListener('change',function(event){
+    var form=event.target.closest('.start-plan-form');if(!form)return;
+    dirty=true;
+    var mode=form.querySelector('[name="scheduleMode"]');if(!mode)return;
+    var date=form.querySelector('[name="date"]'),end=form.querySelector('[name="end"]');
+    if(event.target===mode){
+      if(mode.value==='none'||mode.value==='asap'){date.value='';end.value='';}
+      else if(mode.value!=='range')end.value='';
+    }else if(event.target===date&&date.value&&(mode.value==='none'||mode.value==='asap'))mode.value='fixed';
+    else if(event.target===end&&end.value)mode.value='range';
+    form.querySelector('[data-date-label]').textContent=mode.value==='deadline'?'Frist':'Datum';
+  });
   dialog.addEventListener('submit',function(event){if(event.target.matches('.start-plan-form')){event.preventDefault();saveForm(event.target);}});
   dialog.addEventListener('dragstart',function(event){var item=event.target.closest('[data-select][draggable]');if(item){event.dataTransfer.setData('text/plain',item.dataset.select);window.setTimeout(function(){item.classList.add('is-dragging');},0);}});
   dialog.addEventListener('dragend',function(event){var item=event.target.closest('[data-select][draggable]');if(item)item.classList.remove('is-dragging');});
@@ -212,6 +277,18 @@ function open(projectId,options){
     if(button.dataset.select){select(button.dataset.select);return;}
     var action=button.dataset.action;
     if(action==='close')close();
+    else if(action==='add-subtask'){
+      var list=inspector.querySelector('.start-plan-subtask-list');
+      var employees=window.DataLayer.getEmployees?window.DataLayer.getEmployees():[];
+      list.insertAdjacentHTML('beforeend',subtaskRow({},'',employees));dirty=true;
+      list.lastElementChild.querySelector('[data-subtask-title]').focus();
+    }
+    else if(action==='remove-subtask'){var row=button.closest('[data-plan-subtask]');if(row){row.remove();dirty=true;}}
+    else if(action==='add-note'){
+      var notes=inspector.querySelector('.start-plan-note-list');notes.insertAdjacentHTML('beforeend',noteRow({},''));dirty=true;
+      notes.lastElementChild.querySelector('[data-note-text]').focus();
+    }
+    else if(action==='remove-note'){var note=button.closest('[data-plan-note]');if(note){note.remove();dirty=true;}}
     else if(action==='timeline'||action==='calendar'){view=action;render();}
     else if(action==='previous'||action==='next'||action==='today'){if(action==='today')month=today().slice(0,7)+'-01';else monthStep(action==='next'?1:-1);render();}
     else if(action==='new-task'||action==='new-event'||action==='new-milestone')add(action.slice(4));

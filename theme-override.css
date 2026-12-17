@@ -9070,7 +9070,7 @@ body.light-mode .meeting-tabs button[aria-selected="true"] {
 .start-plan-header p { margin: 0; color: var(--text-secondary); font-size: .8rem; }
 .start-plan-kicker { color: var(--accent-green); font-size: .7rem; font-weight: 700; }
 .start-plan-icon { display: inline-grid; place-items: center; flex: 0 0 36px; width: 36px; height: 36px; padding: 0; border: 1px solid var(--border-color); border-radius: 5px; background: transparent; color: var(--text-primary); cursor: pointer; }
-.start-plan-icon .material-symbols-rounded { font-size: 1.2rem; pointer-events: none; }
+.start-plan-icon .material-symbols-rounded { width: 1.2em; overflow: hidden; font-size: 1.2rem; pointer-events: none; }
 .start-plan-toolbar { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; padding: .8rem 1.5rem; border-bottom: 1px solid var(--border-color); }
 .start-plan-toolbar-actions, .start-plan-view-switch, .start-plan-period-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
 .start-plan-toolbar .btn { display: inline-flex; align-items: center; gap: .35rem; }
@@ -9123,6 +9123,19 @@ body.light-mode .meeting-tabs button[aria-selected="true"] {
 .start-plan-form { gap: .85rem; }
 .start-plan-form label { min-width: 0; color: var(--text-secondary); font-size: .78rem; font-weight: 600; }
 .start-plan-form input, .start-plan-form textarea, .start-plan-form select { width: 100%; min-width: 0; padding: .55rem; border: 1px solid var(--border-color); border-radius: 4px; background: var(--bg-primary); color: var(--text-primary); font: inherit; }
+.start-plan-form fieldset { min-width: 0; margin: 0; padding: .7rem 0 0; border: 0; border-top: 1px solid var(--border-color); }
+.start-plan-form legend { padding: 0 .4rem 0 0; color: var(--text-secondary); font-size: .78rem; font-weight: 600; }
+.start-plan-choices, .start-plan-subtask-list, .start-plan-note-list { display: grid; gap: .55rem; }
+.start-plan-choices { max-height: 9rem; overflow-y: auto; }
+.start-plan-choices > span { color: var(--text-secondary); font-size: .78rem; }
+.start-plan-form .start-plan-check { display: flex; align-items: center; gap: .5rem; color: var(--text-primary); font-weight: 400; overflow-wrap: anywhere; }
+.start-plan-form .start-plan-check input { flex: 0 0 auto; width: auto; margin: 0; }
+.start-plan-subtask { display: grid; gap: .5rem; padding: .65rem; border: 1px solid var(--border-color); border-radius: 5px; }
+.start-plan-note { display: flex; align-items: flex-start; gap: .5rem; }
+.start-plan-note label { flex: 1 1 auto; }
+.start-plan-subtask-top { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
+.start-plan-subtasks > .btn, .start-plan-notes > .btn { display: inline-flex; align-items: center; gap: .3rem; margin-top: .65rem; }
+.start-plan-subtasks > .btn .material-symbols-rounded, .start-plan-notes > .btn .material-symbols-rounded { font-size: 1.1rem; }
 .start-plan-form-row { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .6rem; }
 .start-plan-form-actions { display: flex; justify-content: flex-end; gap: .5rem; flex-wrap: wrap; }
 .start-plan-preview[hidden] { display: none; }

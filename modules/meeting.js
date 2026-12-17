@@ -1511,6 +1511,7 @@ function applySuggestedTasks(){
     return {
       id:createId('subtask'),
       title:title,
+      assigneeId:item.assigneeId||'',
       completed:false,
       createdAt:new Date().toISOString()
     };
@@ -1565,12 +1566,12 @@ function normalizeQueuedSubtaskList(items){
     if(item&&typeof item==='object'){
       var title=String(item.title||item.text||'').trim();
       if(!title)return null;
-      return {
+      return Object.assign({},item,{
         id:item.id||createId('subtask'),
         title:title,
         completed:!!item.completed,
         createdAt:item.createdAt||new Date().toISOString()
-      };
+      });
     }
     return null;
   }).filter(function(item){return !!item && !!item.title;});
@@ -1613,7 +1614,8 @@ function readDraftTaskPayload(){
   }
 
   var pairs=readDraftSubtaskPairs();
-  var subtasks=normalizeQueuedSubtaskList(pairs.map(function(pair){return pair.title;}));
+  var subtaskAssignee=resolveAssigneeForBulkSubtasks();
+  var subtasks=normalizeQueuedSubtaskList(pairs.map(function(pair){return {title:pair.title,assigneeId:subtaskAssignee||''};}));
 
   return {
     title:(titleDe||titleEn)+(titleDe&&titleEn?' | '+titleEn:''),
@@ -1859,7 +1861,7 @@ function applyTaskDraftBulk(){
   base.sequenceIndex=Number(base.sequenceIndex||1)||1;
   base.dependsOnPrevious=!!base.dependsOnPrevious;
 
-  var bulkSubtasks=normalizeQueuedSubtaskList(pairs.map(function(pair){return pair.title;}));
+  var bulkSubtasks=base.subtasks;
 
   queueItems.push({
     kind:'task',

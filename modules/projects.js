@@ -959,6 +959,7 @@ function applyProjectStart(projectId,milestones){
   var createdTasks=[];
   var createdByPlanId={};
   var plannedDependencies=[];
+  var knownLabels=window.DataLayer.getLabels?window.DataLayer.getLabels():[];
   if(window.StartPlanLogic&&window.StartPlanLogic.items(draft).some(function(entry){return !!entry.item.planDependencyId;}))window.StartPlanLogic.validate(draft);
 
   queueTasks.sort(function(a,b){
@@ -982,11 +983,15 @@ function applyProjectStart(projectId,milestones){
       description:item.description||'',
       projectId:projectId,
       assigneeId:item.assigneeId||null,
+      assigneeIds:Array.isArray(item.assigneeIds)?item.assigneeIds.slice():[],
       status:'backlog',
       priority:item.priority||'medium',
       urgency:item.urgency||'normal',
       effortHours:Number(item.effortHours||0)||0,
-      labels:Array.isArray(item.labels)?item.labels.slice():[],
+      labels:(Array.isArray(item.labels)?item.labels:[]).map(function(value){
+        var match=knownLabels.find(function(label){return String(label.id)===String(value)||String(label.name||'').trim().toLowerCase()===String(value).trim().toLowerCase();});
+        return match?match.id:value;
+      }).filter(function(value,index,list){return !!value&&list.indexOf(value)===index;}),
       schedule:item.schedule&&typeof item.schedule==='object'?item.schedule:{mode:'none',deadline:'',fixedAt:'',rangeStart:'',rangeEnd:''},
       sequenceIndex:Number(item.sequenceIndex||0)||0,
       dependsOnPrevious:!!item.dependsOnPrevious,
@@ -996,12 +1001,12 @@ function applyProjectStart(projectId,milestones){
           return { id: (window.DataLayer && typeof window.DataLayer.generateId === 'function') ? window.DataLayer.generateId() : ('subtask_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)), title: subtask.trim(), completed: false, createdAt: new Date().toISOString() };
         }
         if (subtask && typeof subtask === 'object') {
-          return {
+          return Object.assign({},subtask,{
             id: subtask.id || ((window.DataLayer && typeof window.DataLayer.generateId === 'function') ? window.DataLayer.generateId() : ('subtask_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8))),
             title: String(subtask.title || subtask.text || '').trim(),
             completed: !!subtask.completed,
             createdAt: subtask.createdAt || new Date().toISOString()
-          };
+          });
         }
         return null;
       }).filter(function (subtask) { return !!(subtask && subtask.title); }),
