@@ -55,3 +55,12 @@ test('a late AI result cannot import tasks after switching accounts',async()=>{
   await assert.rejects(operation,{name:'AbortError'});
   assert.equal(h.tasks.length,0);
 });
+
+test('draft-only task generation does not import tasks',async()=>{
+  const h=harness();
+  const operation=h.api.runTasks(h.project,[],'','',{}, {draftOnly:true});
+  h.pending[0].resolve({body:{tasks:[{title:'Proposed task'}]}});
+  const result=await operation;
+  assert.equal(result.tasks[0].title,'Proposed task');
+  assert.equal(h.tasks.length,0);
+});
