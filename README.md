@@ -43,6 +43,12 @@ Aufgaben in der Startvorlage unterstützen Priorität, Dringlichkeit, Aufwand, T
 
 Pro Eintrag kann ein Vorgänger in der Startvorlage gewählt werden. Beim Projektstart werden Verknüpfungen zwischen Aufgaben als Aufgabenabhängigkeiten übernommen; Verknüpfungen zu Terminen und Meilensteinen gelten nur innerhalb der Startvorlage. KI-Terminierung schlägt Daten für unterminierte Aufgaben vor, KI-Meilensteine erstellt neue Meilensteinvorschläge. Beide benötigen eine konfigurierte KI und müssen vor der Übernahme geprüft werden.
 
+Zeitstrahl und Kalender zeigen Vorgänger, Mitarbeiter, Aufwand und bekannte Kalenderbelegung. Die Kapazitätsübersicht trennt geschätzten Aufwand von erfasster Aufgabenzeit; gemeinsam zugewiesene Aufgabenzeiten werden nicht einer einzelnen Person zugerechnet. **Parallel planen** erstellt einen prüfbaren Vorschlag für unterminierte Aufgaben und berücksichtigt ausgewählte Mitarbeiter, bestehende Zuweisungen, geschätzten Aufwand, Vorgänger, bekannte Abwesenheiten und Termine. Als Näherung gelten Montag bis Freitag und die gewählte einheitliche Tageskapazität; Aufwände werden gleichmäßig verteilt. Fehlende Aufwände, ungeklärte Teilaufgaben-Zuweisungen oder unbekannte Belegungen können eine automatische Einplanung verhindern. Fähigkeiten, Feiertage und ungeplante Ausfälle sind nicht garantiert abgedeckt und müssen geprüft werden.
+
+Einzelzuständigkeiten mit abhängigen Folgeeinträgen werden als mögliche Ausfall-Engpässe gekennzeichnet. Die Anzeige ersetzt keine Vertretungs- oder Kompetenzplanung.
+
+Für die KI-Terminierung werden freie Kapazitäten mit anonymisierten Mitarbeiterkennungen übertragen, jedoch keine Kalendertitel oder Abwesenheitsgründe. Die Zuordnung kann anhand des Aufgabeninhalts dennoch Rückschlüsse ermöglichen; die Nutzung des konfigurierten KI-Anbieters ist zu beachten.
+
 ## Quickstart
 
 ### Empfohlen: Storage-Server (All-in-One)

@@ -12702,22 +12702,26 @@ function bindListActions(){
           var result=body&&body.draft&&typeof body.draft==='object'?body.draft:{};
           return (Array.isArray(result.milestones)?result.milestones:[]).map(function(item,index){return normalizeMilestoneItem(item,index);});
         });
-      },generateSchedule:function(id,plan){
+      },generateSchedule:function(id,plan,capacityContext){
         var current=window.DataLayer.getProjectById(id);
         if(!current)return Promise.reject(new Error('Projekt nicht gefunden.'));
+        var context=capacityContext||{references:{},members:[],dailyHours:8,from:'',to:''};
         var entries=window.StartPlanLogic.items(plan).map(function(entry){return {
           id:window.StartPlanLogic.key(entry),kind:entry.kind,title:entry.item.title,
           date:window.StartPlanLogic.date(entry),end:entry.kind==='task'&&entry.item.schedule&&entry.item.schedule.rangeEnd||'',
-          predecessor:window.StartPlanLogic.predecessor(entry),effortHours:entry.item.effortHours||0
+          predecessor:window.StartPlanLogic.predecessor(entry),effortHours:entry.item.effortHours||0,
+          assignees:entry.kind==='task'?window.StartPlanLogic.assignees(entry.item).map(function(employeeId){return context.references[employeeId]||'unbekannt';}):[]
         };});
         var prompt='Plane ausschliesslich Aufgaben ohne Datum anhand von Projektkontext, Aufwand und Vorgaengern. '
           +'Nutze das heutige Datum als fruehesten Planungstag. Erfinde keine festen Zusagen; Daten sind Vorschlaege. '
           +'Antworte nur als JSON: {"summaryMarkdown":"Annahmen","task":{},"taskSuggestions":[],"events":[{"title":"task:EXAKTE_ID","date":"YYYY-MM-DD","type":"task"}]}. '
           +'Jeder events.title muss exakt der ID einer unterminierten Aufgabe entsprechen. Keine bestehenden Termine verschieben. '
-          +'Vorgaenger muessen am gleichen oder einem frueheren Tag enden. Heute: '+new Date().toLocaleDateString('sv-SE')+'\nProjekt: '+getProjectTitle(current)+'\nPlan: '+JSON.stringify(entries);
+          +'Vorgaenger muessen vor dem Beginn enden. Bevorzuge parallele unabhaengige Arbeit; respektiere anonymisierte Kapazitaeten, bestehende Zuweisungen und freie Stunden. '
+          +'Plane keine Aufgaben mit unklarer Verfuegbarkeit oder ohne Zuweisung. Gib nur Termine im angegebenen Zeitraum zurueck. '
+          +'\nProjekt: '+getProjectTitle(current)+'\nPlan: '+JSON.stringify(entries)+'\nKapazitaet: '+JSON.stringify({from:context.from,to:context.to,dailyHours:context.dailyHours,members:context.members});
         return postJsonWithFallback('/api/ai/meeting-task-draft',{projectId:id,projectTitle:getProjectTitle(current),draftInput:'Terminvorschlaege fuer unterminierte Aufgaben',promptConfig:{prompt:prompt,temperature:0.2},options:{scheduleMode:'auto'}}).then(function(body){
           var result=body&&body.draft||{};
-          return (Array.isArray(result.events)?result.events:[]).map(function(item){return {id:String(item.title||''),date:String(item.date||'')};});
+          return (Array.isArray(result.events)?result.events:[]).map(function(item){return {id:String(item.title||''),date:String(item.date||'')};}).filter(function(item){return (!context.from||item.date>=context.from)&&(!context.to||item.date<=context.to);});
         });
       }});
       return;

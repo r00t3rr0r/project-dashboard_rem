@@ -40,14 +40,14 @@ function open(projectId,options){
   draft.milestoneDraft=draft.milestoneDraft||{status:'idle',items:[],summaryMarkdown:'',generatedAt:''};
   draft.milestoneDraft.items=Array.isArray(draft.milestoneDraft.items)?draft.milestoneDraft.items:[];
   logic.items(draft).forEach(function(entry){if(!entry.item.id)entry.item.id=makeId();});
-  var selected='',view='timeline',month=today().slice(0,7)+'-01',pending=null,dirty=false,calendar=null,externalDraggable=null,busy=false;
+  var selected='',view='timeline',month=today().slice(0,7)+'-01',employeeFilter='',dailyHours=8,monthReport=null,dependencyRiskCache=[],pending=null,dirty=false,calendar=null,externalDraggable=null,busy=false;
   var dialog=document.createElement('dialog');
   dialog.className='start-plan-dialog';
   dialog.setAttribute('aria-label','Startvorlage planen');
   dialog.innerHTML='<div class="start-plan-shell">'
     +'<header class="start-plan-header"><div><span class="start-plan-kicker">PROJEKTPLANUNG</span><h2>'+escapeHtml(project.title||project.name||'Projekt')+'</h2><p>Startvorlage <span aria-hidden="true"> / </span> Planung</p></div><button type="button" class="start-plan-icon" data-action="close" title="Schließen" aria-label="Schließen"><span class="material-symbols-rounded">close</span></button></header>'
-    +'<div class="start-plan-toolbar"><div class="start-plan-view-switch" role="group" aria-label="Ansicht"><button type="button" data-action="timeline" aria-pressed="true"><span class="material-symbols-rounded">view_timeline</span> Zeitstrahl</button><button type="button" data-action="calendar" aria-pressed="false"><span class="material-symbols-rounded">calendar_month</span> Kalender</button></div><div class="start-plan-toolbar-actions"><button type="button" class="btn btn-secondary" data-action="new-task">+ Aufgabe</button><button type="button" class="btn btn-secondary" data-action="new-event">+ Termin</button><button type="button" class="btn btn-secondary" data-action="new-milestone">+ Meilenstein</button><button type="button" class="btn btn-secondary" data-action="ai-schedule"><span class="material-symbols-rounded">auto_awesome</span> KI-Terminierung</button><button type="button" class="btn btn-primary" data-action="ai"><span class="material-symbols-rounded">auto_awesome</span> KI-Meilensteine</button></div></div>'
-    +'<div class="start-plan-stats" aria-live="polite"></div><div class="start-plan-notice" role="status" aria-live="polite"></div>'
+    +'<div class="start-plan-toolbar"><div class="start-plan-view-switch" role="group" aria-label="Ansicht"><button type="button" data-action="timeline" aria-pressed="true"><span class="material-symbols-rounded">view_timeline</span> Zeitstrahl</button><button type="button" data-action="calendar" aria-pressed="false"><span class="material-symbols-rounded">calendar_month</span> Kalender</button></div><label class="start-plan-filter"><span>Mitarbeiter</span><select data-plan-employee-filter></select></label><div class="start-plan-toolbar-actions"><button type="button" class="btn btn-secondary" data-action="new-task">+ Aufgabe</button><button type="button" class="btn btn-secondary" data-action="new-event">+ Termin</button><button type="button" class="btn btn-secondary" data-action="new-milestone">+ Meilenstein</button><button type="button" class="btn btn-primary" data-action="parallel"><span class="material-symbols-rounded">groups</span> Parallel planen</button><button type="button" class="btn btn-secondary" data-action="ai-schedule"><span class="material-symbols-rounded">auto_awesome</span> KI-Terminierung</button><button type="button" class="btn btn-secondary" data-action="ai"><span class="material-symbols-rounded">auto_awesome</span> KI-Meilensteine</button></div></div>'
+    +'<div class="start-plan-stats" aria-live="polite"></div><div class="start-plan-notice" role="status" aria-live="polite"></div><div class="start-plan-legend" aria-label="Kalenderlegende"></div><div class="start-plan-capacity" aria-live="polite"></div>'
     +'<div class="start-plan-body"><section class="start-plan-main"><div class="start-plan-period"><div><h3 class="start-plan-view-title">Zeitstrahl</h3><span class="start-plan-month"></span></div><div class="start-plan-period-actions"><button type="button" class="start-plan-icon" data-action="previous" aria-label="Vorheriger Monat" title="Vorheriger Monat"><span class="material-symbols-rounded">chevron_left</span></button><button type="button" class="btn btn-secondary" data-action="today">Heute</button><button type="button" class="start-plan-icon" data-action="next" aria-label="Nächster Monat" title="Nächster Monat"><span class="material-symbols-rounded">chevron_right</span></button></div></div><div class="start-plan-visual"></div><div class="start-plan-unscheduled"></div></section><aside class="start-plan-inspector" aria-label="Eintrag bearbeiten"></aside></div>'
     +'<div class="start-plan-preview" hidden></div></div>';
   document.body.appendChild(dialog);
@@ -59,6 +59,55 @@ function open(projectId,options){
 
   function message(text,isError){notice.textContent=text||'';notice.classList.toggle('is-error',!!isError);}
   function find(id,source){return logic.items(source||draft).find(function(entry){return logic.key(entry)===id;});}
+  function employees(){return window.DataLayer.getEmployees?window.DataLayer.getEmployees()||[]:[];}
+  function events(){return window.DataLayer.getCalendarEvents?window.DataLayer.getCalendarEvents()||[]:[];}
+  function activeTasks(){return window.DataLayer.getTasks?window.DataLayer.getTasks()||[]:[];}
+  function employeeName(id){var employee=employees().find(function(item){return String(item.id)===String(id);});return employee&&(employee.name||employee.displayName)||('Mitarbeiter '+id);}
+  function itemPeople(entry){
+    if(entry.kind!=='task')return Array.isArray(entry.item.attendeeIds)?entry.item.attendeeIds.map(String):[];
+    return logic.assignees(entry.item).concat((Array.isArray(entry.item.subtasks)?entry.item.subtasks:[]).map(function(subtask){return subtask&&subtask.assigneeId?String(subtask.assigneeId):'';})).filter(function(id,index,list){return id&&list.indexOf(id)===index;});
+  }
+  function visible(entry){return !employeeFilter||entry.kind==='milestone'||(employeeFilter==='__unassigned__'?!itemPeople(entry).length:itemPeople(entry).indexOf(employeeFilter)!==-1);}
+  function eventMeta(entry){
+    var type=entry.kind==='task'?'task':entry.kind==='milestone'?'release':entry.item.type||'meeting';
+    return window.CalendarModule&&window.CalendarModule.getTimelineEventMeta?window.CalendarModule.getTimelineEventMeta({type:type}):({task:{label:'Aufgabe',color:'var(--accent-yellow)'},release:{label:'Meilenstein',color:'var(--accent-green)'},deadline:{label:'Deadline',color:'var(--accent-red)'},meeting:{label:'Meeting',color:'var(--accent-blue)'}}[type]||{label:'Termin',color:'var(--text-muted)'});
+  }
+  function itemDetails(entry,risks){
+    var parts=[],people=itemPeople(entry),primary=entry.kind==='task'?logic.assignees(entry.item):people,parent=find(logic.predecessor(entry));
+    if(primary.length)parts.push(primary.map(employeeName).join(', '));
+    var subtaskPeople=people.filter(function(id){return primary.indexOf(id)===-1;});
+    if(subtaskPeople.length)parts.push('Teilaufgaben: '+subtaskPeople.map(employeeName).join(', '));
+    if(entry.kind==='task'&&Number(entry.item.effortHours)>0)parts.push(Number(entry.item.effortHours)+' h');
+    if(parent)parts.push('nach '+(parent.item.title||labels[parent.kind]));
+    var risk=(risks||dependencyRiskCache).find(function(item){return item.id===logic.key(entry);});
+    if(risk)parts.push('Einzelzuständigkeit · '+risk.successors+' Folgeeinträge');
+    return parts.join(' · ');
+  }
+  function calendarContext(){
+    var team=(Array.isArray(project.participantEmployeeIds)?project.participantEmployeeIds:[]).map(String);
+    logic.items(draft).forEach(function(entry){itemPeople(entry).forEach(function(id){if(team.indexOf(id)===-1)team.push(id);});});
+    if(employeeFilter==='__unassigned__')return [];
+    if(employeeFilter)team=[employeeFilter];
+    return events().map(function(event,index){
+      if(!event||event.source==='task')return null;
+      var absent=event.type==='sick'||event.type==='holiday'&&event.employeeStatus===true;
+      var people=(Array.isArray(event.attendeeIds)?event.attendeeIds:Array.isArray(event.attendees)?event.attendees:[]).concat(event.attendeeId||[]).map(String).filter(function(id,pos,list){return id&&team.indexOf(id)!==-1&&list.indexOf(id)===pos&&(absent||!(event.responses&&event.responses[id]&&event.responses[id].status==='declined'));});
+      var start=String(event.date||event.startDate||'').slice(0,10),last=String(event.endDate||start).slice(0,10);
+      if(!people.length||!/^\d{4}-\d{2}-\d{2}$/.test(start)||!/^\d{4}-\d{2}-\d{2}$/.test(last)||last<start)return null;
+      var meta=eventMeta({kind:'event',item:event}),timed=!absent&&/^\d{2}:\d{2}$/.test(event.startTime||'')&&/^\d{2}:\d{2}$/.test(event.endTime||'')&&(last>start||event.endTime>event.startTime);
+      var title=absent?'Abwesend: ':event.type==='home-office'?'Homeoffice: ':'Belegt: ';
+      return {id:'context:'+String(event.id||index),title:title+people.map(employeeName).join(', '),start:timed?start+'T'+event.startTime:start,end:timed?last+'T'+event.endTime:logic.addDays(last,1),allDay:!timed,editable:false,classNames:['is-context'],extendedProps:{color:meta.color,label:meta.label,context:true}};
+    }).filter(Boolean);
+  }
+  function riskOnDay(entry,value){
+    if(entry.kind!=='task'||!monthReport)return '';
+    return itemPeople(entry).map(function(id){
+      var resource=monthReport.resources[id],day=resource&&resource.days[value];if(!day)return '';
+      if(day.absent)return 'Abwesenheit';
+      if(day.unknownEvents||resource.unknownUnscheduled)return 'Belegung ohne bekannten Aufwand';
+      return day.taskHours+day.meetingHours>dailyHours+1e-8?'Kapazität überschritten':'';
+    }).filter(Boolean).join(' · ');
+  }
   function persist(next){
     var fresh=window.DataLayer.getProjectById(projectId);
     if(!fresh)throw new Error('Das Projekt ist nicht mehr vorhanden.');
@@ -77,7 +126,52 @@ function open(projectId,options){
   }
   function monthStep(delta){var date=new Date(month+'T12:00:00');date.setMonth(date.getMonth()+delta);month=date.getFullYear()+'-'+String(date.getMonth()+1).padStart(2,'0')+'-01';}
   function monthLabel(){return new Date(month+'T12:00:00').toLocaleDateString('de-DE',{month:'long',year:'numeric'});}
-  function itemButton(entry,span){return '<button type="button" class="start-plan-item is-'+entry.kind+'" data-select="'+escapeHtml(logic.key(entry))+'"'+(view==='timeline'?' draggable="true"':'')+(span?' style="--plan-span:'+span+'"':'')+' title="'+escapeHtml(entry.item.title||'Ohne Titel')+'"><span>'+escapeHtml(entry.item.title||'Ohne Titel')+'</span></button>';}
+  function itemButton(entry,span){var meta=eventMeta(entry);return '<button type="button" class="start-plan-item is-'+entry.kind+'" data-select="'+escapeHtml(logic.key(entry))+'" data-bar-key="'+escapeHtml(logic.key(entry))+'"'+(view==='timeline'?' draggable="true"':'')+' style="--plan-color:'+escapeHtml(meta.color)+';'+(span?'--plan-span:'+span+';':'')+'" title="'+escapeHtml((entry.item.title||'Ohne Titel')+(itemDetails(entry)?' · '+itemDetails(entry):''))+'"><span>'+escapeHtml(entry.item.title||'Ohne Titel')+'</span></button>';}
+  function renderContext(){
+    var choices=employees(),filter=dialog.querySelector('[data-plan-employee-filter]');
+    var unknown=employeeFilter&&employeeFilter!=='__unassigned__'&&!choices.some(function(employee){return String(employee.id)===employeeFilter;});
+    filter.innerHTML='<option value="">Alle Mitarbeiter</option><option value="__unassigned__">Nicht zugewiesen</option>'+(unknown?'<option value="'+escapeHtml(employeeFilter)+'">'+escapeHtml(employeeName(employeeFilter))+'</option>':'')+choices.map(function(employee){return '<option value="'+escapeHtml(employee.id)+'">'+escapeHtml(employee.name||employee.displayName||employee.id)+'</option>';}).join('');
+    filter.value=employeeFilter;
+    var types=[{kind:'task',item:{}},{kind:'event',item:{type:'meeting'}},{kind:'event',item:{type:'deadline'}},{kind:'milestone',item:{}}];
+    logic.items(draft).filter(function(entry){return entry.kind==='event';}).forEach(function(entry){
+      var label=eventMeta(entry).label;if(!types.some(function(existing){return eventMeta(existing).label===label;}))types.push(entry);
+    });
+    var legend=types.map(function(entry){var meta=eventMeta(entry);return {label:entry.kind==='milestone'?'Meilenstein':meta.label,color:meta.color};});
+    calendarContext().forEach(function(event){var meta=event.extendedProps;if(!legend.some(function(item){return item.label===meta.label;}))legend.push({label:meta.label,color:meta.color});});
+    dialog.querySelector('.start-plan-legend').innerHTML=legend.map(function(meta){return '<span><i style="--plan-color:'+escapeHtml(meta.color)+'"></i>'+escapeHtml(meta.label)+'</span>';}).join('');
+    var end=new Date(Number(month.slice(0,4)),Number(month.slice(5,7)),0).getDate(),last=month.slice(0,8)+String(end).padStart(2,'0');
+    var report=logic.resourceInsights(draft,events(),activeTasks(),month,last,dailyHours);monthReport=report;
+    var recorded=logic.recordedTime(activeTasks(),month,last,employeeFilter);
+    var dependencyRisks=dependencyRiskCache.filter(function(risk){return !employeeFilter||employeeFilter===risk.assigneeId;});
+    var rows=Object.keys(report.resources).filter(function(id){return !employeeFilter||employeeFilter===id;}).sort(function(a,b){return employeeName(a).localeCompare(employeeName(b),'de');}).map(function(id){
+      var resource=report.resources[id],days=Object.keys(resource.days).map(function(value){return resource.days[value];});
+      var estimated=days.reduce(function(sum,day){return sum+day.taskHours;},0),meetings=days.reduce(function(sum,day){return sum+day.meetingHours;},0);
+      var conflicts=days.filter(function(day){return day.absent&&day.taskHours>0||day.taskHours+day.meetingHours>dailyHours+1e-8||day.unknownEvents&&day.taskHours>0;}).length;
+      var absent=days.filter(function(day){return day.absent;}).length;
+      return '<div class="start-plan-capacity-row'+(conflicts||resource.unknownUnscheduled?' has-conflict':'')+'"><strong>'+escapeHtml(employeeName(id))+'</strong><span>'+escapeHtml(String(Math.round(estimated*10)/10))+' h Aufgaben'+(meetings?' · '+escapeHtml(String(Math.round(meetings*10)/10))+' h Termine':'')+'</span>'+(absent?'<span>'+absent+' Tage abwesend</span>':'')+(resource.unknownUnscheduled?'<span class="start-plan-risk">Laufende Aufgabe ohne Zeitraum</span>':'')+(conflicts?'<span class="start-plan-risk">'+conflicts+' Konflikttage</span>':'')+'</div>';
+    });
+    var recordedScope=employeeFilter==='__unassigned__'?' (aktuell nicht zugewiesene Aufgaben)':employeeFilter?' (nur aktuell eindeutig zugewiesene Aufgaben'+(recorded.ambiguous?', '+recorded.ambiguous+' mehrfach zugewiesene Aufgaben nicht enthalten':'')+')':' (projektübergreifend, nicht personenbezogen)';
+    var riskRows=dependencyRisks.map(function(risk){var entry=find(risk.id);return '<li>'+escapeHtml(entry&&entry.item.title||risk.id)+': '+escapeHtml(employeeName(risk.assigneeId))+' allein zuständig · '+risk.successors+' Folgeeinträge</li>';}).join('');
+    dialog.querySelector('.start-plan-capacity').innerHTML='<details><summary>Kapazität <span>'+dailyHours+' h/Tag · Mo–Fr · '+rows.length+' Mitarbeiter'+(report.unassigned.length?' · '+report.unassigned.length+' ohne Zuweisung':'')+(report.unestimated.length?' · '+report.unestimated.length+' ohne Aufwand':'')+(dependencyRisks.length?' · '+dependencyRisks.length+' mögliche Engpässe':'')+'</span></summary><div class="start-plan-capacity-list">'+(rows.join('')||'<p>Keine belegten Mitarbeiter im gewählten Monat.</p>')+'</div>'+(riskRows?'<div class="start-plan-dependency-risks"><strong>Mögliche Ausfall-Engpässe</strong><ul>'+riskRows+'</ul></div>':'')+'<p>Erfasste Aufgabenzeit im Monat: '+(Math.round(recorded.minutes/6)/10)+' h'+recordedScope+'. Geschätzter Aufgabenaufwand wird gleichmäßig auf Arbeitstage und zugewiesene Mitarbeiter verteilt; zusätzlich zugewiesene Teilaufgaben sind nicht genau beziffert. Nicht erfasste Arbeitszeiten und Abwesenheiten sind nicht berücksichtigt.</p></details>';
+  }
+  function drawDependencies(){
+    var grid=visual.querySelector('.start-plan-timeline-grid');if(!grid)return;
+    var bounds=grid.getBoundingClientRect(),bars={};
+    grid.querySelectorAll('[data-bar-key]').forEach(function(bar){bars[bar.dataset.barKey]=bar;});
+    var svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('class','start-plan-dependencies');svg.setAttribute('aria-hidden','true');svg.setAttribute('width',String(grid.scrollWidth));svg.setAttribute('height',String(grid.scrollHeight));
+    Object.keys(bars).forEach(function(id){
+      var entry=find(id),parent=entry&&bars[logic.predecessor(entry)];if(!parent)return;
+      var from=parent.getBoundingClientRect(),to=bars[id].getBoundingClientRect();
+      var startX=from.right-bounds.left,startY=from.top+from.height/2-bounds.top,endX=to.left-bounds.left,endY=to.top+to.height/2-bounds.top;
+      var path=document.createElementNS('http://www.w3.org/2000/svg','path');
+      path.setAttribute('d','M '+startX+' '+startY+' H '+(startX+8)+' V '+endY+' H '+endX);
+      svg.appendChild(path);
+      var arrow=document.createElementNS('http://www.w3.org/2000/svg','path');
+      arrow.setAttribute('d','M '+(endX-5)+' '+(endY-4)+' L '+endX+' '+endY+' L '+(endX-5)+' '+(endY+4));svg.appendChild(arrow);
+    });
+    grid.appendChild(svg);
+  }
   function renderStats(){
     var entries=logic.items(draft),undated=entries.filter(function(entry){return !logic.date(entry);}).length;
     dialog.querySelector('.start-plan-stats').innerHTML='<span><strong>'+draft.queuedTasks.length+'</strong> Aufgaben</span><span><strong>'+draft.queuedEvents.length+'</strong> Termine</span><span><strong>'+draft.milestoneDraft.items.length+'</strong> Meilensteine</span><span><strong>'+undated+'</strong> ohne Datum</span>';
@@ -87,20 +181,24 @@ function open(projectId,options){
     var year=Number(month.slice(0,4)),monthIndex=Number(month.slice(5,7))-1;
     var count=new Date(year,monthIndex+1,0).getDate(),days=[];
     for(var day=1;day<=count;day++)days.push(month.slice(0,8)+String(day).padStart(2,'0'));
-    var entries=logic.items(draft).filter(function(entry){return !!logic.date(entry);});
+    var monthEnd=month.slice(0,8)+String(count).padStart(2,'0');
+    var entries=logic.items(draft).filter(function(entry){var first=logic.date(entry),end=entry.kind==='task'&&entry.item.schedule&&entry.item.schedule.rangeEnd||first;return !!first&&first<=monthEnd&&end>=month&&visible(entry);});
     var html='<div class="start-plan-timeline"><div class="start-plan-timeline-grid" style="--plan-days:'+count+'"><div class="start-plan-timeline-label start-plan-timeline-head">Eintrag</div>';
     days.forEach(function(value){html+='<div class="start-plan-day-head'+(value===today()?' is-today':'')+'">'+Number(value.slice(-2))+'<small>'+new Date(value+'T12:00:00').toLocaleDateString('de-DE',{weekday:'short'})+'</small></div>';});
     if(!entries.length)html+='<div class="start-plan-empty-row">Noch keine terminierten Einträge.</div>';
     entries.forEach(function(entry){
       var first=logic.date(entry),end=entry.kind==='task'&&entry.item.schedule&&entry.item.schedule.rangeEnd||first;
       var visibleDays=days.filter(function(value){return value>=first&&value<=end;});
-      html+='<div class="start-plan-timeline-label"><span class="start-plan-kind is-'+entry.kind+'">'+escapeHtml(labels[entry.kind])+'</span><button type="button" data-select="'+escapeHtml(logic.key(entry))+'">'+escapeHtml(entry.item.title||'Ohne Titel')+'</button></div>';
+      var meta=eventMeta(entry);
+      html+='<div class="start-plan-timeline-label"><span class="start-plan-kind is-'+entry.kind+'" style="--plan-color:'+escapeHtml(meta.color)+'">'+escapeHtml(entry.kind==='milestone'?'Meilenstein':meta.label)+'</span><button type="button" data-select="'+escapeHtml(logic.key(entry))+'">'+escapeHtml(entry.item.title||'Ohne Titel')+'</button>'+(itemDetails(entry)?'<small title="'+escapeHtml(itemDetails(entry))+'">'+escapeHtml(itemDetails(entry))+'</small>':'')+'</div>';
       days.forEach(function(value){
         var inside=value>=first&&value<=end;
-        html+='<div class="start-plan-day-cell'+(value===today()?' is-today':'')+'" data-drop-date="'+value+'">'+(inside&&value===visibleDays[0]?itemButton(entry,visibleDays.length):'')+'</div>';
+        var risk=inside?riskOnDay(entry,value):'';
+        html+='<div class="start-plan-day-cell'+(value===today()?' is-today':'')+(risk?' has-risk':'')+'" data-drop-date="'+value+'"'+(risk?' title="'+escapeHtml(risk)+'"':'')+'>'+(inside&&value===visibleDays[0]?itemButton(entry,visibleDays.length):'')+'</div>';
       });
     });
     visual.innerHTML=html+'</div></div>';
+    drawDependencies();
   }
   function renderCalendar(){
     if(calendar){calendar.destroy();calendar=null;}
@@ -108,18 +206,19 @@ function open(projectId,options){
     if(!window.FullCalendar){visual.innerHTML='<p class="start-plan-empty-row">Kalender konnte nicht geladen werden. Der Zeitstrahl bleibt verfügbar.</p>';return;}
     calendar=new window.FullCalendar.Calendar(visual.querySelector('.start-plan-calendar'),{
       initialView:'dayGridMonth',initialDate:month,locale:'de',firstDay:1,headerToolbar:false,height:'auto',editable:true,droppable:true,eventDurationEditable:false,dayMaxEvents:true,
-      events:logic.items(draft).filter(function(entry){return !!logic.date(entry);}).map(function(entry){
+      events:logic.items(draft).filter(function(entry){return !!logic.date(entry)&&visible(entry);}).map(function(entry){
         var end=entry.kind==='task'&&entry.item.schedule&&entry.item.schedule.rangeEnd;
-        return {id:logic.key(entry),title:entry.item.title||'Ohne Titel',start:logic.date(entry),end:end?logic.addDays(end,1):undefined,allDay:true,classNames:['is-'+entry.kind]};
-      }),
-      eventClick:function(info){info.jsEvent.preventDefault();select(info.event.id);},
+        return {id:logic.key(entry),title:(entry.item.title||'Ohne Titel')+(itemDetails(entry)?' · '+itemDetails(entry):''),start:logic.date(entry),end:end?logic.addDays(end,1):undefined,allDay:true,classNames:['is-'+entry.kind],extendedProps:{color:eventMeta(entry).color,details:itemDetails(entry)}};
+      }).concat(calendarContext()),
+      eventDidMount:function(info){info.el.style.setProperty('--plan-color',info.event.extendedProps.color);if(info.event.extendedProps.details)info.el.title=info.event.title;},
+      eventClick:function(info){info.jsEvent.preventDefault();if(!info.event.extendedProps.context)select(info.event.id);},
       eventReceive:function(info){var key=info.event.id,date=info.event.startStr.slice(0,10);info.event.remove();proposeMove(key,date);},
       eventDrop:function(info){var key=info.event.id,date=info.event.startStr.slice(0,10);info.revert();proposeMove(key,date);}
     });
     calendar.render();
   }
   function renderUnscheduled(){
-    var entries=logic.items(draft).filter(function(entry){return !logic.date(entry);});
+    var entries=logic.items(draft).filter(function(entry){return !logic.date(entry)&&visible(entry);});
     dialog.querySelector('.start-plan-unscheduled').innerHTML='<h4>Ohne Termin <span>'+entries.length+'</span></h4>'+(entries.length?'<div class="start-plan-unscheduled-list">'+entries.map(itemButton).join('')+'</div>':'<p>Alle Einträge sind terminiert.</p>');
     if(externalDraggable){externalDraggable.destroy();externalDraggable=null;}
     var list=dialog.querySelector('.start-plan-unscheduled-list');
@@ -157,7 +256,9 @@ function open(projectId,options){
       +'<label>Vorgänger<select name="dependency">'+optionsHtml+'</select></label><div class="start-plan-form-actions"><button type="button" class="btn btn-secondary" data-action="discard">Verwerfen</button><button type="submit" class="btn btn-primary">Änderungen speichern</button></div></form>';
   }
   function render(){
+    dependencyRiskCache=logic.dependencyRisks(draft);
     renderStats();
+    renderContext();
     dialog.querySelector('.start-plan-month').textContent=monthLabel();
     dialog.querySelector('.start-plan-view-title').textContent=view==='timeline'?'Zeitstrahl':'Kalender';
     dialog.querySelector('[data-action="timeline"]').setAttribute('aria-pressed',String(view==='timeline'));
@@ -171,9 +272,23 @@ function open(projectId,options){
   }
   function showMovePreview(result,isSuggestion){
       pending=result;
-      var changed=result.affected.map(function(key){var before=find(key),after=find(key,result.draft);return '<li><span>'+escapeHtml(labels[before.kind]+': '+(before.item.title||'Ohne Titel'))+'</span><strong>'+escapeHtml(formatDate(logic.date(before)))+' → '+escapeHtml(formatDate(logic.date(after)))+'</strong></li>';}).join('');
-      preview.innerHTML='<div class="start-plan-preview-box"><div class="start-plan-preview-head"><div><span class="start-plan-kicker">'+(isSuggestion?'KI-VORSCHLAG':'ÄNDERUNG PRÜFEN')+'</span><h3>'+(isSuggestion?'Terminvorschläge prüfen':'Planung verschieben')+'</h3></div><button type="button" class="start-plan-icon" data-action="cancel-move" aria-label="Abbrechen"><span class="material-symbols-rounded">close</span></button></div><ul>'+changed+'</ul>'+(result.undated&&result.undated.length?'<p>'+result.undated.length+' abhängige Einträge haben kein Datum und bleiben unterminiert.</p>':'')+(isSuggestion?'<p>Die vorgeschlagenen Daten sind keine bestätigten Zusagen.</p>':'')+'<div class="start-plan-preview-actions"><button type="button" class="btn btn-secondary" data-action="cancel-move">Abbrechen</button><button type="button" class="btn btn-primary" data-action="confirm-move">'+(isSuggestion?'Termine übernehmen':'Verschiebung übernehmen')+'</button></div></div>';
+      var isParallel=isSuggestion==='parallel';
+      var assignmentOnly=!isSuggestion&&result.affected.every(function(id){return logic.date(find(id))===logic.date(find(id,result.draft));});
+      var proposedRisks=logic.dependencyRisks(result.draft);
+      var changed=result.affected.map(function(key){var before=find(key),after=find(key,result.draft),end=after.item.schedule&&after.item.schedule.rangeEnd,details=itemDetails(after,proposedRisks);return '<li><span>'+escapeHtml(labels[before.kind]+': '+(before.item.title||'Ohne Titel'))+(details?'<small>'+escapeHtml(details)+'</small>':'')+'</span><strong>'+escapeHtml(formatDate(logic.date(before)))+' → '+escapeHtml(formatDate(logic.date(after)))+(end&&end!==logic.date(after)?' – '+escapeHtml(formatDate(end)):'')+'</strong></li>';}).join('');
+      var warnings=logic.conflictsFor(result.draft,events(),activeTasks(),result.affected,dailyHours);
+      proposedRisks.filter(function(risk){return result.affected.indexOf(risk.id)!==-1;}).forEach(function(risk){var entry=find(risk.id,result.draft);warnings.push((entry&&entry.item.title||risk.id)+': Einzelzuständigkeit mit '+risk.successors+' abhängigen Folgeeinträgen.');});
+      var skipped=(result.skipped||[]).map(function(item){var entry=find(item.id);return '<li><span>'+escapeHtml(entry&&entry.item.title||item.id)+'</span><strong>'+escapeHtml(item.reason)+'</strong></li>';}).join('');
+      preview.innerHTML='<div class="start-plan-preview-box"><div class="start-plan-preview-head"><div><span class="start-plan-kicker">'+(isParallel?'PARALLELPLANUNG':isSuggestion?'KI-VORSCHLAG':'ÄNDERUNG PRÜFEN')+'</span><h3>'+(isSuggestion?'Terminvorschläge prüfen':assignmentOnly?'Aufgabe prüfen':'Planung verschieben')+'</h3></div><button type="button" class="start-plan-icon" data-action="cancel-move" aria-label="Abbrechen"><span class="material-symbols-rounded">close</span></button></div><ul>'+changed+'</ul>'+(skipped?'<h4>Nicht eingeplant</h4><ul>'+skipped+'</ul>':'')+(result.undated&&result.undated.length?'<p>'+result.undated.length+' abhängige Einträge haben kein Datum und bleiben unterminiert.</p>':'')+(warnings.length?'<div class="start-plan-warnings"><strong>Kapazitätsrisiken</strong><ul>'+warnings.map(function(warning){return '<li>'+escapeHtml(warning)+'</li>';}).join('')+'</ul></div>':'')+(isSuggestion?'<p>Die vorgeschlagenen Daten sind keine bestätigten Zusagen. Fähigkeiten, ungeplante Ausfälle und nicht erfasste Termine müssen geprüft werden.</p>':'')+'<div class="start-plan-preview-actions"><button type="button" class="btn btn-secondary" data-action="cancel-move">Abbrechen</button><button type="button" class="btn btn-primary" data-action="confirm-move">'+(isSuggestion?'Termine übernehmen':assignmentOnly?'Änderung übernehmen':'Verschiebung übernehmen')+'</button></div></div>';
       preview.hidden=false;
+  }
+  function openParallel(){
+    if(busy||dirty){message('Bitte zuerst die laufende Bearbeitung abschließen.',true);return;}
+    var team=Array.isArray(project.participantEmployeeIds)?project.participantEmployeeIds.map(String):[];
+    logic.items(draft).forEach(function(entry){if(entry.kind==='task')logic.assignees(entry.item).forEach(function(id){if(team.indexOf(id)===-1)team.push(id);});});
+    var choices=employees().map(function(employee){var unavailable=/^(urlaub|krank|abwesend)$/i.test(String(employee.availability||'').trim());return '<label class="start-plan-check"><input type="checkbox" name="parallel-employee" value="'+escapeHtml(employee.id)+'"'+(!unavailable&&team.indexOf(String(employee.id))!==-1?' checked':'')+(unavailable?' disabled':'')+'> '+escapeHtml(employee.name||employee.displayName||employee.id)+(unavailable?' (Status: '+escapeHtml(employee.availability)+')':'')+'</label>';}).join('');
+    preview.innerHTML='<div class="start-plan-preview-box"><div class="start-plan-preview-head"><div><span class="start-plan-kicker">RESSOURCENPLANUNG</span><h3>Parallel planen</h3></div><button type="button" class="start-plan-icon" data-action="cancel-move" aria-label="Abbrechen"><span class="material-symbols-rounded">close</span></button></div><div class="start-plan-parallel-form"><div class="start-plan-form-row"><label>Planungsbeginn<input type="date" name="parallel-start" value="'+today()+'"></label><label>Kapazität je Person (h/Tag)<input type="number" name="parallel-hours" min="0.5" max="24" step="0.5" value="'+dailyHours+'"></label></div><fieldset><legend>Mitarbeiter für den Vorschlag</legend><div class="start-plan-choices">'+(choices||'<span>Keine Mitarbeiter vorhanden.</span>')+'</div></fieldset><p>Mo–Fr; bekannte Abwesenheiten und Termine werden berücksichtigt. Aufgaben ohne Aufwand bleiben offen. Bestehende Zuweisungen bleiben erhalten.</p><p class="start-plan-parallel-error" role="alert" hidden></p><div class="start-plan-preview-actions"><button type="button" class="btn btn-secondary" data-action="cancel-move">Abbrechen</button><button type="button" class="btn btn-primary" data-action="build-parallel">Vorschlag erstellen</button></div></div></div>';
+    preview.hidden=false;
   }
   function proposeMove(id,date){
     if(dirty){message('Bitte zuerst die Änderungen im Detailbereich speichern oder verwerfen.',true);return;}
@@ -212,7 +327,9 @@ function open(projectId,options){
       if(entry.kind==='task'){
         target.chainWithPrevious=false;target.dependsOnPrevious=false;
         target.effortHours=Number(data.get('effort')||0);target.priority=String(data.get('priority')||'medium');target.urgency=String(data.get('urgency')||'normal');
-        target.assigneeIds=data.getAll('assignees').map(String);target.assigneeId=target.assigneeIds[0]||'';target.labels=data.getAll('labels').map(String);
+        var checkedAssignees=data.getAll('assignees').map(String),previousAssignees=logic.assignees(entry.item);
+        target.assigneeIds=previousAssignees.filter(function(id){return checkedAssignees.indexOf(id)!==-1;}).concat(checkedAssignees.filter(function(id){return previousAssignees.indexOf(id)===-1;}));
+        target.assigneeId=target.assigneeIds[0]||'';target.labels=data.getAll('labels').map(String);
         target.subtasks=Array.prototype.map.call(form.querySelectorAll('[data-plan-subtask]'),function(row){
           var index=row.dataset.sourceIndex,source=index!==''&&Array.isArray(entry.item.subtasks)?entry.item.subtasks[Number(index)]:null;
           var subtask=source&&typeof source==='object'?clone(source):{};
@@ -239,7 +356,9 @@ function open(projectId,options){
       }else{target.date=date;target.startTime=String(data.get('time')||'');target.endTime=String(data.get('endTime')||'');if(entry.kind==='event')target.type=String(data.get('type')||'meeting');if(target.startDate)target.startDate=date;}
       if(entry.kind==='milestone')result.draft.milestoneDraft.status='ready';
       logic.validate(result.draft);
-      if(result.affected.length>1){showMovePreview(result);return;}
+      var capacityChanged=entry.kind==='task'&&(date!==logic.date(entry)||Number(target.effortHours||0)!==Number(entry.item.effortHours||0)||JSON.stringify(itemPeople({kind:'task',item:target}))!==JSON.stringify(itemPeople(entry)));
+      var affected=result.affected.length?result.affected:capacityChanged?[selected]:[];
+      if(result.affected.length>1||affected.length&&logic.conflictsFor(result.draft,events(),activeTasks(),affected,dailyHours).length){result.affected=affected;showMovePreview(result);return;}
       persist(result.draft);render();message('Änderungen gespeichert.'+(result.undated.length?' '+result.undated.length+' abhängige Einträge bleiben ohne Datum.':''));
     }catch(error){message(error.message,true);}
   }
@@ -256,6 +375,7 @@ function open(projectId,options){
   dialog.addEventListener('cancel',function(event){event.preventDefault();close();});
   dialog.addEventListener('input',function(event){if(event.target.closest('.start-plan-form'))dirty=true;});
   dialog.addEventListener('change',function(event){
+    if(event.target.matches('[data-plan-employee-filter]')){employeeFilter=event.target.value;render();return;}
     var form=event.target.closest('.start-plan-form');if(!form)return;
     dirty=true;
     var mode=form.querySelector('[name="scheduleMode"]');if(!mode)return;
@@ -279,8 +399,8 @@ function open(projectId,options){
     if(action==='close')close();
     else if(action==='add-subtask'){
       var list=inspector.querySelector('.start-plan-subtask-list');
-      var employees=window.DataLayer.getEmployees?window.DataLayer.getEmployees():[];
-      list.insertAdjacentHTML('beforeend',subtaskRow({},'',employees));dirty=true;
+      var employeeList=window.DataLayer.getEmployees?window.DataLayer.getEmployees():[];
+      list.insertAdjacentHTML('beforeend',subtaskRow({},'',employeeList));dirty=true;
       list.lastElementChild.querySelector('[data-subtask-title]').focus();
     }
     else if(action==='remove-subtask'){var row=button.closest('[data-plan-subtask]');if(row){row.remove();dirty=true;}}
@@ -292,6 +412,16 @@ function open(projectId,options){
     else if(action==='timeline'||action==='calendar'){view=action;render();}
     else if(action==='previous'||action==='next'||action==='today'){if(action==='today')month=today().slice(0,7)+'-01';else monthStep(action==='next'?1:-1);render();}
     else if(action==='new-task'||action==='new-event'||action==='new-milestone')add(action.slice(4));
+    else if(action==='parallel')openParallel();
+    else if(action==='build-parallel'){
+      try{
+        var start=preview.querySelector('[name="parallel-start"]').value,hours=Number(preview.querySelector('[name="parallel-hours"]').value);
+        var ids=Array.prototype.map.call(preview.querySelectorAll('[name="parallel-employee"]:checked'),function(input){return input.value;});
+        var result=logic.parallelSchedule(draft,events(),activeTasks(),ids,start,hours);
+        if(!result.affected.length){message('Keine Aufgaben eingeplant: '+result.skipped.map(function(item){var entry=find(item.id);return (entry&&entry.item.title||item.id)+' ('+item.reason+')';}).join(', '),true);preview.hidden=true;return;}
+        dailyHours=hours;renderContext();showMovePreview(result,'parallel');
+      }catch(error){var parallelError=preview.querySelector('.start-plan-parallel-error');if(parallelError){parallelError.hidden=false;parallelError.textContent=error.message;}else message(error.message,true);}
+    }
     else if(action==='discard'){dirty=false;renderInspector();message('Änderungen verworfen.');}
     else if(action==='delete')remove();
     else if(action==='cancel-move'){pending=null;preview.hidden=true;}
@@ -301,7 +431,10 @@ function open(projectId,options){
       if(!logic.items(draft).some(function(entry){return entry.kind==='task'&&!logic.date(entry);})){message('Es gibt keine unterminierten Aufgaben.',true);return;}
       var scheduleSnapshot=JSON.stringify(draft);
       busy=true;button.disabled=true;message('KI erstellt Terminvorschläge ...');
-      Promise.resolve(options.generateSchedule(projectId,clone(draft))).then(function(suggestions){
+      Promise.resolve().then(function(){
+        var capacityContext=logic.aiCapacityContext(draft,events(),activeTasks(),employees(),today(),dailyHours);
+        return options.generateSchedule(projectId,clone(draft),capacityContext);
+      }).then(function(suggestions){
         if(dirty||JSON.stringify(draft)!==scheduleSnapshot)throw new Error('Die Planung wurde während der Anfrage geändert. Bitte erneut versuchen.');
         var result=logic.scheduleSuggestions(draft,suggestions);
         if(!result.affected.length){message('Keine gültigen Terminvorschläge erhalten. Bestehende Daten und Vorgänger wurden berücksichtigt.',true);return;}
@@ -314,7 +447,7 @@ function open(projectId,options){
       if(draft.milestoneDraft.items.length&&!window.confirm('Vorhandene Meilensteinentwürfe durch neue KI-Vorschläge ersetzen?'))return;
       var milestoneSnapshot=JSON.stringify(draft);
       busy=true;button.disabled=true;message('KI erstellt Meilensteinvorschläge ...');
-      Promise.resolve(options.generateMilestones(projectId)).then(function(items){
+      Promise.resolve().then(function(){return options.generateMilestones(projectId);}).then(function(items){
         if(dirty||JSON.stringify(draft)!==milestoneSnapshot)throw new Error('Die Planung wurde während der Anfrage geändert. Bitte erneut versuchen.');
         if(!items.length){message('Die KI hat keine Meilensteine vorgeschlagen.',true);return;}
         var next=clone(draft);next.milestoneDraft.items=items;next.milestoneDraft.status='ready';next.milestoneDraft.generatedAt=new Date().toISOString();

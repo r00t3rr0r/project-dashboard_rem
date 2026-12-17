@@ -116,6 +116,29 @@ test('Projektstart erhält Teilaufgaben-Mitarbeiter und Aufgabenfelder',()=>{
   assert.equal(task.subtasks[0].custom,'erhalten');
 });
 
+test('Parallelplanung bleibt bis zum Projektstart mit Mitarbeiter und Termin erhalten',()=>{
+  const server=kvServer(0);
+  const data=makeDataLayer(server.handler);
+  data.createProject({id:'p1',title:'Projekt',status:'planning',executionPlanDraft:{
+    queuedTasks:[{id:'a',title:'A',effortHours:8},{id:'b',title:'B',effortHours:8}],
+    queuedEvents:[],milestoneDraft:{items:[]}
+  }});
+  require('../modules/start-plan.js');
+  const project=data.getProjectById('p1');
+  const proposal=globalThis.StartPlanLogic.parallelSchedule(project.executionPlanDraft,[],[],['one','two'],'2026-03-02',8);
+  project.executionPlanDraft=proposal.draft;
+  data.updateProject(project);
+  const window={location:{origin:'http://localhost'},DataLayer:data,StartPlanLogic:globalThis.StartPlanLogic};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/projects.js'),'utf8')
+    .replace('window[NAMESPACE]={','window[NAMESPACE]={_test:{start:applyProjectStart},');
+  vm.runInNewContext(source,{window,console,URL,Date,document:{readyState:'loading',addEventListener(){}}});
+  window.ProjectsModule._test.start('p1',[]);
+  const tasks=data.getTasks().filter(task=>task.title==='A'||task.title==='B');
+  assert.equal(tasks.length,2);
+  assert.deepEqual(Array.from(tasks,task=>task.schedule.fixedAt),['2026-03-02','2026-03-02']);
+  assert.notEqual(tasks[0].assigneeId,tasks[1].assigneeId);
+});
+
 test('confirmProjectSave sendet einen unbestätigten Projektstand erneut und meldet jeden Schritt',async()=>{
   // Each attempt tries both KV endpoints (relative path and origin URL); the first two attempts fail completely.
   const server=kvServer(4);
