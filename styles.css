@@ -8195,6 +8195,66 @@ nav#sidebar[role="navigation"] a[aria-current="page"] {
 
 
 /* Arbeitsfluss: mehrtaegige Aufgaben & Aufgaben-Detail */
+.calendar-flow-legend { display: flex; flex-wrap: wrap; gap: .45rem 1rem; margin: 0 0 .75rem; color: var(--text-muted); font-size: .72rem; }
+.calendar-flow-legend span { display: inline-flex; align-items: center; gap: .4rem; }
+.calendar-flow-legend-line { width: 1.6rem; border-top: 2px solid var(--accent-blue); }
+.calendar-flow-legend-line.is-dependency { border-top-style: dashed; }
+.calendar-flow-insight { display: flex; flex-wrap: wrap; align-content: flex-start; align-items: baseline; gap: .3rem .8rem; height: 17rem; overflow-y: auto; margin-bottom: .65rem; padding: .7rem .85rem; border: 1px solid var(--border-color); border-radius: .65rem; background: var(--bg-card); color: var(--text-secondary); font-size: .73rem; }
+.calendar-flow-insight strong { color: var(--text-primary); }
+.calendar-flow-insight-connection { flex-basis: 100%; color: var(--text-primary); }
+.calendar-flow-insight small { flex-basis: 100%; color: var(--text-muted); font-size: .68rem; }
+.calendar-flow-insight-timeline-wrap { flex: 1 1 100%; min-width: 0; }
+.calendar-insight-timeline-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem .75rem; margin: .35rem 0 .45rem; color: var(--text-muted); }
+.calendar-insight-timeline { display: flex; gap: .65rem; min-width: 0; overflow-x: auto; list-style: none; padding: .6rem .1rem .5rem; }
+.calendar-insight-timeline:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: -2px; }
+.calendar-insight-day { position: relative; display: flex; flex: 0 0 12rem; flex-direction: column; gap: .35rem; padding: .55rem .65rem; border: 1px solid var(--border-color); border-top: 2px solid var(--accent-blue); border-radius: .45rem; background: var(--bg-secondary); }
+.calendar-insight-day:not(:last-child)::after { content: '→'; position: absolute; top: .55rem; right: -.58rem; color: var(--accent-blue); font-weight: 700; }
+.calendar-insight-day.is-selected { border-color: var(--accent-blue); box-shadow: inset 0 0 0 1px var(--accent-blue); }
+.calendar-insight-day.is-current { border-top-color: var(--accent-green); }
+.calendar-insight-day ul { display: grid; gap: .4rem; margin: 0; padding: 0; list-style: none; }
+.calendar-insight-day li { display: grid; gap: .1rem; }
+.calendar-insight-timeline-kind { color: var(--text-primary); font-weight: 600; overflow-wrap: anywhere; }
+.calendar-insight-timeline-meta { color: var(--text-muted); overflow-wrap: anywhere; }
+.calendar-grid-workflow { position: relative; }
+.calendar-grid-workflow .calendar-day { position: relative; cursor: default; }
+.calendar-grid-workflow .calendar-day:hover { transform: none; }
+.calendar-grid-workflow .calendar-event-list, .calendar-grid-workflow .calendar-day-number { position: relative; z-index: 2; }
+.calendar-flow-lines { position: absolute; inset: 0; z-index: 3; pointer-events: none; overflow: visible; }
+.calendar-flow-line { fill: none; stroke: var(--flow-color); stroke-width: 2; opacity: .48; transition: opacity .16s, stroke-width .16s; }
+.calendar-flow-line.is-dependency { stroke-dasharray: 4 4; opacity: .38; }
+.calendar-grid-workflow.has-flow-focus .calendar-flow-line:not(.is-highlighted) { opacity: .08; }
+.calendar-flow-line.is-highlighted { opacity: 1; stroke-width: 3; }
+.calendar-flow-line-label { opacity: 0; fill: var(--text-primary); stroke: var(--bg-card); stroke-width: 5px; stroke-linejoin: round; paint-order: stroke; font-size: .65rem; font-weight: 700; transition: opacity .16s; }
+.calendar-flow-line-label.is-highlighted { opacity: 1; }
+.calendar-flow-project { min-width: 0; border-radius: 7px; background: color-mix(in srgb, var(--flow-color) 7%, var(--bg-card)); border: 1px solid color-mix(in srgb, var(--flow-color) 22%, transparent); transition: border-color .16s, box-shadow .16s; }
+.calendar-flow-project.flow-unrelated-group { opacity: .35; }
+.calendar-grid-workflow .calendar-flow-project:not(.flow-unrelated-group) .flow-unrelated { opacity: .35; }
+.calendar-grid-workflow .flow-dependent { outline: 1px dashed var(--flow-color, var(--accent-blue)); outline-offset: 1px; }
+.calendar-flow-project.project-highlight { border-color: var(--flow-color); box-shadow: 0 0 0 2px color-mix(in srgb, var(--flow-color) 20%, transparent); }
+.calendar-flow-project-heading { display: flex; align-items: center; gap: .3rem; padding: .3rem .35rem; color: var(--flow-color); cursor: pointer; font-size: .65rem; font-weight: 700; list-style: none; }
+.calendar-flow-project-heading::-webkit-details-marker { display: none; }
+.calendar-flow-project-heading::before { content: '▸'; transition: transform .16s; }
+.calendar-flow-project[open] > .calendar-flow-project-heading::before { transform: rotate(90deg); }
+.calendar-flow-project-heading span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.calendar-flow-project-heading span:last-child { color: var(--text-muted); }
+.calendar-flow-project-heading:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 2px; }
+.calendar-flow-project-items { display: grid; gap: .3rem; padding: 0 .25rem .25rem; min-width: 0; }
+.calendar-grid-workflow .calendar-activity-chip { margin: 0; border-left-color: var(--flow-color); background: var(--bg-card); transition: border-color .16s, box-shadow .16s, transform .16s; }
+.calendar-grid-workflow .calendar-activity-chip > .calendar-activity-project,
+.calendar-grid-workflow .calendar-commit-group-heading > .calendar-activity-project { display: none; }
+.calendar-grid-workflow .calendar-activity-chip:hover,
+.calendar-grid-workflow .calendar-activity-chip:focus-visible,
+.calendar-grid-workflow .calendar-activity-chip.span-highlight { border-color: var(--flow-color); box-shadow: 0 0 0 2px color-mix(in srgb, var(--flow-color) 25%, transparent); outline: none; transform: translateY(-1px); }
+.calendar-flow-card-extra { color: var(--text-muted); font-size: .62rem; overflow-wrap: anywhere; }
+.calendar-grid-workflow .calendar-commit-group--compact { margin: 0; }
+@media (max-width: 800px) {
+  .calendar-flow-lines { display: none; }
+  .calendar-flow-legend::after { content: 'Auf kleinen Bildschirmen zeigt der Verlauf unter dem Kalender die Zusammenhänge.'; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .calendar-flow-line, .calendar-flow-line-label, .calendar-flow-project, .calendar-flow-project-heading::before,
+  .calendar-grid-workflow .calendar-activity-chip { transition: none; }
+}
 .calendar-span-chip.span-start { border-right-style: dashed; }
 .calendar-span-chip.span-mid { border-left-color: var(--accent-blue); border-left-style: dashed; border-right-style: dashed; }
 .calendar-span-chip.span-end { border-left-style: dashed; }
@@ -8262,9 +8322,26 @@ nav#sidebar[role="navigation"] a[aria-current="page"] {
 .kanban-assignment-reply { margin: 0.3rem 0; font-size: 0.78rem; overflow-wrap: anywhere; }
 
 /* Arbeitsfluss: Git-Graph */
-.calendar-gitgraph { --graph-lane-width: 1.1rem; display: flex; flex-direction: column; min-width: 0; padding: 0.25rem 0; }
+.calendar-gitgraph { --graph-lane-width: 1.1rem; display: flex; flex-direction: column; min-width: 0; padding: 0.25rem 0; overflow-x: auto; }
 .calendar-gitgraph-row { display: grid; grid-template-columns: minmax(0, min(15rem, 38%)) calc(var(--graph-lanes, 1) * var(--graph-lane-width)) minmax(0, 1fr); align-items: stretch; gap: 0; min-width: 0; min-height: 2.4rem; }
+.calendar-gitgraph-row { min-width: calc(20rem + var(--graph-lanes, 1) * var(--graph-lane-width)); }
 button.calendar-gitgraph-row { width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; white-space: normal; cursor: pointer; }
+.calendar-gitgraph-row.is-unrelated .calendar-gitgraph-body,
+.calendar-gitgraph-row.is-unrelated .calendar-gitgraph-details,
+.calendar-gitgraph-row.is-unrelated .calendar-gitgraph-node { opacity: .35; }
+.calendar-gitgraph-row.is-related .calendar-gitgraph-body { box-shadow: inset 0 0 0 1px var(--node-color), 0 3px 12px var(--shadow-color); }
+.calendar-gitgraph-row.is-related .calendar-gitgraph-node { box-shadow: 0 0 0 .3rem color-mix(in srgb, var(--node-color) 25%, transparent); }
+.calendar-gitgraph-row .calendar-gitgraph-details, .calendar-gitgraph-row .calendar-gitgraph-body { transition: opacity .16s, box-shadow .16s, background .2s, transform .2s; }
+.calendar-gitgraph-explorer { margin: 0 0 .75rem; padding: .8rem 1rem; border: 1px solid color-mix(in srgb, var(--accent-blue) 30%, var(--border-color)); border-radius: .7rem; background: linear-gradient(115deg, color-mix(in srgb, var(--accent-blue) 9%, var(--bg-card)), var(--bg-card)); }
+.calendar-gitgraph-explorer-heading { color: var(--text-primary); font-size: .82rem; font-weight: 700; }
+.calendar-gitgraph-explorer-description { margin: .25rem 0 .5rem; color: var(--text-secondary); font-size: .75rem; overflow-wrap: anywhere; }
+.calendar-gitgraph-explorer-controls { display: flex; flex-wrap: wrap; gap: .35rem; }
+.calendar-gitgraph-explore-choice, .calendar-gitgraph-explore-reset { padding: .3rem .6rem; border: 1px solid var(--border-color); border-radius: 999px; background: var(--bg-card); color: var(--text-primary); font: inherit; font-size: .7rem; cursor: pointer; }
+.calendar-gitgraph-explore-choice:hover, .calendar-gitgraph-explore-choice[aria-pressed="true"] { border-color: var(--accent-blue); background: color-mix(in srgb, var(--accent-blue) 20%, var(--bg-card)); }
+.calendar-gitgraph-explore-choice:focus-visible, .calendar-gitgraph-explore-reset:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 2px; }
+.calendar-gitgraph-explore-reset:disabled { opacity: .5; cursor: default; }
+.calendar-gitgraph-explorer-summary { margin: .55rem 0 0; color: var(--text-primary); font-size: .73rem; font-weight: 600; }
+.calendar-gitgraph-explorer-note { display: block; margin-top: .5rem; color: var(--text-muted); font-size: .68rem; }
 button.calendar-gitgraph-row:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 2px; }
 .calendar-gitgraph-details { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 0.2rem; min-width: 0; padding: 0.3rem 0.6rem 0.3rem 0; }
 .calendar-gitgraph-rail { display: flex; width: calc(var(--graph-lanes, 1) * var(--graph-lane-width)); }
@@ -8281,6 +8358,9 @@ button.calendar-gitgraph-row:hover .calendar-gitgraph-body { background: var(--b
 .calendar-gitgraph-day .calendar-gitgraph-body strong { color: var(--text-primary); font-size: 0.9rem; }
 .calendar-gitgraph-badge { padding: 0 0.45rem; border: 1px solid var(--node-color); border-radius: 999px; color: var(--node-color); font-size: 0.68rem; white-space: nowrap; }
 .calendar-gitgraph-title { flex: 1 1 8rem; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.calendar-gitgraph-task-context { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: center; gap: .25rem; padding-top: .15rem; }
+.calendar-gitgraph-context-caption { color: var(--text-muted); font-size: .64rem; font-weight: 700; }
+.calendar-gitgraph-context-chip { max-width: 100%; padding: .08rem .4rem; border: 1px solid var(--border-color); border-radius: 999px; background: color-mix(in srgb, var(--accent-blue) 8%, var(--bg-card)); color: var(--text-secondary); font-size: .68rem; line-height: 1.4; overflow-wrap: anywhere; }
 .calendar-gitgraph-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 0.3rem; max-width: 100%; color: var(--text-muted); font-size: 0.72rem; overflow-wrap: anywhere; }
 .calendar-gitgraph-meta-text + .calendar-gitgraph-meta-text::before, .calendar-gitgraph-entity + .calendar-gitgraph-meta-text::before { content: "\00b7"; margin-right: 0.3rem; }
 .calendar-gitgraph-entity { display: inline-flex; align-items: center; gap: 0.25rem; max-width: 100%; padding: 0 0.4rem; border-radius: 999px; background: color-mix(in srgb, var(--entity-color) 16%, transparent); color: var(--entity-color); font-weight: 600; overflow-wrap: anywhere; }

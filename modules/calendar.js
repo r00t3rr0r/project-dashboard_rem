@@ -20,6 +20,11 @@
   var disabledTypeSet = new Set();
   var showStartPlans = false;
   var selectedStartPlanProject = '';
+  var workflowLineObserver = null;
+  var workflowLineResize = null;
+  var workflowHighlight = null;
+  var workflowHover = null;
+  var workflowFocus = null;
 
   var EVENT_TYPE_ORDER = ['meeting', 'videoconference', 'deadline', 'release', 'training', 'holiday', 'sick', 'home-office', 'task', 'other'];
 
@@ -517,7 +522,8 @@
 
   function taskPassesWorkflowFilters(task) {
     if (!task) return true;
-    if (selectedProjectId && String(task.projectId || '') !== selectedProjectId) return false;
+    if (selectedProjectId && String(task.projectId || '') !== selectedProjectId &&
+        !(Array.isArray(task.projectIds) && task.projectIds.some(function (id) { return String(id) === selectedProjectId; }))) return false;
     if (selectedStatus && String(task.status || 'todo') !== selectedStatus) return false;
     return true;
   }
@@ -1113,6 +1119,15 @@
       button.title = [title.textContent, getDisplayDate(event.date || event.startDate), event.startTime, employee].filter(Boolean).join(' · ');
       button.setAttribute('aria-label', button.title);
       button.appendChild(meta);
+      if (activityMode) {
+        if (event.taskId) button.dataset.taskId = String(event.taskId);
+        if (event.taskId) button.dataset.flowDate = String(event.date || event.startDate || '');
+        button.flowInfo = {
+          title: title.textContent, type: 'Commit', date: String(event.date || event.startDate || ''),
+          time: event.startTime || '', employee: employee, progress: null, eventId: event.id
+        };
+        bindWorkflowHighlight(button, event.taskId, group.projectId);
+      }
       button.addEventListener('click', function (e) {
         e.stopPropagation();
         openEventDetailsModal(event.id);
@@ -1146,8 +1161,9 @@
     var assigneeName = assigneeIds.length ? assigneeIds.map(getEmployeeName).join(', ') : 'Nicht zugewiesen';
     var projectLabel = getProjectLabel(activity.projectId, 'Unbekanntes Projekt') || 'Ohne Projekt';
     var workplace = assigneeIds.length === 1 ? getEmployeeWorkplace(assigneeIds[0]) : '';
-    var metaParts = [meta.label, assigneeName];
+    var metaParts = [meta.label, getTaskStatusLabel(activity.status), assigneeName];
     if (workplace) metaParts.push(workplace);
+    if (activity.calendarTime || activity.updatedAt) metaParts.push(activity.calendarTime || getDisplayTime(activity.updatedAt));
     var hasProgress = typeof activity.progress === 'number' && isFinite(activity.progress);
     if (hasProgress) metaParts.push(activity.progress + '%');
     var totalProgress = clampProgress(activity.progress);
@@ -1163,6 +1179,7 @@
 
     var projectText = activity.projectId ? 'Projekt: ' + projectLabel : projectLabel;
     var projectEl = createProjectBadge(activity.projectId);
+    var task = getTasks().find(function (item) { return String(item.id) === String(activity.taskId); });
 
     var metaEl = document.createElement('span');
     metaEl.className = 'calendar-event-chip-meta';
@@ -1192,6 +1209,14 @@
     if (hasProgress) chip.appendChild(growthBar);
 
     chip.dataset.taskId = String(activity.taskId || '');
+    chip.dataset.flowDate = dateKey || activity.date;
+    chip.flowInfo = {
+      title: activity.taskTitle || 'Aufgabe', type: meta.label,
+      date: chip.dataset.flowDate, time: activity.calendarTime || getDisplayTime(activity.updatedAt),
+      employee: assigneeName, status: getTaskStatusLabel(activity.status),
+      progress: hasProgress && activity.type !== 'github-commit' ? totalProgress : null
+    };
+    chip.style.setProperty('--flow-color', getGraphProjectColor(activity.projectId));
     chip.tabIndex = 0;
     chip.setAttribute('role', 'button');
     var span = spans && spans[String(activity.taskId || '')];
@@ -1206,12 +1231,29 @@
     chip.addEventListener('keydown', function (e) {
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openTaskFlowModal(activity.taskId, activity.date); }
     });
-    chip.addEventListener('mouseenter', function () { highlightTaskSpan(activity.taskId, true); });
-    chip.addEventListener('mouseleave', function () { highlightTaskSpan(activity.taskId, false); });
+    bindWorkflowHighlight(chip, activity.taskId, activity.projectId);
 
-    requestAnimationFrame(function () {
-      updateChipTooltip(chip, titleEl, projectText + ' | ' + (activity.taskTitle || 'Aufgabe') + ' | ' + metaParts.join(' | ') + (!hasProgress ? ' | Fortschritt nicht dokumentiert' : (activity.type === 'github-commit' ? ' | Rueckwirkende Dokumentation' : ' | Gesamt ' + totalProgress + '%' + (activity.completionRecord ? '' : ' | Plus +' + dayGain + '%'))));
-    });
+    var extras = [];
+    if (task) {
+      if (task.blocked || task.dependencyBlocked) extras.push('Blockiert' + (task.blockedReason || task.dependencyBlockReason ? ': ' + (task.blockedReason || task.dependencyBlockReason) : ''));
+      if (task.priority === 'high' || task.priority === 'blocker') extras.push(task.priority === 'blocker' ? 'Prioritaet: Blocker' : 'Prioritaet: Hoch');
+      if (Array.isArray(task.subtasks) && task.subtasks.length) {
+        extras.push(task.subtasks.filter(function (st) { return st && (st.done || st.completed); }).length + '/' + task.subtasks.length + ' Teilaufgaben');
+      }
+      var otherProjects = Array.isArray(task.projectIds) ? task.projectIds.filter(function (id) { return String(id) !== String(activity.projectId || ''); }) : [];
+      if (otherProjects.length) extras.push('Weitere Projekte: ' + otherProjects.map(function (id) { return getProjectLabel(id, 'Unbekanntes Projekt'); }).join(', '));
+    }
+    if (extras.length) {
+      var extraEl = document.createElement('span');
+      extraEl.className = 'calendar-flow-card-extra';
+      extraEl.textContent = extras.join(' · ');
+      chip.appendChild(extraEl);
+    }
+    var tooltip = projectText + ' | ' + (activity.taskTitle || 'Aufgabe') + ' | ' + metaParts.join(' | ') +
+      (!hasProgress ? ' | Fortschritt nicht dokumentiert' : (activity.type === 'github-commit' ? ' | Rueckwirkende Dokumentation' : ' | Gesamt ' + totalProgress + '%' + (activity.completionRecord ? '' : ' | Plus +' + dayGain + '%'))) +
+      (extras.length ? ' | ' + extras.join(' | ') : '');
+    chip.title = tooltip;
+    chip.setAttribute('aria-label', tooltip + ' | Aufgabenverlauf oeffnen');
 
     return chip;
   }
@@ -1794,7 +1836,7 @@
     var el = document.createElement('span');
     el.className = 'calendar-span-indicator';
     var index = span.dates.indexOf(dateKey) + 1;
-    el.textContent = (isFirst ? '' : '\u2190 ') + 'Tag ' + index + '/' + span.dates.length + (isLast ? '' : ' \u2192');
+    el.textContent = (isFirst ? '' : '\u2190 ') + 'Aktivitaet ' + index + '/' + span.dates.length + (isLast ? '' : ' \u2192');
     return el;
   }
 
@@ -1821,6 +1863,353 @@
     Array.prototype.forEach.call(grid.querySelectorAll('[data-task-id]'), function (node) {
       node.classList.toggle('span-highlight', on && node.dataset.taskId === String(taskId));
     });
+  }
+
+  function workflowRelatedTaskIds(taskId) {
+    var related = Object.create(null);
+    if (!taskId) return related;
+    related[String(taskId)] = true;
+    getTasks().forEach(function (task) {
+      var id = String(task.id || '');
+      var deps = Array.isArray(task.dependencyTaskIds) ? task.dependencyTaskIds.map(String) : [];
+      if (id === String(taskId)) deps.forEach(function (dep) { related[dep] = true; });
+      if (deps.indexOf(String(taskId)) !== -1) related[id] = true;
+    });
+    return related;
+  }
+
+  function workflowEndpointText(info) {
+    if (!info) return '';
+    return [getDisplayDate(info.date), info.time, info.type,
+      info.progress === null || info.progress === undefined ? '' : info.progress + '%'].filter(Boolean).join(' · ');
+  }
+
+  function buildInsightTimeline(task, events) {
+    var entries = [];
+    var history = Array.isArray(task.history) ? task.history : [];
+    var commitKeys = Object.create(null);
+    function push(entry) {
+      if (!entry.date || !getDisplayDate(entry.date)) return;
+      entries.push(entry);
+    }
+    if (task.createdAt && !history.some(function (item) { return item && item.type === 'created'; })) {
+      push({ date: getDateKeyFromValue(task.createdAt), time: getDisplayTime(task.createdAt), type: 'created', label: 'Erstellt', sort: task.createdAt });
+    }
+    if (!history.length && task.updatedAt && task.updatedAt !== task.createdAt) {
+      push({ date: getDateKeyFromValue(task.updatedAt), time: getDisplayTime(task.updatedAt), type: 'updated', label: 'Aktualisiert', sort: task.updatedAt });
+    }
+    history.forEach(function (item) {
+      if (!item || !item.at) return;
+      var ids = Array.isArray(item.assigneeIds) ? item.assigneeIds : (item.assigneeId ? [item.assigneeId] : []);
+      push({
+        date: item.calendarDate || getDateKeyFromValue(item.at),
+        time: item.calendarTime || getDisplayTime(item.at),
+        type: item.type || 'updated', label: getActivityTypeMeta(item.type).label,
+        status: item.status ? getTaskStatusLabel(item.status) : '',
+        progress: typeof item.progress === 'number' && isFinite(item.progress) ? clampProgress(item.progress) : null,
+        employee: ids.length ? ids.map(getEmployeeName).join(', ') : '',
+        sort: item.at
+      });
+    });
+    (Array.isArray(task.completionEvents) ? task.completionEvents : []).forEach(function (event) {
+      if (!event || event.kind !== 'task' || !event.at) return;
+      if (history.some(function (item) {
+        return item && (item.type === 'completed' || item.status === 'done') &&
+          isFinite(Date.parse(item.at)) && Date.parse(item.at) === Date.parse(event.at);
+      })) return;
+      var ids = Array.isArray(event.assigneeIds) ? event.assigneeIds : [];
+      push({ date: getDateKeyFromValue(event.at), time: getDisplayTime(event.at), type: 'completed',
+        label: 'Abschluss erfasst', employee: ids.map(getEmployeeName).join(', '), sort: event.at });
+    });
+    var commits = task.githubCommitImport && Array.isArray(task.githubCommitImport.commits) ? task.githubCommitImport.commits : [];
+    commits.forEach(function (commit) {
+      if (!commit) return;
+      if (commit.sha) commitKeys[String(commit.sha)] = true;
+      push({ date: commit.calendarDate || getDateKeyFromValue(commit.date), time: commit.calendarTime || getDisplayTime(commit.date),
+        type: 'commit', label: commit.title || commit.message || 'Commit', employee: commit.employeeId ? getEmployeeName(commit.employeeId) : (commit.author || ''),
+        sha: String(commit.sha || '').slice(0, 7), sort: commit.date || '' });
+    });
+    (events || []).forEach(function (event) {
+      if (!event || event.source !== 'github-commit' || String(event.taskId || '') !== String(task.id)) return;
+      var prefix = 'task-' + task.id + '-github-commit-';
+      var eventId = String(event.id || '');
+      var sha = eventId.indexOf(prefix) === 0 ? eventId.slice(prefix.length) : '';
+      if (sha && commitKeys[sha]) return;
+      if (sha) commitKeys[sha] = true;
+      push({ date: String(event.date || event.startDate || ''), time: event.startTime || '', type: 'commit',
+        label: String(event.title || 'Commit').replace(/^GitHub-Commit:\s*/, ''),
+        employee: event.commitEmployeeId ? getEmployeeName(event.commitEmployeeId) : '',
+        sha: sha.slice(0, 7), sort: '' });
+    });
+    entries.sort(function (a, b) {
+      return a.date.localeCompare(b.date) || String(a.time || '').localeCompare(String(b.time || '')) ||
+        String(a.sort || '').localeCompare(String(b.sort || ''));
+    });
+    return entries;
+  }
+
+  function renderInsightTimeline(task, focusDate) {
+    var entries = buildInsightTimeline(task, getCalendarEvents());
+    var grouped = Object.create(null);
+    entries.forEach(function (entry) {
+      if (!grouped[entry.date]) grouped[entry.date] = [];
+      grouped[entry.date].push(entry);
+    });
+    var dates = Object.keys(grouped).sort();
+    var cards = dates.map(function (date) {
+      var items = grouped[date].map(function (entry) {
+        var meta = [entry.time, entry.status, entry.progress === null || entry.progress === undefined ? '' : entry.progress + '%', entry.employee, entry.sha].filter(Boolean);
+        return '<li><span class="calendar-insight-timeline-kind">' + escapeHtml(entry.label) + '</span>' +
+          (meta.length ? '<span class="calendar-insight-timeline-meta">' + escapeHtml(meta.join(' · ')) + '</span>' : '') + '</li>';
+      }).join('');
+      return '<li class="calendar-insight-day' + (date === focusDate ? ' is-selected' : '') + '">' +
+        '<strong>' + escapeHtml(getDisplayDate(date)) + (date === focusDate ? ' · Auswahl' : '') + '</strong><ul>' + items + '</ul></li>';
+    }).join('');
+    var current = [getTaskStatusLabel(task.status), typeof task.progress === 'number' && isFinite(task.progress) ? clampProgress(task.progress) + '%' : '']
+      .filter(Boolean).join(' · ');
+    return '<div class="calendar-insight-timeline-heading"><strong>Aufgabenverlauf</strong><span>' +
+      (dates.length ? dates.length + (dates.length === 1 ? ' Aktivitaetstag' : ' Aktivitaetstage') : 'Keine Historie vorhanden') +
+      ' · Gespeicherte Eintraege, unabhaengig vom Monatsfilter</span></div>' +
+      '<ol class="calendar-insight-timeline" tabindex="0" aria-label="Gespeicherter Aufgabenverlauf, waagerecht scrollbar">' + cards +
+      '<li class="calendar-insight-day is-current"><strong>Aktueller Stand</strong><span>' + escapeHtml(current || 'Nicht dokumentiert') + '</span></li></ol>' +
+      '<small>Historie nur soweit gespeichert; fehlende Ereignisse lassen sich nicht rekonstruieren. Aktueller Stand ist kein historischer Eintrag.</small>';
+  }
+
+  function updateWorkflowHighlight() {
+    var grid = document.getElementById('calendar-grid');
+    if (!grid) return;
+    workflowHighlight = workflowHover || workflowFocus;
+    var selection = workflowHighlight;
+    var related = selection && selection.taskId ? workflowRelatedTaskIds(selection.taskId) : Object.create(null);
+    grid.classList.toggle('has-flow-focus', !!selection);
+    Array.prototype.forEach.call(grid.querySelectorAll('.calendar-activity-chip, .calendar-commit-item'), function (entry) {
+      var match = selection && (selection.taskId ? !!related[entry.dataset.taskId] :
+        selection.eventId ? entry.dataset.eventId === selection.eventId : entry.dataset.projectId === selection.projectId);
+      entry.classList.toggle('flow-unrelated', !!selection && !match);
+      entry.classList.toggle('span-highlight', !!selection && !!selection.taskId && entry.dataset.taskId === selection.taskId);
+      entry.classList.toggle('flow-dependent', !!selection && !!selection.taskId && !!match && entry.dataset.taskId !== selection.taskId);
+    });
+    Array.prototype.forEach.call(grid.querySelectorAll('.calendar-flow-project'), function (group) {
+      var match = selection && (selection.taskId
+        ? Array.prototype.some.call(group.querySelectorAll('[data-task-id]'), function (entry) { return !!related[entry.dataset.taskId]; })
+        : selection.eventId ? Array.prototype.some.call(group.querySelectorAll('[data-event-id]'), function (entry) { return entry.dataset.eventId === selection.eventId; })
+          : group.dataset.projectId === selection.projectId);
+      group.classList.toggle('flow-unrelated-group', !!selection && !match);
+      group.classList.toggle('project-highlight', !!selection && !selection.taskId && !selection.eventId && !!match);
+    });
+    var details = [];
+    Array.prototype.forEach.call(grid.querySelectorAll('.calendar-flow-line, .calendar-flow-line-label'), function (line) {
+      var match = selection && (selection.taskId
+        ? line.dataset.fromTask === selection.taskId || line.dataset.toTask === selection.taskId
+        : !selection.eventId && line.dataset.projectId === selection.projectId);
+      line.classList.toggle('is-highlighted', !!match);
+      if (match && line.flowDescription) details.push(line.flowDescription);
+    });
+    var panel = document.getElementById('calendar-flow-insight');
+    if (!panel) return;
+    if (!selection) {
+      return;
+    }
+    panel.innerHTML = '';
+    var heading = document.createElement('strong');
+    heading.textContent = selection.info
+      ? selection.info.title + ' · ' + workflowEndpointText(selection.info)
+      : 'Projekt: ' + (getProjectLabel(selection.projectId, 'Unbekanntes Projekt') || 'Ohne Projekt');
+    panel.appendChild(heading);
+    var summary = document.createElement('span');
+    summary.textContent = selection.info
+      ? [selection.info.status, selection.info.employee].filter(Boolean).join(' · ')
+      : 'Zugehoerige sichtbare Eintraege und Verbindungen sind hervorgehoben.';
+    panel.appendChild(summary);
+    if (selection.taskId && selection.info) {
+      var selectedTask = getTasks().find(function (task) { return String(task.id) === selection.taskId; });
+      var minutesByDate = selectedTask && selectedTask.timeTracking && selectedTask.timeTracking.minutesByDate;
+      var minutes = minutesByDate && minutesByDate[selection.info.date];
+      if (typeof minutes === 'number' && isFinite(minutes) && minutes >= 0) {
+        var tracked = document.createElement('span');
+        tracked.className = 'calendar-flow-insight-connection';
+        tracked.textContent = 'Gespeicherte Arbeitszeit der Aufgabe an diesem Tag: ' + minutes + ' Min. (alle Mitarbeiter; ohne laufenden Timer)';
+        panel.appendChild(tracked);
+      }
+      if (selectedTask) {
+        var timeline = document.createElement('div');
+        timeline.className = 'calendar-flow-insight-timeline-wrap';
+        timeline.innerHTML = renderInsightTimeline(selectedTask, selection.info.date);
+        panel.appendChild(timeline);
+      }
+    } else if (selection.eventId && selection.info) {
+      var eventInfo = document.createElement('span');
+      eventInfo.className = 'calendar-flow-insight-connection';
+      eventInfo.textContent = 'Dokumentiertes Ereignis · ' + workflowEndpointText(selection.info) + (selection.info.employee ? ' · ' + selection.info.employee : '');
+      panel.appendChild(eventInfo);
+      var eventNote = document.createElement('small');
+      eventNote.textContent = 'Keine Aufgabe verknuepft; ein zusammenhaengender Aufgabenverlauf ist fuer dieses Ereignis nicht verfuegbar.';
+      panel.appendChild(eventNote);
+    }
+    details.forEach(function (detail) {
+      var item = document.createElement('span');
+      item.className = 'calendar-flow-insight-connection';
+      item.textContent = detail;
+      panel.appendChild(item);
+    });
+    var note = document.createElement('small');
+    note.textContent = 'Verbindungen zeigen sichtbare Eintraege derselben Kalenderwoche; Zeitabstaende sind keine erfasste Arbeitszeit.';
+    panel.appendChild(note);
+  }
+
+  function bindWorkflowHighlight(node, taskId, projectId) {
+    var selection = { taskId: taskId ? String(taskId) : '', eventId: !taskId && node.flowInfo ? String(node.flowInfo.eventId || '') : '', info: node.flowInfo };
+    node.dataset.projectId = String(projectId || '');
+    if (selection.eventId) node.dataset.eventId = selection.eventId;
+    node.addEventListener('mouseenter', function () { workflowHover = selection; updateWorkflowHighlight(); });
+    node.addEventListener('mouseleave', function () { if (workflowHover === selection) workflowHover = null; updateWorkflowHighlight(); });
+    node.addEventListener('focus', function () { workflowFocus = selection; updateWorkflowHighlight(); });
+    node.addEventListener('blur', function () { if (workflowFocus === selection) workflowFocus = null; updateWorkflowHighlight(); });
+  }
+
+  function createWorkflowProjectGroup(projectId, items, spans, dateKey) {
+    var group = document.createElement('details');
+    group.className = 'calendar-flow-project';
+    group.open = true;
+    group.style.setProperty('--flow-color', getGraphProjectColor(projectId));
+    var header = document.createElement('summary');
+    header.className = 'calendar-flow-project-heading';
+    header.title = 'Projektgruppe ein- oder ausklappen';
+    var name = document.createElement('span');
+    name.textContent = getProjectLabel(projectId, 'Unbekanntes Projekt') || 'Ohne Projekt';
+    header.appendChild(name);
+    var count = document.createElement('span');
+    count.textContent = String(items.length);
+    header.appendChild(count);
+    group.appendChild(header);
+    var contents = document.createElement('div');
+    contents.className = 'calendar-flow-project-items';
+    items.forEach(function (item) {
+      contents.appendChild(item.commitGroup ? createCommitGroup(item, true, true) : createDayActivityChip(item, spans, dateKey));
+    });
+    group.appendChild(contents);
+    group.addEventListener('toggle', scheduleWorkflowLines);
+    group.dataset.projectId = String(projectId || '');
+    var projectSelection = { projectId: String(projectId || '') };
+    header.addEventListener('mouseenter', function () { workflowHover = projectSelection; updateWorkflowHighlight(); });
+    header.addEventListener('mouseleave', function () { if (workflowHover === projectSelection) workflowHover = null; updateWorkflowHighlight(); });
+    header.addEventListener('focus', function () { workflowFocus = projectSelection; updateWorkflowHighlight(); });
+    header.addEventListener('blur', function () { if (workflowFocus === projectSelection) workflowFocus = null; updateWorkflowHighlight(); });
+    return group;
+  }
+
+  function scheduleWorkflowLines() {
+    requestAnimationFrame(drawWorkflowLines);
+  }
+
+  function drawWorkflowLines() {
+    var grid = document.getElementById('calendar-grid');
+    if (!grid || !grid.classList.contains('calendar-grid-workflow')) return;
+    var svg = grid.querySelector('.calendar-flow-lines');
+    if (!svg) return;
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    var rect = grid.getBoundingClientRect();
+    if (!rect.width) return;
+    svg.setAttribute('width', rect.width);
+    svg.setAttribute('height', rect.height);
+    svg.setAttribute('viewBox', '0 0 ' + rect.width + ' ' + rect.height);
+    var defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
+    defs.innerHTML = '<marker id="calendar-flow-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 z" fill="context-stroke"></path></marker>';
+    svg.appendChild(defs);
+    var nodes = Object.create(null);
+    Array.prototype.forEach.call(grid.querySelectorAll('[data-flow-date][data-task-id]'), function (node) {
+      if (node.closest('details:not([open])')) return;
+      var box = node.getBoundingClientRect();
+      if (!box.width || !box.height) return;
+      var id = node.dataset.taskId;
+      var key = node.dataset.flowDate;
+      if (!nodes[id]) nodes[id] = Object.create(null);
+      if (!nodes[id][key] || node.classList.contains('calendar-activity-chip')) {
+        var cell = node.closest('.calendar-day');
+        nodes[id][key] = { rect: box, date: key, week: cell && cell.dataset.flowWeek, projectId: node.dataset.projectId || '', info: node.flowInfo };
+      }
+    });
+    var tasksById = Object.create(null);
+    getTasks().forEach(function (task) { if (task && task.id) tasksById[String(task.id)] = task; });
+    function line(from, to, fromId, toId, dependency) {
+      if (from.week !== to.week) return;
+      var a = from.rect, b = to.rect;
+      var x1 = a.right - rect.left, y1 = a.top + a.height / 2 - rect.top;
+      var x2 = b.left - rect.left, y2 = b.top + b.height / 2 - rect.top;
+      if (x2 <= x1) return;
+      var bend = Math.max(12, (x2 - x1) * 0.45);
+      var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', 'M' + x1 + ' ' + y1 + ' C' + (x1 + bend) + ' ' + y1 + ' ' + (x2 - bend) + ' ' + y2 + ' ' + x2 + ' ' + y2);
+      path.setAttribute('class', 'calendar-flow-line' + (dependency ? ' is-dependency' : ''));
+      if (dependency) path.setAttribute('marker-end', 'url(#calendar-flow-arrow)');
+      path.style.setProperty('--flow-color', getGraphProjectColor(to.projectId));
+      path.dataset.fromTask = fromId;
+      path.dataset.toTask = toId;
+      path.dataset.projectId = to.projectId;
+      var fromTask = tasksById[fromId], toTask = tasksById[toId];
+      var fromTitle = (fromTask && fromTask.title) || (from.info && from.info.title) || 'Aufgabe';
+      var toTitle = (toTask && toTask.title) || (to.info && to.info.title) || 'Aufgabe';
+      var days = Math.round((Date.parse(to.date + 'T00:00:00Z') - Date.parse(from.date + 'T00:00:00Z')) / 86400000);
+      var interval = isFinite(days) ? days + (days === 1 ? ' Kalendertag' : ' Kalendertage') : '';
+      var fromText = workflowEndpointText(from.info) || getDisplayDate(from.date);
+      var toText = workflowEndpointText(to.info) || getDisplayDate(to.date);
+      path.flowDescription = dependency
+        ? 'Abhaengigkeit (aktuell hinterlegt): ' + toTitle + ' haengt von ' + fromTitle + ' ab · ' + fromText + ' → ' + toText + (interval ? ' · ' + interval + ' zwischen Eintraegen' : '')
+        : 'Verlauf ' + fromTitle + ': ' + fromText + ' → ' + toText + (interval ? ' · ' + interval + ' zwischen Eintraegen' : '');
+      if (workflowHighlight && (workflowHighlight.taskId === fromId || workflowHighlight.taskId === toId ||
+          (workflowHighlight.projectId !== undefined && workflowHighlight.projectId === to.projectId))) {
+        path.classList.add('is-highlighted');
+      }
+      svg.appendChild(path);
+      var label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      label.setAttribute('class', 'calendar-flow-line-label');
+      label.setAttribute('x', String((x1 + x2) / 2));
+      label.setAttribute('y', String((y1 + y2) / 2 - 7));
+      label.setAttribute('text-anchor', 'middle');
+      label.dataset.fromTask = fromId;
+      label.dataset.toTask = toId;
+      label.dataset.projectId = to.projectId;
+      label.textContent = dependency ? (x2 - x1 < 80 ? 'Abh.' : 'Abhaengigkeit') :
+        (from.info && to.info && from.info.progress !== null && from.info.progress !== undefined && to.info.progress !== null && to.info.progress !== undefined
+          ? (x2 - x1 < 80 ? from.info.progress + '→' + to.info.progress + '%' : from.info.progress + '% → ' + to.info.progress + '%')
+          : interval);
+      svg.appendChild(label);
+    }
+    Object.keys(nodes).forEach(function (id) {
+      var dates = Object.keys(nodes[id]).sort();
+      for (var i = 1; i < dates.length; i++) line(nodes[id][dates[i - 1]], nodes[id][dates[i]], id, id, false);
+    });
+    getTasks().forEach(function (task) {
+      var id = String(task.id || '');
+      if (!nodes[id] || !Array.isArray(task.dependencyTaskIds)) return;
+      task.dependencyTaskIds.forEach(function (dependencyId) {
+        var dep = String(dependencyId);
+        if (!nodes[dep]) return;
+        var dates = Object.keys(nodes[id]).sort();
+        var depDates = Object.keys(nodes[dep]).sort();
+        var target = nodes[id][dates[0]];
+        var sourceDate = depDates.filter(function (date) { return date <= target.date && nodes[dep][date].week === target.week; }).pop();
+        if (sourceDate) line(nodes[dep][sourceDate], target, dep, id, true);
+      });
+    });
+    if (workflowHighlight) updateWorkflowHighlight();
+  }
+
+  function setupWorkflowLines(grid) {
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'calendar-flow-lines');
+    svg.setAttribute('aria-hidden', 'true');
+    grid.appendChild(svg);
+    if (typeof ResizeObserver !== 'undefined') {
+      workflowLineObserver = new ResizeObserver(scheduleWorkflowLines);
+      workflowLineObserver.observe(grid);
+      Array.prototype.forEach.call(grid.querySelectorAll('.calendar-day'), function (day) { workflowLineObserver.observe(day); });
+    }
+    if (typeof window.addEventListener === 'function') {
+      workflowLineResize = scheduleWorkflowLines;
+      window.addEventListener('resize', workflowLineResize);
+    }
+    scheduleWorkflowLines();
   }
 
   function openTaskFlowModal(taskId, focusDate) {
@@ -2133,8 +2522,21 @@
 
       var grid = document.getElementById('calendar-grid');
       if (!grid) return;
+      if (workflowLineObserver) { workflowLineObserver.disconnect(); workflowLineObserver = null; }
+      if (workflowLineResize) { window.removeEventListener('resize', workflowLineResize); workflowLineResize = null; }
+      workflowHighlight = null;
+      workflowHover = null;
+      workflowFocus = null;
       grid.innerHTML = '';
       grid.classList.toggle('calendar-grid-timeline', isTimelineMode);
+      grid.classList.toggle('calendar-grid-workflow', isActivityMode && !isTimelineMode);
+      var flowLegend = document.getElementById('calendar-flow-legend');
+      if (flowLegend) flowLegend.classList.toggle('hidden', !isActivityMode || isTimelineMode);
+      var flowInsight = document.getElementById('calendar-flow-insight');
+      if (flowInsight) {
+        flowInsight.classList.toggle('hidden', !isActivityMode || isTimelineMode);
+        flowInsight.textContent = 'Eintrag oder Projekt fokussieren, um Verlauf und Abhaengigkeiten zu erkunden.';
+      }
 
       if (isTimelineMode) {
         var tlActivities = buildTaskActivityEntries();
@@ -2186,19 +2588,16 @@
 
       for (var day = 1; day <= daysInMonth; day++) {
         var dateStr = year + '-' + String(month + 1).padStart(2, '0') + '-' + String(day).padStart(2, '0');
-        var continuations = [];
-        if (isActivityMode) {
-          var dayData = workflowDays[dateStr];
-          Object.keys(workflowSpans).forEach(function (id) {
-            var sp = workflowSpans[id];
-            if (dateStr <= sp.first || dateStr >= sp.last) return;
-            var present = dayData && dayData.activities.concat(dayData.commits).some(function (e) { return String(e.taskId || '') === id; });
-            if (!present) continuations.push(sp);
-          });
-        }
         var dayItems = isActivityMode ? (workflowDays[dateStr] ? workflowDays[dateStr].items : []) : visibleEvents.filter(function (item) {
           return eventOverlaps(item, dateStr, dateStr);
         });
+        if (isActivityMode) {
+          dayItems = dayItems.slice().sort(function (a, b) {
+            var aName = getProjectLabel(a.projectId, 'Unbekanntes Projekt') || 'Ohne Projekt';
+            var bName = getProjectLabel(b.projectId, 'Unbekanntes Projekt') || 'Ohne Projekt';
+            return aName.localeCompare(bName, 'de') || String(a.projectId || '').localeCompare(String(b.projectId || ''));
+          });
+        }
 
         var hasOverflow = dayItems.length > 3;
         var cellDateStr = dateStr;
@@ -2207,6 +2606,7 @@
 
         var cell = document.createElement('div');
         cell.className = 'calendar-day';
+        if (isActivityMode) cell.dataset.flowWeek = String(Math.floor((startOffset + day - 1) / 7));
         if (today.getFullYear() === year && today.getMonth() === month && today.getDate() === day) {
           cell.classList.add('today');
         }
@@ -2224,11 +2624,20 @@
         eventList.className = 'calendar-event-list';
 
         var itemsToRender = isExpanded ? dayItems : dayItems.slice(0, 3);
-        itemsToRender.forEach(function (item) {
-          eventList.appendChild(item.commitGroup ? createCommitGroup(item, true, isActivityMode) : (isActivityMode ? createDayActivityChip(item, workflowSpans, cellDateStr) : createDayEventChip(item)));
-        });
-
-        continuations.forEach(function (sp) { eventList.appendChild(createSpanContinuation(sp, cellDateStr)); });
+        if (isActivityMode) {
+          var projectGroups = [];
+          itemsToRender.forEach(function (item) {
+            var key = String(item.projectId || '');
+            var group = projectGroups.find(function (entry) { return entry.key === key; });
+            if (!group) { group = { key: key, items: [] }; projectGroups.push(group); }
+            group.items.push(item);
+          });
+          projectGroups.forEach(function (group) {
+            eventList.appendChild(createWorkflowProjectGroup(group.key, group.items, workflowSpans, cellDateStr));
+          });
+        } else {
+          itemsToRender.forEach(function (item) { eventList.appendChild(item.commitGroup ? createCommitGroup(item, true, false) : createDayEventChip(item)); });
+        }
 
         if (hasOverflow && !isExpanded) {
           eventList.appendChild(createOverflowMoreButton(dateStr, dayItems.length - 3));
@@ -2245,7 +2654,10 @@
 
       updateOverflowToggleButton(overflowDaysCount);
 
-      if (isActivityMode) renderActivityList(currentViewDate, activityEntries, workflowDays);
+      if (isActivityMode) {
+        setupWorkflowLines(grid);
+        renderActivityList(currentViewDate, activityEntries, workflowDays);
+      }
       else renderEventList(currentViewDate, visibleEvents);
     } catch (err) {
       console.error('[Calendar] Error:', err);
@@ -2410,7 +2822,6 @@
     renderWorkflowGraph(listEl, monthDates, workflowDays);
   }
 
-  var GRAPH_MAX_LANES = 6;
   var GRAPH_LANE_COLORS = ['var(--accent-blue)', 'var(--accent-green)', 'var(--accent-purple)', 'var(--accent-yellow)', 'var(--accent-cyan, #22b8cf)', 'var(--accent-red)'];
 
   // Farben aus der Team-Kalender-Legende (Reihenfolge wie dort); Zuordnung pro ID stabil, damit Namen ueber alle Zeilen gleich gefaerbt sind
@@ -2492,19 +2903,73 @@
       }
       return;
     }
+    if (row.eventId) {
+      openEventDetailsModal(row.eventId);
+      return;
+    }
     alert('Die zu diesem Eintrag gehoerende Aufgabe ist nicht mehr verfuegbar.');
-    if (row.eventId) openEventDetailsModal(row.eventId);
+  }
+
+  function getGraphTaskContext(task, tasksById, dependentsById) {
+    if (!task || !task.id) return [];
+    var context = [];
+    var subtasks = Array.isArray(task.subtasks) ? task.subtasks : [];
+    if (subtasks.length) {
+      var done = subtasks.filter(function (subtask) { return subtask && (subtask.done || subtask.completed); }).length;
+      var names = subtasks.map(function (subtask) {
+        var title = typeof subtask === 'string' ? subtask : (subtask && subtask.title) || 'Teilaufgabe';
+        return (subtask && (subtask.done || subtask.completed) ? 'Erledigt: ' : 'Offen: ') + title;
+      });
+      context.push({ text: 'Teilaufgaben ' + done + '/' + subtasks.length, title: 'Aktueller Stand · ' + names.join(' · ') });
+      names.slice(0, 2).forEach(function (name) { context.push({ text: name, title: 'Teilaufgabe · aktueller Stand: ' + name }); });
+      if (names.length > 2) context.push({ text: '+' + (names.length - 2) + ' weitere', title: 'Weitere Teilaufgaben: ' + names.slice(2).join(' · ') });
+    }
+    var dependencies = Array.isArray(task.dependencyTaskIds) ? task.dependencyTaskIds.map(String).filter(Boolean) : [];
+    var dependents = dependentsById[String(task.id)] || [];
+    var isChain = !!task.dependsOnPrevious || dependents.some(function (item) { return item.dependsOnPrevious; });
+    if (isChain) {
+      var sequence = Number(task.sequenceIndex);
+      context.push({ text: 'Kettenaufgabe' + (Number.isInteger(sequence) && sequence > 0 ? ' · Reihenfolge ' + sequence : ''), title: 'Aktuelle Aufgabenverkettung' });
+    }
+    if (dependencies.length) {
+      var predecessorNames = dependencies.map(function (id) {
+        return tasksById[id] ? tasksById[id].title || 'Aufgabe' : 'Nicht verfuegbare Aufgabe (' + id + ')';
+      });
+      context.push({ text: dependencies.length === 1 ? 'Voraussetzung: ' + predecessorNames[0] : dependencies.length + ' Voraussetzungen', title: 'Aktuelle Voraussetzungen: ' + predecessorNames.join(', ') });
+    } else if (task.dependsOnPrevious) {
+      context.push({ text: 'Vorgaenger nicht verknuepft', title: 'Die Aufgabe ist als Folgeaufgabe markiert, aber kein Vorgaenger ist hinterlegt.' });
+    }
+    if (dependents.length) {
+      context.push({ text: dependents.length === 1 ? 'Folgeaufgabe: ' + (dependents[0].title || 'Aufgabe') : dependents.length + ' Folgeaufgaben',
+        title: 'Aktuell abhaengige Aufgaben: ' + dependents.map(function (item) { return item.title || 'Aufgabe'; }).join(', ') });
+    }
+    if (task.blocked || task.dependencyBlocked) {
+      context.push({ text: 'Blockiert', title: 'Aktuell blockiert' + (task.blockedReason || task.dependencyBlockReason ? ': ' + (task.blockedReason || task.dependencyBlockReason) : '') });
+    }
+    return context;
   }
 
   function renderWorkflowGraph(listEl, monthDates, workflowDays) {
     var rows = [];
     var laneIndex = Object.create(null);
     var lanes = [];
+    var tasksById = Object.create(null);
+    var dependentsById = Object.create(null);
+    getTasks().forEach(function (task) {
+      if (!task || !task.id) return;
+      tasksById[String(task.id)] = task;
+      (Array.isArray(task.dependencyTaskIds) ? task.dependencyTaskIds : []).forEach(function (id) {
+        id = String(id);
+        if (!id) return;
+        if (!dependentsById[id]) dependentsById[id] = [];
+        if (dependentsById[id].indexOf(task) < 0) dependentsById[id].push(task);
+      });
+    });
 
-    function laneFor(taskId, projectId, title) {
-      var key = String(taskId || 'p-' + (projectId || 'none'));
+    function laneFor(taskId, projectId, title, fallbackKey) {
+      var key = taskId ? 'task:' + String(taskId) : 'event:' + fallbackKey;
       if (laneIndex[key] === undefined) {
-        var task = taskId ? getTasks().find(function (t) { return String(t.id) === String(taskId); }) : null;
+        var task = taskId ? tasksById[String(taskId)] : null;
         laneIndex[key] = lanes.length;
         lanes.push({
           first: Infinity, last: -1, slot: 0, color: GRAPH_LANE_COLORS[0],
@@ -2530,18 +2995,19 @@
       day.items.forEach(function (item) {
         if (item.commitGroup) {
           item.events.forEach(function (event) {
-            var commitTask = event.taskId ? getTasks().find(function (t) { return String(t.id) === String(event.taskId); }) : null;
+            var commitTask = event.taskId ? tasksById[String(event.taskId)] : null;
             var commitPrefix = 'task-' + String(event.taskId || '') + '-github-commit-';
             var eventId = String(event.id || '');
             var sha = event.taskId && eventId.indexOf(commitPrefix) === 0 ? eventId.slice(commitPrefix.length) : '';
             var commitPid = item.projectId || '';
             rows.push({
-              laneArgs: [event.taskId, item.projectId], color: getActivityTypeMeta('github-commit').color, commit: true,
+              laneArgs: [event.taskId, item.projectId, '', eventId || dateKey + ':' + rows.length], color: getActivityTypeMeta('github-commit').color, commit: true,
               filters: ['kind:commit', 'project:' + commitPid, 'employee:' + (event.commitEmployeeId || '')],
               title: String(event.title || 'GitHub-Commit').replace(/^GitHub-Commit:\s*/, ''),
               badge: 'Commit', meta: graphMetaParts(event.startTime, event.commitEmployeeId ? [event.commitEmployeeId] : [], item.projectId, ''),
               labels: getGraphTaskLabels(commitTask),
-              taskId: event.taskId, eventId: event.id, sha: sha, date: dateKey
+              taskId: event.taskId, eventId: event.id, sha: sha, date: dateKey,
+              projectId: commitPid, employeeIds: event.commitEmployeeId ? [String(event.commitEmployeeId)] : []
             });
           });
           return;
@@ -2555,8 +3021,9 @@
             .concat(ids.length ? ids.map(function (id) { return 'employee:' + id; }) : ['employee:']),
           title: item.taskTitle || 'Aufgabe', badge: typeMeta.label,
           meta: graphMetaParts(item.calendarTime || getDisplayTime(item.updatedAt), ids, item.projectId, getTaskStatusLabel(item.status)),
-          labels: getGraphTaskLabels(item.taskId ? getTasks().find(function (t) { return String(t.id) === String(item.taskId); }) : null),
-          taskId: item.taskId, date: dateKey,
+          labels: getGraphTaskLabels(item.taskId ? tasksById[String(item.taskId)] : null),
+          taskId: item.taskId, date: dateKey, projectId: item.projectId || '',
+          employeeIds: ids.map(String),
           progress: item.type === 'github-commit' || typeof item.progress !== 'number' ? null : total,
           gain: item.completionRecord ? null : Math.max(0, total - clampProgress(item.dayStartProgress))
         });
@@ -2565,7 +3032,15 @@
 
     var stats = Object.create(null);
     rows.forEach(function (row) {
-      if (!row.head) row.filters.forEach(function (key) { stats[key] = (stats[key] || 0) + 1; });
+      if (row.head) return;
+      row.projectIds = [String(row.projectId || '')];
+      var task = row.taskId && tasksById[String(row.taskId)];
+      row.taskContext = getGraphTaskContext(task, tasksById, dependentsById);
+      if (task && Array.isArray(task.projectIds)) task.projectIds.forEach(function (id) {
+        id = String(id);
+        if (id && row.projectIds.indexOf(id) < 0) row.projectIds.push(id);
+      });
+      row.filters.forEach(function (key) { stats[key] = (stats[key] || 0) + 1; });
     });
     var visibleRows = rows.filter(function (row) { return row.head || !isGraphRowHidden(row); });
     // Tageskoepfe ohne sichtbare Eintraege entfallen
@@ -2585,8 +3060,7 @@
     var slotEnds = [];
     lanes.slice().sort(function (a, b) { return a.first - b.first; }).forEach(function (lane) {
       var slot = slotEnds.findIndex(function (end) { return end < lane.first; });
-      if (slot < 0 && slotEnds.length < GRAPH_MAX_LANES) slot = slotEnds.length;
-      if (slot < 0) slot = slotEnds.indexOf(Math.min.apply(null, slotEnds));
+      if (slot < 0) slot = slotEnds.length;
       slotEnds[slot] = Math.max(slotEnds[slot] === undefined ? -1 : slotEnds[slot], lane.last);
       lane.slot = slot;
       lane.color = GRAPH_LANE_COLORS[slot % GRAPH_LANE_COLORS.length];
@@ -2613,9 +3087,104 @@
     }
     var graph = document.createElement('div');
     graph.className = 'calendar-gitgraph';
-    graph.setAttribute('role', 'list');
     graph.style.setProperty('--graph-lanes', slotCount);
     var firstNodeRow = rows.findIndex(function (r) { return !r.head; });
+    var graphEntries = [];
+    var explorer = document.createElement('section');
+    explorer.className = 'calendar-gitgraph-explorer';
+    explorer.setAttribute('aria-label', 'Zusammenhaenge im Arbeitsfluss');
+    var pinned = null;
+
+    function projectIdsFor(row) {
+      return row.projectIds;
+    }
+
+    function matches(row, selection) {
+      if (!selection) return false;
+      if (selection.kind === 'task') return !!row.taskId && String(row.taskId) === selection.id;
+      if (selection.kind === 'project') return projectIdsFor(row).indexOf(selection.id) !== -1;
+      if (selection.kind === 'employee') return selection.id ? row.employeeIds.indexOf(selection.id) !== -1 : !row.employeeIds.length;
+      return selection.kind === 'date' && row.date === selection.id;
+    }
+
+    function highlight(selection) {
+      graphEntries.forEach(function (entry) {
+        var match = matches(entry.row, selection);
+        entry.el.classList.toggle('is-related', match);
+        entry.el.classList.toggle('is-unrelated', !!selection && !match);
+      });
+    }
+
+    function renderExplorer(row) {
+      explorer.innerHTML = '';
+      var heading = document.createElement('div');
+      heading.className = 'calendar-gitgraph-explorer-heading';
+      heading.textContent = row ? 'Zusammenhaenge erkunden' : 'Zusammenhaenge erkunden · Eintrag beruehren oder fokussieren';
+      explorer.appendChild(heading);
+      var description = document.createElement('p');
+      description.className = 'calendar-gitgraph-explorer-description';
+      description.textContent = row
+        ? row.title + ' · ' + getDisplayDate(row.date) + ' · ' + row.badge
+        : 'Eintrag beruehren oder fokussieren, um Aufgabe, Projekt, Mitarbeiter oder Tag hervorzuheben. Ein Klick oeffnet die Aufgabe oder das Ereignis.';
+      explorer.appendChild(description);
+      if (!row) return;
+      var controls = document.createElement('div');
+      controls.className = 'calendar-gitgraph-explorer-controls';
+      function addChoice(kind, id, label, title) {
+        var button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'calendar-gitgraph-explore-choice';
+        button.textContent = label;
+        button.title = title;
+        button.setAttribute('aria-pressed', pinned && pinned.kind === kind && pinned.id === id ? 'true' : 'false');
+        button.addEventListener('click', function () {
+          pinned = { kind: kind, id: id, label: label };
+          highlight(pinned);
+          renderExplorer(row);
+          var next = explorer.querySelector('[aria-pressed="true"]');
+          if (next) next.focus();
+        });
+        controls.appendChild(button);
+      }
+      if (row.taskId) addChoice('task', String(row.taskId), 'Aufgabe', 'Alle sichtbaren Eintraege dieser Aufgabe hervorheben');
+      projectIdsFor(row).forEach(function (id) {
+        addChoice('project', id, 'Projekt: ' + (getProjectLabel(id, 'Unbekanntes Projekt') || 'Ohne Projekt'),
+          'Sichtbare Eintraege dieses Projekts hervorheben; weitere Projektzuordnungen entsprechen dem aktuellen Aufgabenstand');
+      });
+      (row.employeeIds.length ? row.employeeIds : ['']).forEach(function (id) {
+        addChoice('employee', id, 'Mitarbeiter: ' + (id ? getEmployeeName(id) : 'Nicht zugewiesen'),
+          'Sichtbare Eintraege mit dieser historischen Zuordnung hervorheben');
+      });
+      addChoice('date', row.date, 'Tag: ' + getDisplayDate(row.date), 'Sichtbare Eintraege dieses Tages hervorheben');
+      var reset = document.createElement('button');
+      reset.type = 'button';
+      reset.className = 'calendar-gitgraph-explore-reset';
+      reset.textContent = 'Hervorhebung loesen';
+      reset.disabled = !pinned;
+      reset.addEventListener('click', function () {
+        pinned = null;
+        highlight(null);
+        renderExplorer(row);
+        var firstChoice = explorer.querySelector('button');
+        if (firstChoice) firstChoice.focus();
+      });
+      controls.appendChild(reset);
+      explorer.appendChild(controls);
+      if (pinned) {
+        var matching = graphEntries.filter(function (entry) { return matches(entry.row, pinned); });
+        var dates = matching.map(function (entry) { return entry.row.date; }).sort();
+        var summary = document.createElement('p');
+        summary.className = 'calendar-gitgraph-explorer-summary';
+        summary.setAttribute('role', 'status');
+        summary.textContent = pinned.label + ': ' + matching.length + ' von ' + graphEntries.length + ' sichtbaren Eintraegen' +
+          (dates.length ? ' · ' + getDisplayDate(dates[0]) + (dates[0] !== dates[dates.length - 1] ? ' – ' + getDisplayDate(dates[dates.length - 1]) : '') : '');
+        explorer.appendChild(summary);
+      }
+      var note = document.createElement('small');
+      note.className = 'calendar-gitgraph-explorer-note';
+      note.textContent = 'Nur sichtbare Eintraege im gewaehlten Monat. Weitere Projektzuordnungen zeigen den aktuellen Aufgabenstand; Mitarbeiterzuordnungen stammen aus der jeweiligen Aktivitaet.';
+      explorer.appendChild(note);
+    }
 
     rows.forEach(function (row, i) {
       var el = document.createElement(row.head ? 'div' : 'button');
@@ -2623,8 +3192,21 @@
       el.style.setProperty('--row-index', Math.min(i, 30));
       if (!row.head) {
         el.type = 'button';
-        el.title = row.commit ? 'Aufgabe und Commit anzeigen' : 'Aufgabe anzeigen';
+        var openLabel = row.taskId && tasksById[String(row.taskId)] ? (row.commit ? 'Aufgabe und Commit oeffnen' : 'Aufgabe oeffnen') : (row.eventId ? 'Ereignis oeffnen' : 'Aufgabe oeffnen');
+        el.title = openLabel + (row.taskContext.length ? ' · Aktueller Aufgabenstand: ' + row.taskContext.map(function (item) { return item.title; }).join(' · ') : '');
+        el.setAttribute('aria-label', row.title + ', ' + row.badge + ', ' + getDisplayDate(row.date) +
+          (row.taskContext.length ? '. Aktueller Aufgabenstand: ' + row.taskContext.map(function (item) { return item.title; }).join('. ') : '') + '. ' + openLabel + '.');
         el.addEventListener('click', function () { openWorkflowGraphRow(row); });
+        el.addEventListener('mouseenter', function () {
+          if (!pinned) { highlight(row.taskId ? { kind: 'task', id: String(row.taskId) } : null); renderExplorer(row); }
+        });
+        el.addEventListener('mouseleave', function () { if (!pinned) highlight(null); });
+        el.addEventListener('focus', function () {
+          if (!pinned) highlight(row.taskId ? { kind: 'task', id: String(row.taskId) } : null);
+          renderExplorer(row);
+        });
+        el.addEventListener('blur', function () { if (!pinned) highlight(null); });
+        graphEntries.push({ row: row, el: el });
       }
       var details = document.createElement('span');
       details.className = 'calendar-gitgraph-details';
@@ -2671,11 +3253,17 @@
               return '<span class="calendar-gitgraph-label" style="--label-color:' + label.color + '" title="Label: ' + escapeHtml(label.name) + '">' + escapeHtml(label.name) + '</span>';
             }).join('') + '</span>' : '') +
           (row.progress !== undefined && row.progress !== null
-            ? '<span class="calendar-gitgraph-progress" title="Gesamt ' + row.progress + '%' + (row.gain === null ? '' : ' | Plus +' + row.gain + '%') + '"><span style="width:' + row.progress + '%"></span></span>' : '');
+            ? '<span class="calendar-gitgraph-progress" title="Gesamt ' + row.progress + '%' + (row.gain === null ? '' : ' | Plus +' + row.gain + '%') + '"><span style="width:' + row.progress + '%"></span></span>' : '') +
+          (row.taskContext.length ? '<span class="calendar-gitgraph-task-context"><span class="calendar-gitgraph-context-caption">Aktuell</span>' +
+            row.taskContext.map(function (item) {
+              return '<span class="calendar-gitgraph-context-chip" title="' + escapeHtml(item.title) + '">' + escapeHtml(item.text) + '</span>';
+            }).join('') + '</span>' : '');
       }
       el.appendChild(body);
       graph.appendChild(el);
     });
+    renderExplorer(null);
+    wrapper.appendChild(explorer);
     wrapper.appendChild(graph);
     workflowGraphCache = { signature: signature, node: wrapper };
     listEl.appendChild(wrapper);

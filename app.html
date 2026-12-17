@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,400,0,0" rel="stylesheet">
-<link rel="stylesheet" href="styles.css?v=20261214a">
+<link rel="stylesheet" href="styles.css?v=20261217f">
 <link rel="stylesheet" href="theme-override.css?v=20261217i">
 <!-- Data Layer -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.js"></script>
@@ -53,7 +53,7 @@
 <!-- Feature Modules (alphabetical) -->
 <script src="modules/analytics.js?v=20261117c"></script>
 <script src="modules/videoconf.js?v=20261125a"></script>
-<script src="modules/calendar.js?v=20261217d"></script>
+<script src="modules/calendar.js?v=20261217i"></script>
 <script src="modules/dashboard.js?v=20261214b"></script>
 <script src="modules/documentation.js?v=20261123c"></script>
 <script src="modules/employees.js?v=20261123d"></script>
@@ -617,6 +617,12 @@
       <div class="calendar-type-legend" id="calendar-type-legend" role="group" aria-label="Terminarten filtern"></div>
       <div id="calendar-start-plan-conflicts" class="calendar-start-plan-conflicts hidden" aria-live="polite"></div>
       <div class="calendar-pending-invites dashboard-invites hidden" id="calendar-pending-invites" aria-live="polite"></div>
+      <div id="calendar-flow-legend" class="calendar-flow-legend hidden">
+        <span><i class="calendar-flow-legend-line" aria-hidden="true"></i> Verlauf derselben Aufgabe</span>
+        <span><i class="calendar-flow-legend-line is-dependency" aria-hidden="true"></i> Hinterlegte Abhängigkeit</span>
+        <span>Nur sichtbare Einträge werden verbunden · Wochenwechsel und weitere Tage im Aufgabenverlauf</span>
+      </div>
+      <div id="calendar-flow-insight" class="calendar-flow-insight hidden" role="status" aria-live="polite"></div>
       <div class="calendar-grid" id="calendar-grid"></div>
       <div class="calendar-events-list" id="calendar-events-list"></div>
     </section>
