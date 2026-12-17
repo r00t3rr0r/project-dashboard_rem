@@ -957,6 +957,9 @@ function applyProjectStart(projectId,milestones){
   var queueTasks=(draft.queuedTasks||[]).slice();
   var queueEvents=(draft.queuedEvents||[]).slice();
   var createdTasks=[];
+  var createdByPlanId={};
+  var plannedDependencies=[];
+  if(window.StartPlanLogic&&window.StartPlanLogic.items(draft).some(function(entry){return !!entry.item.planDependencyId;}))window.StartPlanLogic.validate(draft);
 
   queueTasks.sort(function(a,b){
     var aSeq=Number(a&&a.sequenceIndex||0)||0;
@@ -1005,7 +1008,20 @@ function applyProjectStart(projectId,milestones){
       notes:Array.isArray(item.notes)?item.notes.slice():[]
     };
     var created=window.DataLayer.createTask(payload);
-    if(created)createdTasks.push(created);
+    if(created){
+      createdTasks.push(created);
+      if(item.id)createdByPlanId[String(item.id)]=created;
+      if(String(item.planDependencyId||'').indexOf('task:')===0)plannedDependencies.push({task:created,predecessor:String(item.planDependencyId).slice(5)});
+    }
+  });
+
+  plannedDependencies.forEach(function(link){
+    var predecessor=createdByPlanId[link.predecessor];
+    if(!predecessor||!predecessor.id)return;
+    var dependencyIds=Array.isArray(link.task.dependencyTaskIds)?link.task.dependencyTaskIds.slice():[];
+    if(dependencyIds.indexOf(predecessor.id)===-1)dependencyIds.push(predecessor.id);
+    link.task.dependencyTaskIds=dependencyIds;
+    window.DataLayer.updateTask(link.task);
   });
 
   queueEvents.forEach(function(item){
@@ -2338,8 +2354,11 @@ function renderProjectStartPlanInline(project,canEdit,menuHtml){
   if(project.github&&project.github.url)chips.push(renderProjectBranches(project));
 
   var actions='';
+  if(!hasProjectEverStarted(project)){
+    actions+='<button type="button" class="btn btn-secondary project-card-head-inline-btn" data-action="open-start-plan" data-id="'+escapeHtml(project.id)+'" '+(canEdit?'':'disabled')+'>Startvorlage planen</button>';
+  }
   if(showStartTemplate){
-    actions=''
+    actions+=''
       +'<button class="btn btn-primary project-card-head-inline-btn" data-action="start-project" data-id="'+escapeHtml(project.id)+'" '+(canEdit?'':'disabled')+'>Projektstart & Meilensteine</button>';
   }
   if(isProjectKnowledgeAdmin()&&project.github&&project.github.url){
@@ -12665,6 +12684,37 @@ function bindListActions(){
       startProjectWithMilestones(projectId).catch(function(err){
         notify('Projektstart fehlgeschlagen: '+(err&&err.message?err.message:String(err)),'error');
       });
+      return;
+    }
+
+    if(action==='open-start-plan'){
+      if(!canEdit||!project||hasProjectEverStarted(project)){notify('Die Startvorlage kann nicht bearbeitet werden.','error');return;}
+      if(!window.StartPlanUI){notify('Die Planungsoberfläche konnte nicht geladen werden.','error');return;}
+      window.StartPlanUI.open(projectId,{generateMilestones:function(id){
+        var current=window.DataLayer.getProjectById(id);
+        if(!current)return Promise.reject(new Error('Projekt nicht gefunden.'));
+        return postJsonWithFallback('/api/ai/project-milestones-draft',buildMilestonePromptPayload(current)).then(function(body){
+          var result=body&&body.draft&&typeof body.draft==='object'?body.draft:{};
+          return (Array.isArray(result.milestones)?result.milestones:[]).map(function(item,index){return normalizeMilestoneItem(item,index);});
+        });
+      },generateSchedule:function(id,plan){
+        var current=window.DataLayer.getProjectById(id);
+        if(!current)return Promise.reject(new Error('Projekt nicht gefunden.'));
+        var entries=window.StartPlanLogic.items(plan).map(function(entry){return {
+          id:window.StartPlanLogic.key(entry),kind:entry.kind,title:entry.item.title,
+          date:window.StartPlanLogic.date(entry),end:entry.kind==='task'&&entry.item.schedule&&entry.item.schedule.rangeEnd||'',
+          predecessor:window.StartPlanLogic.predecessor(entry),effortHours:entry.item.effortHours||0
+        };});
+        var prompt='Plane ausschliesslich Aufgaben ohne Datum anhand von Projektkontext, Aufwand und Vorgaengern. '
+          +'Nutze das heutige Datum als fruehesten Planungstag. Erfinde keine festen Zusagen; Daten sind Vorschlaege. '
+          +'Antworte nur als JSON: {"summaryMarkdown":"Annahmen","task":{},"taskSuggestions":[],"events":[{"title":"task:EXAKTE_ID","date":"YYYY-MM-DD","type":"task"}]}. '
+          +'Jeder events.title muss exakt der ID einer unterminierten Aufgabe entsprechen. Keine bestehenden Termine verschieben. '
+          +'Vorgaenger muessen am gleichen oder einem frueheren Tag enden. Heute: '+new Date().toLocaleDateString('sv-SE')+'\nProjekt: '+getProjectTitle(current)+'\nPlan: '+JSON.stringify(entries);
+        return postJsonWithFallback('/api/ai/meeting-task-draft',{projectId:id,projectTitle:getProjectTitle(current),draftInput:'Terminvorschlaege fuer unterminierte Aufgaben',promptConfig:{prompt:prompt,temperature:0.2},options:{scheduleMode:'auto'}}).then(function(body){
+          var result=body&&body.draft||{};
+          return (Array.isArray(result.events)?result.events:[]).map(function(item){return {id:String(item.title||''),date:String(item.date||'')};});
+        });
+      }});
       return;
     }
 

@@ -35,6 +35,12 @@ Lehnt GitHub einen Token mit 401 ab, versuchen Repository- und Commit-Abrufe die
 
 Beim Import von GitHub-Commits wird ein vorhandener GitHub-Login zugeordnet. Fehlt der Login, wird ein eindeutiger Commit-Alias vorgeschlagen; dieser darf auch dem Mitarbeiternamen entsprechen. Mehrdeutige oder unbekannte Autoren müssen manuell zugewiesen werden.
 
+## Startvorlagen planen
+
+In der Projektzentrale öffnet **Startvorlage planen** für noch nicht gestartete Projekte den Zeitstrahl und den Kalender. Aufgaben, Termine und Meilensteine lassen sich anlegen, bearbeiten und terminieren. Beim Verschieben werden verknüpfte Nachfolger mit demselben Tagesabstand verschoben; die Änderung muss vor dem Speichern bestätigt werden. Einträge ohne Datum behalten ihren unterminierten Zustand, bis ein Datum festgelegt wird.
+
+Pro Eintrag kann ein Vorgänger in der Startvorlage gewählt werden. Beim Projektstart werden Verknüpfungen zwischen Aufgaben als Aufgabenabhängigkeiten übernommen; Verknüpfungen zu Terminen und Meilensteinen gelten nur innerhalb der Startvorlage. KI-Terminierung schlägt Daten für unterminierte Aufgaben vor, KI-Meilensteine erstellt neue Meilensteinvorschläge. Beide benötigen eine konfigurierte KI und müssen vor der Übernahme geprüft werden.
+
 ## Quickstart
 
 ### Empfohlen: Storage-Server (All-in-One)

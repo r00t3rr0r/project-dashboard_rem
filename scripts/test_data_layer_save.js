@@ -43,6 +43,44 @@ function kvServer(failPosts){
   return state;
 }
 
+test('Startvorlage behält Vorgänger und Terminteilnehmer bei der Projektnormalisierung',async()=>{
+  const server=kvServer(0);
+  const data=makeDataLayer(server.handler);
+  data.createProject({id:'p1',title:'Projekt',executionPlanDraft:{
+    queuedTasks:[{id:'a',title:'Aufgabe',planDependencyId:'milestone:m'}],
+    queuedEvents:[{id:'e',title:'Termin',planDependencyId:'task:a',attendeeIds:['person']}],
+    milestoneDraft:{items:[{id:'m',title:'Meilenstein',planDependencyId:'event:e'}]}
+  }});
+  const draft=data.getProjectById('p1').executionPlanDraft;
+  assert.equal(draft.queuedTasks[0].planDependencyId,'milestone:m');
+  assert.equal(draft.queuedEvents[0].planDependencyId,'task:a');
+  assert.deepEqual(Array.from(draft.queuedEvents[0].attendeeIds),['person']);
+  assert.equal(draft.milestoneDraft.items[0].planDependencyId,'event:e');
+  assert.equal((await data.confirmProjectSave()).ok,true);
+  const saved=JSON.parse(server.stored)[0].executionPlanDraft;
+  assert.equal(saved.queuedTasks[0].planDependencyId,'milestone:m');
+  assert.equal(saved.queuedEvents[0].planDependencyId,'task:a');
+  assert.equal(saved.milestoneDraft.items[0].planDependencyId,'event:e');
+});
+
+test('Projektstart übernimmt Startvorlagen-Abhängigkeiten in den echten DataLayer',()=>{
+  const server=kvServer(0);
+  const data=makeDataLayer(server.handler);
+  data.createProject({id:'p1',title:'Projekt',status:'planning',executionPlanDraft:{
+    queuedTasks:[{id:'a',title:'A',sequenceIndex:1,planDependencyId:'task:b'},{id:'b',title:'B',sequenceIndex:2}],
+    queuedEvents:[],milestoneDraft:{items:[]}
+  }});
+  require('../modules/start-plan.js');
+  const window={location:{origin:'http://localhost'},DataLayer:data,StartPlanLogic:globalThis.StartPlanLogic};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/projects.js'),'utf8')
+    .replace('window[NAMESPACE]={','window[NAMESPACE]={_test:{start:applyProjectStart},');
+  vm.runInNewContext(source,{window,console,URL,Date,document:{readyState:'loading',addEventListener(){}}});
+  window.ProjectsModule._test.start('p1',[]);
+  const taskA=data.getTasks().find(task=>task.title==='A');
+  const taskB=data.getTasks().find(task=>task.title==='B');
+  assert.ok(taskA.dependencyTaskIds.includes(taskB.id));
+});
+
 test('confirmProjectSave sendet einen unbestätigten Projektstand erneut und meldet jeden Schritt',async()=>{
   // Each attempt tries both KV endpoints (relative path and origin URL); the first two attempts fail completely.
   const server=kvServer(4);

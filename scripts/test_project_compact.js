@@ -69,6 +69,12 @@ test('project center keeps one selected detail and falls back when the selection
   assert.equal(h.list.selectedId, 'one');
 });
 
+test('empty planning projects expose the start template planner', () => {
+  const h = harness([{id:'one',title:'Alpha',status:'planning'}], []);
+  h.render();
+  assert.match(h.list.html, /data-action="open-start-plan" data-id="one"/);
+});
+
 test('project selection colors follow the calendar mapping even when the display order changes', () => {
   const projects = [{id:'one', title:'Alpha'}, {id:'two', title:'Beta'}, {id:'three', title:'Gamma'}];
   const tasks = [];

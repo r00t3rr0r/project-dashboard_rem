@@ -1954,6 +1954,8 @@
       startTime: typeof entry.startTime === 'string' ? entry.startTime : '',
       endTime: typeof entry.endTime === 'string' ? entry.endTime : '',
       type: typeof entry.type === 'string' && entry.type ? entry.type : 'meeting',
+      planDependencyId: typeof entry.planDependencyId === 'string' ? entry.planDependencyId : '',
+      attendeeIds: Array.isArray(entry.attendeeIds) ? entry.attendeeIds.filter(Boolean) : [],
       source: typeof entry.source === 'string' && entry.source ? entry.source : 'ai'
     };
   }
@@ -1972,6 +1974,7 @@
       sequenceIndex: normalizeTaskSequenceIndex(entry.sequenceIndex),
       dependsOnPrevious: !!entry.dependsOnPrevious,
       chainWithPrevious: !!entry.chainWithPrevious,
+      planDependencyId: typeof entry.planDependencyId === 'string' ? entry.planDependencyId : '',
       externalDependencyTaskId: typeof entry.externalDependencyTaskId === 'string' ? entry.externalDependencyTaskId : '',
       subtasks: Array.isArray(entry.subtasks) ? entry.subtasks.filter(Boolean) : [],
       notes: Array.isArray(entry.notes) ? entry.notes : [],
