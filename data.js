@@ -1951,6 +1951,8 @@
       title: typeof entry.title === 'string' ? entry.title.trim() : '',
       description: typeof entry.description === 'string' ? entry.description.trim() : '',
       date: typeof entry.date === 'string' ? entry.date : '',
+      endDate: typeof entry.endDate === 'string' ? entry.endDate : '',
+      allDay: !!entry.allDay,
       startTime: typeof entry.startTime === 'string' ? entry.startTime : '',
       endTime: typeof entry.endTime === 'string' ? entry.endTime : '',
       type: typeof entry.type === 'string' && entry.type ? entry.type : 'meeting',

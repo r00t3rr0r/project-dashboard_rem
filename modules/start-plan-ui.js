@@ -187,7 +187,7 @@ function open(projectId,options){
     days.forEach(function(value){html+='<div class="start-plan-day-head'+(value===today()?' is-today':'')+'">'+Number(value.slice(-2))+'<small>'+new Date(value+'T12:00:00').toLocaleDateString('de-DE',{weekday:'short'})+'</small></div>';});
     if(!entries.length)html+='<div class="start-plan-empty-row">Noch keine terminierten Einträge.</div>';
     entries.forEach(function(entry){
-      var first=logic.date(entry),end=entry.kind==='task'&&entry.item.schedule&&entry.item.schedule.rangeEnd||first;
+      var first=logic.date(entry),end=entry.kind==='task'&&entry.item.schedule&&entry.item.schedule.rangeEnd||entry.item.endDate||first;
       var visibleDays=days.filter(function(value){return value>=first&&value<=end;});
       var meta=eventMeta(entry);
       html+='<div class="start-plan-timeline-label"><span class="start-plan-kind is-'+entry.kind+'" style="--plan-color:'+escapeHtml(meta.color)+'">'+escapeHtml(entry.kind==='milestone'?'Meilenstein':meta.label)+'</span><button type="button" data-select="'+escapeHtml(logic.key(entry))+'">'+escapeHtml(entry.item.title||'Ohne Titel')+'</button>'+(itemDetails(entry)?'<small title="'+escapeHtml(itemDetails(entry))+'">'+escapeHtml(itemDetails(entry))+'</small>':'')+'</div>';
@@ -207,7 +207,7 @@ function open(projectId,options){
     calendar=new window.FullCalendar.Calendar(visual.querySelector('.start-plan-calendar'),{
       initialView:'dayGridMonth',initialDate:month,locale:'de',firstDay:1,headerToolbar:false,height:'auto',editable:true,droppable:true,eventDurationEditable:false,dayMaxEvents:true,
       events:logic.items(draft).filter(function(entry){return !!logic.date(entry)&&visible(entry);}).map(function(entry){
-        var end=entry.kind==='task'&&entry.item.schedule&&entry.item.schedule.rangeEnd;
+        var end=entry.kind==='task'&&entry.item.schedule&&entry.item.schedule.rangeEnd||entry.item.endDate;
         return {id:logic.key(entry),title:(entry.item.title||'Ohne Titel')+(itemDetails(entry)?' · '+itemDetails(entry):''),start:logic.date(entry),end:end?logic.addDays(end,1):undefined,allDay:true,classNames:['is-'+entry.kind],extendedProps:{color:eventMeta(entry).color,details:itemDetails(entry)}};
       }).concat(calendarContext()),
       eventDidMount:function(info){info.el.style.setProperty('--plan-color',info.event.extendedProps.color);if(info.event.extendedProps.details)info.el.title=info.event.title;},
@@ -233,10 +233,10 @@ function open(projectId,options){
     var scheduleMode=['none','deadline','fixed','range','asap'].indexOf(schedule.mode)!==-1?schedule.mode:'none';
     var optionsHtml='<option value="">Kein Vorgänger</option>'+logic.items(draft).filter(function(other){return logic.key(other)!==selected;}).map(function(other){var id=logic.key(other);return '<option value="'+escapeHtml(id)+'"'+(dependency===id?' selected':'')+'>'+escapeHtml(labels[other.kind]+': '+(other.item.title||'Ohne Titel'))+'</option>';}).join('');
     var employees=window.DataLayer.getEmployees?window.DataLayer.getEmployees():[];
-    var assigned=(Array.isArray(item.assigneeIds)?item.assigneeIds:[]).concat(item.assigneeId||[]).map(String).filter(function(id,index,list){return id&&list.indexOf(id)===index;});
+    var assigned=(entry.kind==='task'?(Array.isArray(item.assigneeIds)?item.assigneeIds:[]).concat(item.assigneeId||[]):(Array.isArray(item.attendeeIds)?item.attendeeIds:[])).map(String).filter(function(id,index,list){return id&&list.indexOf(id)===index;});
     var employeeChoices=employees.map(function(employee){return {id:String(employee.id),name:employee.name||employee.displayName||employee.id};});
     assigned.forEach(function(id){if(!employeeChoices.some(function(employee){return employee.id===id;}))employeeChoices.push({id:id,name:'Unbekannter Mitarbeiter ('+id+')'});});
-    var employeeChecks=employeeChoices.map(function(employee){return '<label class="start-plan-check"><input type="checkbox" name="assignees" value="'+escapeHtml(employee.id)+'"'+(assigned.indexOf(employee.id)!==-1?' checked':'')+'> '+escapeHtml(employee.name)+'</label>';}).join('');
+    var employeeChecks=employeeChoices.map(function(employee){return '<label class="start-plan-check"><input type="checkbox" name="'+(entry.kind==='task'?'assignees':'attendees')+'" value="'+escapeHtml(employee.id)+'"'+(assigned.indexOf(employee.id)!==-1?' checked':'')+'> '+escapeHtml(employee.name)+'</label>';}).join('');
     var availableLabels=window.DataLayer.getLabels?window.DataLayer.getLabels():[];
     var selectedLabels=(Array.isArray(item.labels)?item.labels:[]).map(function(value){
       var match=availableLabels.find(function(label){return String(label.id)===String(value)||String(label.name||'').trim().toLowerCase()===String(value).trim().toLowerCase();});
@@ -252,6 +252,7 @@ function open(projectId,options){
       +(entry.kind==='task'?'<label>Terminlogik<select name="scheduleMode">'+['none','deadline','fixed','range','asap'].map(function(value){return '<option value="'+value+'"'+(scheduleMode===value?' selected':'')+'>'+({none:'Kein Termin',deadline:'Deadline',fixed:'Fester Termin',range:'Zeitraum',asap:'Umgehend'})[value]+'</option>';}).join('')+'</select></label>':'')
       +'<div class="start-plan-form-row"><label><span data-date-label>'+((entry.kind==='task'&&scheduleMode==='deadline')?'Frist':'Datum')+'</span><input type="date" name="date" value="'+escapeHtml(logic.date(entry))+'"></label>'+(entry.kind==='task'?'<label>Ende<input type="date" name="end" value="'+escapeHtml(schedule.rangeEnd||'')+'"></label>':'<label>Uhrzeit<input type="time" name="time" value="'+escapeHtml(item.startTime||'')+'"></label>')+'</div>'
       +(entry.kind==='task'?'<div class="start-plan-form-row"><label>Aufwand (h)<input type="number" min="0" step="0.5" name="effort" value="'+escapeHtml(item.effortHours||0)+'"></label><label>Priorität<select name="priority">'+['low','medium','high','blocker'].map(function(value){return '<option value="'+value+'"'+((item.priority||'medium')===value?' selected':'')+'>'+({low:'Niedrig',medium:'Mittel',high:'Hoch',blocker:'Blocker'})[value]+'</option>';}).join('')+'</select></label></div><label>Dringlichkeit<select name="urgency">'+['low','normal','high','critical'].map(function(value){return '<option value="'+value+'"'+((item.urgency||'normal')===value?' selected':'')+'>'+({low:'Niedrig',normal:'Normal',high:'Hoch',critical:'Kritisch'})[value]+'</option>';}).join('')+'</select></label><fieldset class="start-plan-choice-group"><legend>Mitarbeiter</legend><div class="start-plan-choices">'+(employeeChecks||'<span>Keine Mitarbeiter vorhanden</span>')+'</div></fieldset><fieldset class="start-plan-choice-group"><legend>Labels</legend><div class="start-plan-choices">'+(labelChecks||'<span>Keine Labels vorhanden</span>')+'</div></fieldset><fieldset class="start-plan-subtasks"><legend>Teilaufgaben</legend><div class="start-plan-subtask-list">'+subtasks+'</div><button type="button" class="btn btn-secondary" data-action="add-subtask"><span class="material-symbols-rounded" aria-hidden="true">add</span> Teilaufgabe</button></fieldset>':'<label>Ende<input type="time" name="endTime" value="'+escapeHtml(item.endTime||'')+'"></label>'+(entry.kind==='event'?'<label>Termintyp<select name="type">'+['meeting','deadline','release','task','other'].map(function(value){return '<option value="'+value+'"'+((item.type||'meeting')===value?' selected':'')+'>'+({meeting:'Meeting',deadline:'Frist',release:'Release',task:'Aufgabe',other:'Sonstiges'})[value]+'</option>';}).join('')+'</select></label>':''))
+      +(entry.kind!=='task'?'<label>Enddatum<input type="date" name="eventEnd" value="'+escapeHtml(item.endDate||'')+'"></label><label class="start-plan-check"><input type="checkbox" name="allDay"'+(item.allDay?' checked':'')+'> Ganztägig</label><fieldset class="start-plan-choice-group"><legend>Teilnehmer</legend><div class="start-plan-choices">'+(employeeChecks||'<span>Keine Mitarbeiter vorhanden</span>')+'</div></fieldset>':'')
       +(entry.kind==='task'?'<fieldset class="start-plan-notes"><legend>Notizen</legend><div class="start-plan-note-list">'+notes+'</div><button type="button" class="btn btn-secondary" data-action="add-note"><span class="material-symbols-rounded" aria-hidden="true">add</span> Notiz</button></fieldset>':'')
       +'<label>Vorgänger<select name="dependency">'+optionsHtml+'</select></label><div class="start-plan-form-actions"><button type="button" class="btn btn-secondary" data-action="discard">Verwerfen</button><button type="submit" class="btn btn-primary">Änderungen speichern</button></div></form>';
   }
@@ -309,15 +310,21 @@ function open(projectId,options){
   function saveForm(form){
     var entry=find(selected);if(!entry)return;
     var data=new FormData(form),title=String(data.get('title')||'').trim(),date=String(data.get('date')||''),end=String(data.get('end')||'');
+    var eventEnd=String(data.get('eventEnd')||'');
     var scheduleMode=String(data.get('scheduleMode')||'none');
     if(!title){message('Bitte einen Titel eingeben.',true);return;}
     if(entry.kind==='task'&&date&&logic.date(entry)&&date!==logic.date(entry)&&entry.item.schedule&&end&&end===entry.item.schedule.rangeEnd){
       var delta=Math.round((Date.parse(date+'T00:00:00Z')-Date.parse(logic.date(entry)+'T00:00:00Z'))/86400000);
-      end=logic.addDays(end,delta);
+      if(isFinite(delta))end=logic.addDays(end,delta);
     }
     if(end&&(!date||end<date)){message('Das Ende muss am oder nach dem Start liegen.',true);return;}
+    if(entry.kind!=='task'&&eventEnd&&date&&logic.date(entry)&&date!==logic.date(entry)&&eventEnd===entry.item.endDate){
+      var eventDelta=Math.round((Date.parse(date+'T00:00:00Z')-Date.parse(logic.date(entry)+'T00:00:00Z'))/86400000);
+      if(isFinite(eventDelta))eventEnd=logic.addDays(eventEnd,eventDelta);
+    }
+    if(eventEnd&&(!date||eventEnd<date)){message('Das Enddatum muss am oder nach dem Start liegen.',true);return;}
     if(entry.kind==='task'&&((scheduleMode==='deadline'||scheduleMode==='fixed')&&!date||scheduleMode==='range'&&(!date||!end))){message('Bitte die Daten für die gewählte Terminlogik ausfüllen.',true);return;}
-    if(entry.kind!=='task'&&data.get('time')&&data.get('endTime')&&data.get('endTime')<=data.get('time')){message('Die Endzeit muss nach der Startzeit liegen.',true);return;}
+    if(entry.kind!=='task'&&(!eventEnd||eventEnd===date)&&data.get('time')&&data.get('endTime')&&data.get('endTime')<=data.get('time')){message('Die Endzeit muss nach der Startzeit liegen.',true);return;}
     if(entry.kind==='task'&&Array.prototype.some.call(form.querySelectorAll('[data-subtask-title]'),function(input){return !input.value.trim();})){message('Bitte alle Teilaufgaben benennen oder leere Einträge entfernen.',true);return;}
     if(entry.kind==='task'&&Array.prototype.some.call(form.querySelectorAll('[data-note-text]'),function(input){return !input.value.trim();})){message('Bitte alle Notizen ausfüllen oder leere Einträge entfernen.',true);return;}
     try{
@@ -353,7 +360,7 @@ function open(projectId,options){
           else if(scheduleMode==='fixed')target.schedule.fixedAt=date;
           else if(scheduleMode==='range'){target.schedule.rangeStart=date;target.schedule.rangeEnd=end;}
         }
-      }else{target.date=date;target.startTime=String(data.get('time')||'');target.endTime=String(data.get('endTime')||'');if(entry.kind==='event')target.type=String(data.get('type')||'meeting');if(target.startDate)target.startDate=date;}
+      }else{target.date=date;target.endDate=eventEnd;target.allDay=!!data.get('allDay');target.attendeeIds=data.getAll('attendees').map(String);target.startTime=String(data.get('time')||'');target.endTime=String(data.get('endTime')||'');if(entry.kind==='event')target.type=String(data.get('type')||'meeting');if(target.startDate)target.startDate=date;}
       if(entry.kind==='milestone')result.draft.milestoneDraft.status='ready';
       logic.validate(result.draft);
       var capacityChanged=entry.kind==='task'&&(date!==logic.date(entry)||Number(target.effortHours||0)!==Number(entry.item.effortHours||0)||JSON.stringify(itemPeople({kind:'task',item:target}))!==JSON.stringify(itemPeople(entry)));

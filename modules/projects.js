@@ -783,6 +783,9 @@ function normalizeMilestoneItem(item,index){
     date:normalizeMilestoneDate(source.date),
     startTime:normalizeMilestoneTime(source.startTime),
     endTime:normalizeMilestoneTime(source.endTime),
+    endDate:normalizeMilestoneDate(source.endDate),
+    allDay:!!source.allDay,
+    attendeeIds:Array.isArray(source.attendeeIds)?source.attendeeIds.slice():[],
     type:'release'
   };
 }
@@ -848,7 +851,7 @@ function openMilestoneReviewDialog(project,milestoneDraft){
       if(!list.length)list=[normalizeMilestoneItem({},0)];
       return list.map(function(item,idx){
         return ''
-          +'<article class="infohub-card" data-milestone-row="'+idx+'">'
+          +'<article class="infohub-card" data-milestone-row="'+idx+'" data-milestone-id="'+escapeHtml(item.id||'')+'">'
             +'<div class="project-form-grid">'
               +'<label class="form-group"><span>Titel</span><input type="text" data-field="title" value="'+escapeHtml(item.title||'')+'"></label>'
               +'<label class="form-group"><span>Datum</span><input type="date" data-field="date" value="'+escapeHtml(item.date||'')+'"></label>'
@@ -899,11 +902,20 @@ function openMilestoneReviewDialog(project,milestoneDraft){
         var title=String(titleEl&&titleEl.value||'').trim();
         var date=normalizeMilestoneDate(dateEl&&dateEl.value||'');
         if(!title||!date)return;
+        var existing=items.find(function(item){return String(item.id||'')===String(row.getAttribute('data-milestone-id')||'');});
+        var endDate=existing&&existing.endDate||'';
+        if(endDate&&existing.date&&existing.date!==date&&window.StartPlanLogic){
+          var days=Math.round((Date.parse(date+'T00:00:00Z')-Date.parse(existing.date+'T00:00:00Z'))/86400000);
+          endDate=window.StartPlanLogic.addDays(endDate,days);
+        }
         result.push(normalizeMilestoneItem({
-          id:window.DataLayer.generateId(),
+          id:existing&&existing.id||window.DataLayer.generateId(),
           title:title,
           description:String(descEl&&descEl.value||'').trim(),
           date:date,
+          endDate:endDate,
+          allDay:!!(existing&&existing.allDay),
+          attendeeIds:existing&&existing.attendeeIds||[],
           startTime:normalizeMilestoneTime(startEl&&startEl.value||''),
           endTime:normalizeMilestoneTime(endEl&&endEl.value||'')
         },idx));
@@ -1036,6 +1048,8 @@ function applyProjectStart(projectId,milestones){
       description:item.description||'',
       date:item.date,
       startDate:item.date,
+      endDate:item.endDate||item.date,
+      allDay:!!item.allDay,
       startTime:item.startTime||'',
       endTime:item.endTime||'',
       type:item.type||'meeting',
@@ -1051,10 +1065,13 @@ function applyProjectStart(projectId,milestones){
       description:item.description||'',
       date:item.date,
       startDate:item.date,
+      endDate:item.endDate||item.date,
+      allDay:!!item.allDay,
       startTime:item.startTime||'',
       endTime:item.endTime||'',
       type:'release',
-      projectId:projectId
+      projectId:projectId,
+      attendeeIds:Array.isArray(item.attendeeIds)?item.attendeeIds.slice():[]
     });
   });
 
@@ -1762,10 +1779,15 @@ function hasProjectEverStarted(project){
   return calculateRunningProjectSummary(project).hasWork;
 }
 
+function canManageStartTemplate(project){
+  if(!project)return false;
+  var status=String(project.status||'').toLowerCase();
+  var draft=project.executionPlanDraft&&typeof project.executionPlanDraft==='object'?project.executionPlanDraft:{};
+  return (!status||['planning','draft','new'].indexOf(status)!==-1)&&!project.startDate&&!project.startedAt&&draft.status!=='applied';
+}
+
 function shouldShowProjectStartTemplate(project, projection){
-  var status=String(project&&project.status||'').toLowerCase();
-  if(status&&status!=='planning'&&status!=='draft'&&status!=='new')return false;
-  return !!(projection&&projection.hasPlan&&!hasProjectEverStarted(project));
+  return !!(projection&&projection.hasPlan&&canManageStartTemplate(project));
 }
 
 function getEmployeesForTasks(tasks){
@@ -2334,7 +2356,7 @@ function renderProjectStartPlanInline(project,canEdit,menuHtml){
   var projection=calculateProjectStartProjection(project);
   var showStartTemplate=shouldShowProjectStartTemplate(project,projection);
   var runningSummary=calculateRunningProjectSummary(project);
-  var showRunningSummary=hasProjectEverStarted(project)&&runningSummary.hasWork;
+  var showRunningSummary=!canManageStartTemplate(project)&&hasProjectEverStarted(project)&&runningSummary.hasWork;
 
   var chips=[];
   if(showStartTemplate&&(projection.counts.tasks||projection.counts.events||projection.counts.milestones)){
@@ -2359,7 +2381,7 @@ function renderProjectStartPlanInline(project,canEdit,menuHtml){
   if(project.github&&project.github.url)chips.push(renderProjectBranches(project));
 
   var actions='';
-  if(!hasProjectEverStarted(project)){
+  if(canManageStartTemplate(project)){
     actions+='<button type="button" class="btn btn-secondary project-card-head-inline-btn" data-action="open-start-plan" data-id="'+escapeHtml(project.id)+'" '+(canEdit?'':'disabled')+'>Startvorlage planen</button>';
   }
   if(showStartTemplate){
@@ -4754,6 +4776,17 @@ function selectProjectCenter(container,projectId){
     var row=card.parentElement;
     if(row&&row.classList.contains('dashboard-project-row'))row.hidden=!selected;
   });
+  return true;
+}
+
+function openProjectCenter(projectId){
+  if(!projectId||!window.DataLayer.getProjectById(projectId))return false;
+  if(window.AppShell&&typeof window.AppShell.navigateTo==='function')window.AppShell.navigateTo('projects');
+  render();
+  var container=byId('project-list');
+  if(!selectProjectCenter(container,String(projectId)))return false;
+  var card=Array.prototype.find.call(container.querySelectorAll('.project-card'),function(item){return item.getAttribute('data-project-id')===String(projectId);});
+  if(card&&card.scrollIntoView)card.scrollIntoView({block:'start'});
   return true;
 }
 
@@ -12693,7 +12726,7 @@ function bindListActions(){
     }
 
     if(action==='open-start-plan'){
-      if(!canEdit||!project||hasProjectEverStarted(project)){notify('Die Startvorlage kann nicht bearbeitet werden.','error');return;}
+      if(!canEdit||!canManageStartTemplate(project)){notify('Die Startvorlage kann nicht bearbeitet werden.','error');return;}
       if(!window.StartPlanUI){notify('Die Planungsoberfläche konnte nicht geladen werden.','error');return;}
       window.StartPlanUI.open(projectId,{generateMilestones:function(id){
         var current=window.DataLayer.getProjectById(id);
@@ -12882,6 +12915,7 @@ window[NAMESPACE]={
   bindInfoHubActions:bindInfoHubActions,
   bindProjectSelection:bindProjectSelection,
   selectProjectCenter:selectProjectCenter,
+  openProjectCenter:openProjectCenter,
   render:render,
   renderDashboardHostingStatus:function(project){return renderHostingStatus(project,true);},
   renderDashboardHostingServer:function(project){return renderHostingServerSummary(project,true);},

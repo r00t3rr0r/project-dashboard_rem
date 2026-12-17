@@ -139,6 +139,30 @@ test('Parallelplanung bleibt bis zum Projektstart mit Mitarbeiter und Termin erh
   assert.notEqual(tasks[0].assigneeId,tasks[1].assigneeId);
 });
 
+test('Projektstart übernimmt Teilnehmer und Zeiträume von Terminen und Meilensteinen',()=>{
+  const server=kvServer(0);
+  const data=makeDataLayer(server.handler);
+  data.createProject({id:'p1',title:'Projekt',status:'planning',executionPlanDraft:{
+    queuedTasks:[],queuedEvents:[{id:'event',title:'Workshop',date:'2026-03-02',endDate:'2026-03-03',allDay:true,attendeeIds:['one']}],
+    milestoneDraft:{items:[{id:'milestone',title:'Abnahme',date:'2026-03-04',endDate:'2026-03-05',allDay:true,attendeeIds:['two']}]}
+  }});
+  require('../modules/start-plan.js');
+  const window={location:{origin:'http://localhost'},DataLayer:data,StartPlanLogic:globalThis.StartPlanLogic};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/projects.js'),'utf8')
+    .replace('window[NAMESPACE]={','window[NAMESPACE]={_test:{start:applyProjectStart},');
+  vm.runInNewContext(source,{window,console,URL,Date,document:{readyState:'loading',addEventListener(){}}});
+  const milestones=data.getProjectById('p1').executionPlanDraft.milestoneDraft.items;
+  window.ProjectsModule._test.start('p1',milestones);
+  const workshop=data.getCalendarEvents().find(event=>event.title==='Workshop');
+  const milestone=data.getCalendarEvents().find(event=>event.title==='Meilenstein: Abnahme');
+  assert.equal(workshop.endDate,'2026-03-03');
+  assert.equal(workshop.allDay,true);
+  assert.deepEqual(Array.from(workshop.attendeeIds),['one']);
+  assert.equal(milestone.endDate,'2026-03-05');
+  assert.equal(milestone.allDay,true);
+  assert.deepEqual(Array.from(milestone.attendeeIds),['two']);
+});
+
 test('confirmProjectSave sendet einen unbestätigten Projektstand erneut und meldet jeden Schritt',async()=>{
   // Each attempt tries both KV endpoints (relative path and origin URL); the first two attempts fail completely.
   const server=kvServer(4);

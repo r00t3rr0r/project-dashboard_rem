@@ -28,6 +28,32 @@ function items(draft){
 
 function key(entry){return entry.kind+':'+String(entry.item.id||'');}
 
+function calendarItems(projects,includeUndated){
+  var output=[];
+  (Array.isArray(projects)?projects:[]).forEach(function(project){
+    if(!project||!project.id)return;
+    var status=String(project.status||'').toLowerCase(),draft=project.executionPlanDraft;
+    if(!draft||typeof draft!=='object'||(status&&['planning','draft','new'].indexOf(status)===-1)||project.startDate||project.startedAt||draft.status==='applied')return;
+    items(draft).forEach(function(entry){
+      var first=date(entry),source=entry.item;
+      if(!source.id)return;
+      if(isNaN(dateNumber(first))){if(!includeUndated)return;first='';}
+      var last=entry.kind==='task'&&source.schedule&&source.schedule.rangeEnd||source.endDate||first;
+      if(!first||isNaN(dateNumber(last))||last<first)last=first;
+      var participants=entry.kind==='task'?assignees(source).concat((Array.isArray(source.subtasks)?source.subtasks:[]).map(function(subtask){return subtask&&subtask.assigneeId?String(subtask.assigneeId):'';})):(Array.isArray(source.attendeeIds)?source.attendeeIds:[]);
+      participants=participants.map(String).filter(function(id,index,list){return id&&list.indexOf(id)===index;});
+      output.push({
+        id:'start-plan:'+encodeURIComponent(String(project.id))+':'+entry.kind+':'+encodeURIComponent(String(source.id)),
+        source:'start-plan',projectId:String(project.id),projectTitle:String(project.title||project.name||'Projekt'),planItemKey:key(entry),planKind:entry.kind,
+        title:String(source.title||''),description:String(source.description||''),type:entry.kind==='task'?'task':entry.kind==='milestone'?'release':String(source.type||'meeting'),
+        date:first,endDate:last,allDay:!!source.allDay,startTime:entry.kind==='task'?'':String(source.startTime||''),endTime:entry.kind==='task'?'':String(source.endTime||''),
+        attendeeIds:participants,effortHours:entry.kind==='task'?Math.max(0,Number(source.effortHours)||0):0
+      });
+    });
+  });
+  return output;
+}
+
 function date(entry){
   if(entry.kind!=='task')return String(entry.item.date||'');
   var schedule=entry.item.schedule||{};
@@ -134,7 +160,7 @@ function resourceInsights(draft,calendarEvents,existingTasks,from,to,dailyHours)
     if(!ids.length){if(planned.indexOf(entry)!==-1)unassigned.push(entry.id);return;}
     if(!effort){
       if(planned.indexOf(entry)!==-1)unestimated.push(entry.id);
-      ids.forEach(function(id){workdays.forEach(function(value){if(value>=from&&value<=to)dayFor(id,value).unknownEvents++;});});
+      ids.forEach(function(id){workdays.forEach(function(value){if(value>=from&&value<=to){var day=dayFor(id,value);day.unknownEvents++;day.tasks.push(entry.id);}});});
       return;
     }
     if(!workdays.length)return;
@@ -160,6 +186,138 @@ function resourceInsights(draft,calendarEvents,existingTasks,from,to,dailyHours)
     });
   });
   return {resources:resources,unassigned:unassigned,unestimated:unestimated,dailyHours:Number(dailyHours)>0?Number(dailyHours):8};
+}
+
+function calendarConflicts(projects,calendarEvents,existingTasks,from,to,dailyHours){
+  var projections=calendarItems(projects),refs={},tasks=[],events=Array.isArray(calendarEvents)?calendarEvents:[];
+  var projectMap={};
+  (Array.isArray(projects)?projects:[]).forEach(function(project){if(project&&project.id)projectMap[String(project.id)]=project;});
+  projections.filter(function(entry){return entry.planKind==='task';}).forEach(function(entry){
+    var project=projectMap[entry.projectId],source=items(project.executionPlanDraft).find(function(item){return key(item)===entry.planItemKey;});
+    if(!source)return;
+    var id=encodeURIComponent(entry.projectId)+'|'+encodeURIComponent(entry.planItemKey);
+    var task=JSON.parse(JSON.stringify(source.item));task.id=id;tasks.push(task);refs['task:'+id]=entry;
+  });
+  var planEvents=projections.filter(function(entry){return entry.planKind!=='task';});
+  var report=resourceInsights({queuedTasks:tasks,queuedEvents:[]},events.concat(planEvents),existingTasks,from,to,dailyHours);
+  var conflicts=[];
+  function add(kind,value,employeeId,entries,detail,contextKey){
+    var unique=entries.filter(function(entry,index,list){return entry&&list.findIndex(function(other){return other&&other.id===entry.id;})===index;});
+    if(!unique.length)return;
+    conflicts.push({id:kind+'|'+value+'|'+employeeId+'|'+unique.map(function(entry){return entry.id;}).sort().join(',')+'|'+String(contextKey||''),kind:kind,date:value,employeeId:employeeId,items:unique,detail:detail});
+  }
+  Object.keys(report.resources).forEach(function(employeeId){
+    var resource=report.resources[employeeId];
+    Object.keys(resource.days).sort().forEach(function(value){
+      var day=resource.days[value],taskEntries=day.tasks.map(function(id){return refs[id];}).filter(Boolean);
+      var eventEntries=planEvents.filter(function(event){
+        return event.type!=='home-office'&&event.date<=value&&event.endDate>=value&&event.attendeeIds.indexOf(employeeId)!==-1;
+      });
+      var affected=taskEntries.concat(eventEntries);
+      if(!affected.length)return;
+      if(day.absent&&taskEntries.length)add('absence',value,employeeId,taskEntries,'Bekannte Abwesenheit und geplante Aufgabe.');
+      if(day.unknownEvents&&(taskEntries.length||day.taskHours>0))add('uncertain',value,employeeId,affected,'Termin oder Aufwand ohne ausreichende Zeitangabe.');
+      if(resource.unknownUnscheduled)add('uncertain',value,employeeId,affected,'Laufende Aufgabe ohne bekannten Zeitraum.');
+      if(day.taskHours+day.meetingHours>report.dailyHours+1e-8)add('capacity',value,employeeId,affected,'Geschätzte Belegung: '+(Math.round((day.taskHours+day.meetingHours)*10)/10)+' h bei '+report.dailyHours+' h Tageskapazität.');
+    });
+  });
+  projections.filter(function(entry){return entry.planKind==='task'&&entry.date===entry.endDate&&entry.date>=from&&entry.date<=to;}).forEach(function(entry){
+    var weekday=new Date(dateNumber(entry.date)).getUTCDay();
+    if(weekday===0||weekday===6)entry.attendeeIds.forEach(function(id){add('uncertain',entry.date,id,[entry],'Aufgabe am Wochenende; die Kapazitätsschätzung gilt nur für Montag bis Freitag.');});
+  });
+  function participants(event){
+    var ids=(Array.isArray(event.attendeeIds)?event.attendeeIds:Array.isArray(event.attendees)?event.attendees:[]).concat(event.attendeeId||[]).map(String);
+    var absent=event.type==='sick'||event.type==='holiday'&&event.employeeStatus===true;
+    return ids.filter(function(id,index){return id&&ids.indexOf(id)===index&&(absent||!(event.responses&&event.responses[id]&&event.responses[id].status==='declined'));});
+  }
+  function minutes(value){if(!/^\d{2}:\d{2}$/.test(String(value||'')))return null;var parts=value.split(':').map(Number);return parts[0]<24&&parts[1]<60?parts[0]*60+parts[1]:null;}
+  function windowFor(event,value){
+    var first=String(event.date||event.startDate||'').slice(0,10),last=String(event.endDate||first).slice(0,10);
+    if(!first||value<first||value>last)return null;
+    var full=event.allDay||event.type==='sick'||event.type==='holiday'&&event.employeeStatus===true;
+    if(full)return {start:0,end:1440,known:true};
+    var start=minutes(event.startTime),end=minutes(event.endTime);
+    if(start===null||end===null)return {start:0,end:1440,known:false};
+    if(first===last)return end>start?{start:start,end:end,known:true}:{start:0,end:1440,known:false};
+    return {start:value===first?start:0,end:value===last?end:1440,known:true};
+  }
+  function intersects(event){
+    var first=String(event.date||event.startDate||'').slice(0,10),last=String(event.endDate||first).slice(0,10);
+    return !!first&&first<=to&&last>=from;
+  }
+  var timed=events.filter(function(event){return event&&event.source!=='task'&&event.source!=='github-commit'&&event.type!=='home-office'&&intersects(event);});
+  var visiblePlans=planEvents.filter(intersects);
+  for(var left=0;left<visiblePlans.length;left++){
+    var comparisons=timed.concat(visiblePlans.slice(left+1));
+    for(var right=0;right<comparisons.length;right++){
+    var firstEvent=visiblePlans[left],secondEvent=comparisons[right];
+    var people=participants(firstEvent).filter(function(id){return participants(secondEvent).indexOf(id)!==-1;});
+    if(!people.length)continue;
+    var begin=[from,String(firstEvent.date||firstEvent.startDate||'').slice(0,10),String(secondEvent.date||secondEvent.startDate||'').slice(0,10)].sort().pop();
+    var last=[to,String(firstEvent.endDate||firstEvent.date||firstEvent.startDate||'').slice(0,10),String(secondEvent.endDate||secondEvent.date||secondEvent.startDate||'').slice(0,10)].sort()[0];
+    if(isNaN(dateNumber(begin))||isNaN(dateNumber(last)))continue;
+    for(var current=begin;current<=last;current=addDays(current,1)){
+      var firstWindow=windowFor(firstEvent,current),secondWindow=windowFor(secondEvent,current);
+      if(!firstWindow||!secondWindow||firstWindow.start>=secondWindow.end||secondWindow.start>=firstWindow.end)continue;
+      var known=firstWindow.known&&secondWindow.known,affected=[firstEvent.source==='start-plan'?firstEvent:null,secondEvent.source==='start-plan'?secondEvent:null].filter(Boolean);
+      function safeEventName(event){return event.type==='sick'||event.type==='holiday'&&event.employeeStatus===true?'Abwesenheit':String(event.title||'Termin');}
+      var names=[safeEventName(firstEvent),safeEventName(secondEvent)];
+      var contextKey=[String(firstEvent.id||left),String(secondEvent.id||right)].sort().join(',');
+      people.forEach(function(employeeId){add(known?'overlap':'uncertain',current,employeeId,affected,(known?'Überschneidung: ':'Mögliche Überschneidung ohne vollständige Uhrzeit: ')+names.join(' / '),contextKey);});
+    }
+    }
+  }
+  var seen={};
+  return conflicts.filter(function(conflict){if(seen[conflict.id])return false;seen[conflict.id]=true;return true;}).sort(function(left,right){return left.date.localeCompare(right.date)||left.employeeId.localeCompare(right.employeeId);});
+}
+
+function calendarProposals(projects,calendarEvents,existingTasks,projectId,itemKey,dailyHours){
+  var source=(Array.isArray(projects)?projects:[]).find(function(project){return project&&String(project.id)===String(projectId);});
+  var projected=calendarItems(source?[source]:[]).find(function(entry){return entry.planItemKey===itemKey;});
+  if(!projected)return [];
+  var original=items(source.executionPlanDraft).find(function(entry){return key(entry)===itemKey;});
+  if(!original||!projected.attendeeIds.length)return [];
+  if(original.kind==='task'&&!(Number(original.item.effortHours)>0))return [];
+  if(original.kind!=='task'&&!original.item.allDay&&(!/^\d{2}:\d{2}$/.test(original.item.startTime||'')||!/^\d{2}:\d{2}$/.test(original.item.endTime||'')))return [];
+  var proposals=[];
+  for(var offset=1;offset<=45&&proposals.length<3;offset++){
+    var candidate=addDays(projected.date,offset),weekday=new Date(dateNumber(candidate)).getUTCDay();
+    if(weekday===0||weekday===6)continue;
+    var shifted;
+    try{shifted=shift(source.executionPlanDraft,itemKey,candidate);}catch(_error){return [];}
+    if(shifted.undated.length)continue;
+    var changed=items(shifted.draft),byKey={};changed.forEach(function(entry){byKey[key(entry)]=entry;});
+    var valid=shifted.affected.every(function(id){
+      var entry=byKey[id],parent=entry&&byKey[predecessor(entry)];
+      if(!entry||!date(entry))return false;
+      var people=entry.kind==='task'?assignees(entry.item).concat((Array.isArray(entry.item.subtasks)?entry.item.subtasks:[]).map(function(subtask){return subtask&&subtask.assigneeId||'';})):(Array.isArray(entry.item.attendeeIds)?entry.item.attendeeIds:[]);
+      if(!people.filter(Boolean).length||entry.kind==='task'&&!(Number(entry.item.effortHours)>0))return false;
+      if(entry.kind!=='task'&&!entry.item.allDay){
+        if(!/^\d{2}:\d{2}$/.test(entry.item.startTime||'')||!/^\d{2}:\d{2}$/.test(entry.item.endTime||''))return false;
+        if((!entry.item.endDate||entry.item.endDate===date(entry))&&entry.item.endTime<=entry.item.startTime)return false;
+      }
+      var firstDay=new Date(dateNumber(date(entry))).getUTCDay();
+      var endValue=entry.item.schedule&&entry.item.schedule.rangeEnd||entry.item.endDate||date(entry);
+      var lastDay=new Date(dateNumber(endValue)).getUTCDay();
+      if(firstDay===0||firstDay===6||lastDay===0||lastDay===6)return false;
+      if(!parent)return true;
+      var parentEnd=parent.item.schedule&&parent.item.schedule.rangeEnd||parent.item.endDate||date(parent);
+      return !!parentEnd&&date(entry)>parentEnd;
+    });
+    if(!valid)continue;
+    var affectedDates=[];
+    shifted.affected.forEach(function(id){var entry=byKey[id];affectedDates.push(date(entry),entry.item.schedule&&entry.item.schedule.rangeEnd||entry.item.endDate||date(entry));});
+    affectedDates.sort();
+    var from=affectedDates[0],to=affectedDates[affectedDates.length-1];
+    if(isNaN(dateNumber(from))||isNaN(dateNumber(to))||dateNumber(to)-dateNumber(from)>366*86400000)continue;
+    var updatedProjects=projects.map(function(project){return project&&String(project.id)===String(projectId)?Object.assign({},project,{executionPlanDraft:shifted.draft}):project;});
+    var relevant=calendarConflicts(updatedProjects,calendarEvents,existingTasks,from,to,dailyHours).some(function(conflict){
+      return conflict.items.some(function(entry){return entry.projectId===String(projectId)&&shifted.affected.indexOf(entry.planItemKey)!==-1;});
+    });
+    if(relevant)continue;
+    proposals.push({projectId:String(projectId),itemKey:itemKey,date:candidate,draft:shifted.draft,affected:shifted.affected});
+  }
+  return proposals;
 }
 
 function parallelSchedule(draft,calendarEvents,existingTasks,employeeIds,startDate,dailyHours){
@@ -332,6 +490,7 @@ function shift(draft,targetKey,newDate){
       }else if(!isNaN(dateNumber(entry.item.date))){
         entry.item.date=addDays(entry.item.date,days);
         if(entry.item.startDate)entry.item.startDate=addDays(entry.item.startDate,days);
+        if(entry.item.endDate)entry.item.endDate=addDays(entry.item.endDate,days);
       }else if(id===targetKey){entry.item.date=newDate;if(entry.item.startDate)entry.item.startDate=newDate;}
       else undated.push(id);
       affected.push(id);
@@ -344,5 +503,5 @@ function shift(draft,targetKey,newDate){
   return {draft:next,affected:affected,undated:undated,days:days};
 }
 
-root.StartPlanLogic={items:items,key:key,date:date,predecessor:predecessor,shift:shift,addDays:addDays,validate:validate,scheduleSuggestions:scheduleSuggestions,assignees:assignees,resourceInsights:resourceInsights,parallelSchedule:parallelSchedule,conflictsFor:conflictsFor,recordedTime:recordedTime,aiCapacityContext:aiCapacityContext,dependencyRisks:dependencyRisks};
+root.StartPlanLogic={items:items,key:key,date:date,calendarItems:calendarItems,calendarConflicts:calendarConflicts,calendarProposals:calendarProposals,predecessor:predecessor,shift:shift,addDays:addDays,validate:validate,scheduleSuggestions:scheduleSuggestions,assignees:assignees,resourceInsights:resourceInsights,parallelSchedule:parallelSchedule,conflictsFor:conflictsFor,recordedTime:recordedTime,aiCapacityContext:aiCapacityContext,dependencyRisks:dependencyRisks};
 })(typeof window!=='undefined'?window:globalThis);

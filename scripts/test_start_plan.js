@@ -36,6 +36,106 @@ test('moving an item shifts transitive dependencies and preserves ranges',()=>{
   assert.equal(result.affected.length,4);
 });
 
+test('moving a multi-day draft event preserves its duration',()=>{
+  const draft={queuedTasks:[],queuedEvents:[{id:'e',title:'Termin',date:'2026-03-02',endDate:'2026-03-04',allDay:true}],milestoneDraft:{items:[]}};
+  const result=plan.shift(draft,'event:e','2026-03-03');
+  assert.equal(result.draft.queuedEvents[0].date,'2026-03-03');
+  assert.equal(result.draft.queuedEvents[0].endDate,'2026-03-05');
+  assert.equal(result.draft.queuedEvents[0].allDay,true);
+});
+
+test('calendar projection includes only dated unstarted project drafts without mutating them',()=>{
+  const project={id:'atlas',title:'Atlas',status:'planning',executionPlanDraft:{status:'queued',queuedTasks:[
+    {id:'a',title:'Arbeit',assigneeId:'one',subtasks:[{assigneeId:'two'}],schedule:{rangeStart:'2026-03-02',rangeEnd:'2026-03-04'}},
+    {id:'undated',title:'Offen',schedule:{mode:'none'}}
+  ],queuedEvents:[{id:'e',title:'Abnahme',date:'2026-03-03',startTime:'10:00',endTime:'11:00'}],milestoneDraft:{items:[{id:'m',title:'Ziel',date:'2026-03-05'}]}}};
+  const original=JSON.stringify(project);
+  const result=plan.calendarItems([project,{...project,id:'active',status:'active'},{...project,id:'archived',status:'archived'},{...project,id:'started',startDate:'2026-03-01'}]);
+  assert.equal(result.length,3);
+  assert.deepEqual(result.map(item=>item.planKind),['task','event','milestone']);
+  assert.deepEqual(result[0].attendeeIds,['one','two']);
+  assert.equal(result[0].endDate,'2026-03-04');
+  assert.equal(result[1].startTime,'10:00');
+  assert.equal(plan.calendarItems([project],true).filter(item=>!item.date).length,1);
+  assert.equal(JSON.stringify(project),original);
+});
+
+test('calendar conflicts detect cross-project workload, real absences and timed event overlap',()=>{
+  const project=(id,title,task,event)=>({id,title,status:'planning',executionPlanDraft:{queuedTasks:task?[task]:[],queuedEvents:event?[event]:[],milestoneDraft:{items:[]}}});
+  const projects=[
+    project('a','Atlas',{id:'a',title:'Arbeit',assigneeId:'one',effortHours:6,schedule:{fixedAt:'2026-03-02'}},{id:'meeting',title:'Review',date:'2026-03-02',startTime:'10:00',endTime:'11:00',attendeeIds:['two']}),
+    project('b','Beta',{id:'b',title:'Arbeit',assigneeId:'one',effortHours:4,schedule:{fixedAt:'2026-03-02'}})
+  ];
+  const events=[{id:'sick',type:'sick',date:'2026-03-02',attendeeIds:['one']},{id:'real',type:'meeting',date:'2026-03-02',startTime:'10:30',endTime:'11:30',attendeeIds:['two']}];
+  const conflicts=plan.calendarConflicts(projects,events,[],'2026-03-01','2026-03-31',8);
+  assert.ok(conflicts.some(item=>item.kind==='absence'&&item.items.length===2));
+  assert.ok(conflicts.some(item=>item.kind==='capacity'&&item.items.length===2));
+  assert.ok(conflicts.some(item=>item.kind==='overlap'&&item.items[0].planItemKey==='event:meeting'));
+});
+
+test('calendar conflicts mark missing times as uncertain and respect declined invitations',()=>{
+  const projects=[{id:'a',status:'planning',executionPlanDraft:{queuedTasks:[],queuedEvents:[{id:'e',title:'Termin',date:'2026-03-02',attendeeIds:['one']}],milestoneDraft:{items:[]}}}];
+  const event={id:'real',type:'meeting',date:'2026-03-02',startTime:'10:00',endTime:'11:00',attendeeIds:['one']};
+  assert.equal(plan.calendarConflicts(projects,[event],[],'2026-03-01','2026-03-31',8)[0].kind,'uncertain');
+  event.responses={one:{status:'declined'}};
+  assert.equal(plan.calendarConflicts(projects,[event],[],'2026-03-01','2026-03-31',8).length,0);
+});
+
+test('calendar conflict details do not expose illness titles and flag weekend work',()=>{
+  const project={id:'a',status:'planning',executionPlanDraft:{queuedTasks:[{id:'a',title:'Arbeit',assigneeId:'one',effortHours:4,schedule:{fixedAt:'2026-03-07'}}],queuedEvents:[{id:'e',title:'Review',date:'2026-03-07',startTime:'10:00',endTime:'11:00',attendeeIds:['two']}],milestoneDraft:{items:[]}}};
+  const events=[{id:'sick',type:'sick',title:'Vertrauliche Angabe',allDay:true,date:'2026-03-07',attendeeIds:['two']}];
+  const conflicts=plan.calendarConflicts([project],events,[],'2026-03-01','2026-03-31',8);
+  assert.ok(conflicts.some(conflict=>/Wochenende/.test(conflict.detail)));
+  assert.ok(conflicts.some(conflict=>/Abwesenheit/.test(conflict.detail)));
+  assert.doesNotMatch(JSON.stringify(conflicts),/Vertrauliche Angabe/);
+});
+
+test('calendar proposals avoid absences and cross-project load while shifting dependent work',()=>{
+  const projects=[
+    {id:'a',status:'planning',executionPlanDraft:{queuedTasks:[{id:'one',title:'A',assigneeId:'one',effortHours:8,schedule:{fixedAt:'2026-03-02'}},{id:'next',title:'B',assigneeId:'two',effortHours:8,planDependencyId:'task:one',schedule:{fixedAt:'2026-03-03'}}],queuedEvents:[],milestoneDraft:{items:[]}}},
+    {id:'b',status:'planning',executionPlanDraft:{queuedTasks:[{id:'other',title:'Anderes Projekt',assigneeId:'one',effortHours:8,schedule:{fixedAt:'2026-03-04'}}],queuedEvents:[],milestoneDraft:{items:[]}}}
+  ];
+  const events=[{type:'sick',date:'2026-03-03',attendeeIds:['one']}];
+  const proposals=plan.calendarProposals(projects,events,[],'a','task:one',8);
+  assert.equal(proposals[0].date,'2026-03-05');
+  assert.equal(proposals[0].draft.queuedTasks[1].schedule.fixedAt,'2026-03-06');
+  assert.equal(projects[0].executionPlanDraft.queuedTasks[0].schedule.fixedAt,'2026-03-02');
+});
+
+test('calendar proposals refuse incomplete timing, estimates and undated dependent work',()=>{
+  const project={id:'a',status:'planning',executionPlanDraft:{queuedTasks:[{id:'one',assigneeId:'one',effortHours:8,schedule:{fixedAt:'2026-03-02'}},{id:'next',planDependencyId:'task:one',schedule:{mode:'none'}}],queuedEvents:[{id:'e',date:'2026-03-02',attendeeIds:['one']}],milestoneDraft:{items:[]}}};
+  assert.equal(plan.calendarProposals([project],[],[],'a','task:one',8).length,0);
+  assert.equal(plan.calendarProposals([project],[],[],'a','event:e',8).length,0);
+});
+
+test('calendar proposals do not hide missing participants or times on moved dependents',()=>{
+  const project={id:'a',status:'planning',executionPlanDraft:{queuedTasks:[{id:'one',title:'A',assigneeId:'one',effortHours:8,schedule:{fixedAt:'2026-03-02'}}],queuedEvents:[{id:'e',title:'Abnahme',date:'2026-03-03',planDependencyId:'task:one',attendeeIds:[]}],milestoneDraft:{items:[]}}};
+  assert.equal(plan.calendarProposals([project],[],[],'a','task:one',8).length,0);
+  project.executionPlanDraft.queuedEvents[0].attendeeIds=['two'];
+  assert.equal(plan.calendarProposals([project],[],[],'a','task:one',8).length,0);
+  project.executionPlanDraft.queuedEvents[0].allDay=true;
+  assert.ok(plan.calendarProposals([project],[],[],'a','task:one',8).length>0);
+});
+
+test('calendar proposals account for regular task capacity when moving a draft event',()=>{
+  const project={id:'a',status:'planning',executionPlanDraft:{queuedTasks:[],queuedEvents:[{id:'e',title:'Review',date:'2026-03-02',startTime:'10:00',endTime:'11:00',attendeeIds:['one']}],milestoneDraft:{items:[]}}};
+  const existing=[{id:'live',title:'Bestehende Aufgabe',status:'todo',assigneeId:'one',effortHours:8,schedule:{fixedAt:'2026-03-03'}}];
+  const proposals=plan.calendarProposals([project],[],existing,'a','event:e',8);
+  assert.equal(proposals[0].date,'2026-03-04');
+  project.executionPlanDraft.queuedEvents[0].date='2026-03-03';
+  assert.ok(plan.calendarConflicts([project],[],existing,'2026-03-01','2026-03-31',8).some(conflict=>conflict.kind==='capacity'&&conflict.items[0].planItemKey==='event:e'));
+});
+
+test('calendar proposals do not shift dependent work onto a weekend',()=>{
+  const project={id:'a',status:'planning',executionPlanDraft:{queuedTasks:[
+    {id:'one',assigneeId:'one',effortHours:8,schedule:{fixedAt:'2026-03-05'}},
+    {id:'next',assigneeId:'two',effortHours:8,planDependencyId:'task:one',schedule:{fixedAt:'2026-03-06'}}
+  ],queuedEvents:[],milestoneDraft:{items:[]}}};
+  const proposals=plan.calendarProposals([project],[],[],'a','task:one',8);
+  assert.equal(proposals[0].date,'2026-03-09');
+  assert.equal(proposals[0].draft.queuedTasks[1].schedule.fixedAt,'2026-03-10');
+});
+
 test('cycles are rejected without mutating the draft',()=>{
   const draft={queuedTasks:[{id:'a',planDependencyId:'task:b',schedule:{fixedAt:'2026-01-01'}},{id:'b',planDependencyId:'task:a',schedule:{fixedAt:'2026-01-02'}}],queuedEvents:[],milestoneDraft:{items:[]}};
   assert.throws(()=>plan.shift(draft,'task:a','2026-01-03'),/Zirkulaere/);

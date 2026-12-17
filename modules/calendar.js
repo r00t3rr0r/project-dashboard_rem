@@ -18,6 +18,8 @@
   var expandedDaySet = new Set();
   var expandAllOverflowDays = false;
   var disabledTypeSet = new Set();
+  var showStartPlans = false;
+  var selectedStartPlanProject = '';
 
   var EVENT_TYPE_ORDER = ['meeting', 'videoconference', 'deadline', 'release', 'training', 'holiday', 'sick', 'home-office', 'task', 'other'];
 
@@ -120,6 +122,150 @@
       return window.DataLayer.getCalendarEvents() || [];
     }
     return [];
+  }
+
+  function getVisibleStartPlanProjects() {
+    var projects = window.DataLayer && window.DataLayer.getProjects ? (window.DataLayer.getProjects() || []).slice() : [];
+    var auth = getAuthManager();
+    if (auth && typeof auth.getMode === 'function' && auth.getMode() === 'guest') return projects;
+    return auth && typeof auth.getVisibleProjects === 'function' ? auth.getVisibleProjects(projects) : projects;
+  }
+
+  function getStartPlanEvents() {
+    if (!showStartPlans || !window.StartPlanLogic) return [];
+    var projects = getVisibleStartPlanProjects().filter(function (project) {
+      return !selectedStartPlanProject || String(project.id) === selectedStartPlanProject;
+    });
+    return window.StartPlanLogic.calendarItems(projects);
+  }
+
+  function openStartPlanProject(projectId) {
+    if (window.ProjectsModule && typeof window.ProjectsModule.openProjectCenter === 'function') {
+      window.ProjectsModule.openProjectCenter(projectId);
+    }
+  }
+
+  function populateStartPlanProjectFilter() {
+    var select = document.getElementById('cal-start-plan-project');
+    if (!select || !window.StartPlanLogic) return;
+    var projects = getVisibleStartPlanProjects().filter(function (project) {
+      return window.StartPlanLogic.calendarItems([project], true).length > 0;
+    });
+    if (selectedStartPlanProject && !projects.some(function (project) { return String(project.id) === selectedStartPlanProject; })) selectedStartPlanProject = '';
+    select.innerHTML = '<option value="">Alle Projekte</option>' + projects.map(function (project) {
+      return '<option value="' + escapeHtml(project.id) + '">' + escapeHtml(project.title || project.name || 'Projekt') + '</option>';
+    }).join('');
+    select.value = selectedStartPlanProject;
+  }
+
+  function startPlanContextSnapshot() {
+    return JSON.stringify({
+      projects: getVisibleStartPlanProjects().map(function (project) {
+        return {id: project.id, status: project.status, startDate: project.startDate, startedAt: project.startedAt, draft: project.executionPlanDraft};
+      }),
+      events: getCalendarEvents(),
+      tasks: getTasks()
+    });
+  }
+
+  function canEditStartPlan(project) {
+    var auth = getAuthManager();
+    return !!project && (!auth || typeof auth.canEditProject !== 'function' || auth.canEditProject(project));
+  }
+
+  function openStartPlanConflict(conflict, bounds) {
+    if (!window.StartPlanLogic || !conflict) return;
+    var projects = getVisibleStartPlanProjects(), events = getCalendarEvents(), tasks = getTasks();
+    var current = window.StartPlanLogic.calendarConflicts(projects, events, tasks, bounds.start, bounds.end, 8).find(function (item) { return item.id === conflict.id; });
+    if (!current) { renderCalendar(currentViewDate); return; }
+    var snapshot = startPlanContextSnapshot(), proposals = [];
+    var dialog = document.createElement('dialog');
+    dialog.className = 'calendar-plan-solution-dialog';
+    dialog.setAttribute('aria-labelledby', 'calendar-plan-solution-title');
+    var sections = current.items.map(function (item) {
+      var project = projects.find(function (entry) { return String(entry.id) === item.projectId; });
+      var canEdit = canEditStartPlan(project);
+      var choices = canEdit ? window.StartPlanLogic.calendarProposals(projects, events, tasks, item.projectId, item.planItemKey, 8) : [];
+      var options = choices.map(function (proposal) {
+        var index = proposals.push(proposal) - 1;
+        var after = window.StartPlanLogic.items(proposal.draft);
+        var changed = proposal.affected.map(function (id) {
+          var entry = after.find(function (value) { return window.StartPlanLogic.key(value) === id; });
+          if (!entry) return '';
+          var start = window.StartPlanLogic.date(entry), end = entry.item.schedule && entry.item.schedule.rangeEnd || entry.item.endDate || start;
+          return escapeHtml(entry.item.title || 'Eintrag') + ' · ' + escapeHtml(getDisplayDate(start)) + (end !== start ? ' – ' + escapeHtml(getDisplayDate(end)) : '');
+        }).filter(Boolean);
+        return '<article class="calendar-plan-solution"><div><strong>' + escapeHtml(getDisplayDate(proposal.date)) + '</strong><span>' + proposal.affected.length + (proposal.affected.length === 1 ? ' Eintrag' : ' Einträge') + '</span><small>' + changed.join('<br>') + '</small></div><button type="button" class="btn btn-primary" data-plan-choice="' + index + '">Übernehmen</button></article>';
+      }).join('');
+      return '<section class="calendar-plan-solution-section"><h3>' + escapeHtml(item.title || 'Eintrag') + '</h3><p>' + escapeHtml(item.projectTitle) + ' · ' + escapeHtml(getDisplayDate(item.date)) + '</p>' + (options || '<p class="calendar-plan-solution-empty">' + (canEdit ? 'Kein ausreichend prüfbarer Vorschlag. Fehlende Zeiten, Aufwände oder Abhängigkeiten im Projekt ergänzen.' : 'Keine Berechtigung zur Bearbeitung dieses Projekts.') + '</p>') + '<button type="button" class="btn btn-secondary" data-plan-open-project="' + escapeHtml(item.projectId) + '">Zum Projekt</button></section>';
+    }).join('');
+    dialog.innerHTML = '<div class="calendar-plan-solution-header"><div><span class="calendar-plan-eyebrow">STARTVORLAGE</span><h2 id="calendar-plan-solution-title">Konflikt lösen</h2><p>' + escapeHtml(getDisplayDate(current.date)) + ' · ' + escapeHtml(getEmployeeName(current.employeeId)) + '</p></div><button type="button" class="calendar-plan-close" data-plan-close aria-label="Schließen"><span class="material-symbols-rounded" aria-hidden="true">close</span></button></div><p class="calendar-plan-solution-detail">' + escapeHtml(current.detail) + '</p><p class="calendar-plan-solution-hint">Vorschläge prüfen sichtbare Projekte, bestehende Aufgaben, Termine und Abhängigkeiten mit 8 Stunden pro Arbeitstag. Nicht erfasste Belegung bleibt unbekannt.</p><div class="calendar-plan-solution-content">' + sections + '</div><div class="calendar-plan-solution-status" role="status" aria-live="polite"></div>';
+    document.body.appendChild(dialog);
+    dialog.addEventListener('close', function () { dialog.remove(); });
+    dialog.addEventListener('click', function (event) {
+      var button = event.target.closest('button');
+      if (!button) return;
+      if (button.hasAttribute('data-plan-close')) { dialog.close(); return; }
+      if (button.hasAttribute('data-plan-open-project')) {
+        var id = button.getAttribute('data-plan-open-project');
+        dialog.close(); openStartPlanProject(id); return;
+      }
+      if (!button.hasAttribute('data-plan-choice')) return;
+      var status = dialog.querySelector('.calendar-plan-solution-status');
+      var choice = proposals[Number(button.getAttribute('data-plan-choice'))];
+      if (!choice) return;
+      if (startPlanContextSnapshot() !== snapshot) { status.textContent = 'Die Planung wurde zwischenzeitlich geändert. Bitte den Konflikt erneut öffnen.'; return; }
+      var freshProjects = getVisibleStartPlanProjects(), project = freshProjects.find(function (item) { return String(item.id) === choice.projectId; });
+      if (!canEditStartPlan(project)) { status.textContent = 'Die Berechtigung zur Bearbeitung fehlt.'; return; }
+      var verified;
+      try { verified = window.StartPlanLogic.calendarProposals(freshProjects, getCalendarEvents(), getTasks(), choice.projectId, choice.itemKey, 8).find(function (item) { return item.date === choice.date; }); }
+      catch (error) { status.textContent = 'Der Vorschlag konnte nicht geprüft werden: ' + (error.message || String(error)); return; }
+      if (!verified) { status.textContent = 'Dieser Vorschlag ist nicht mehr verfügbar. Bitte den Konflikt erneut öffnen.'; return; }
+      var updated = JSON.parse(JSON.stringify(project));
+      updated.executionPlanDraft = verified.draft;
+      updated.executionPlanDraft.updatedAt = new Date().toISOString();
+      button.disabled = true;
+      try {
+        if (!window.DataLayer.updateProject(updated)) { button.disabled = false; status.textContent = 'Die Startvorlage konnte nicht gespeichert werden.'; return; }
+      } catch (error) { button.disabled = false; status.textContent = 'Die Startvorlage konnte nicht gespeichert werden: ' + (error.message || String(error)); return; }
+      Array.prototype.forEach.call(dialog.querySelectorAll('[data-plan-choice]'), function (option) { option.disabled = true; });
+      status.textContent = 'Änderung lokal übernommen; Serverbestätigung läuft …';
+      renderCalendar(currentViewDate);
+      if (typeof window.DataLayer.confirmProjectSave !== 'function') { status.textContent = 'Änderung lokal übernommen; eine Serverbestätigung ist nicht verfügbar.'; return; }
+      Promise.resolve().then(function () { return window.DataLayer.confirmProjectSave(); }).then(function (result) {
+        status.textContent = result && result.ok ? 'Änderung übernommen und Server-Speicherung bestätigt.' : 'Änderung lokal übernommen; Server-Speicherung nicht bestätigt' + (result && result.error ? ': ' + result.error : '.');
+      }).catch(function (error) { status.textContent = 'Änderung lokal übernommen; Server-Speicherung fehlgeschlagen: ' + (error.message || String(error)); });
+    });
+    dialog.showModal();
+  }
+
+  function renderStartPlanConflicts(bounds, allEvents) {
+    var panel = document.getElementById('calendar-start-plan-conflicts');
+    if (!panel) return;
+    if (!showStartPlans || isWorkflowMode() || !window.StartPlanLogic) { panel.classList.add('hidden'); return; }
+    var conflicts = window.StartPlanLogic.calendarConflicts(getVisibleStartPlanProjects(), allEvents, getTasks(), bounds.start, bounds.end, 8).filter(function (conflict) {
+      return (!selectedEmployeeId || selectedEmployeeId === conflict.employeeId) && (!selectedStartPlanProject || conflict.items.some(function (item) { return item.projectId === selectedStartPlanProject; }));
+    });
+    var monthDrafts = filterEventsByEmployee(getStartPlanEvents()).filter(function (item) { return eventOverlaps(item, bounds.start, bounds.end); });
+    var projects = getVisibleStartPlanProjects().filter(function (project) { return !selectedStartPlanProject || String(project.id) === selectedStartPlanProject; });
+    var undated = filterEventsByEmployee(window.StartPlanLogic.calendarItems(projects, true)).filter(function (item) { return !item.date; }).length;
+    var missingPeople = monthDrafts.filter(function (item) { return !getEventParticipants(item).length; }).length;
+    var missingEffort = monthDrafts.filter(function (item) { return item.planKind === 'task' && !(item.effortHours > 0); }).length;
+    var missingTime = monthDrafts.filter(function (item) { return item.planKind !== 'task' && !item.allDay && (!item.startTime || !item.endTime); }).length;
+    var limitations = [];
+    if (undated) limitations.push(undated + ' ohne Datum (nicht im Kalender)');
+    if (missingPeople) limitations.push(missingPeople + ' ohne Mitarbeiter');
+    if (missingEffort) limitations.push(missingEffort + ' ohne Aufwand');
+    if (missingTime) limitations.push(missingTime + ' ohne vollständige Uhrzeit');
+    panel.classList.remove('hidden');
+    var labels = {absence: 'Abwesenheit', capacity: 'Kapazität', overlap: 'Überschneidung', uncertain: 'Zeit unklar'};
+    panel.innerHTML = '<div class="calendar-plan-conflict-head"><div><span class="calendar-plan-eyebrow">STARTVORLAGEN PRÜFEN</span><h2>Planungskonflikte <span>' + conflicts.length + '</span></h2></div><small>Sichtbare Projekte · 8 h/Tag geschätzt</small></div>' + (limitations.length ? '<p class="calendar-plan-limitations">Nicht vollständig prüfbar: ' + escapeHtml(limitations.join(' · ')) + '.</p>' : '') + (conflicts.length ? '<div class="calendar-plan-conflict-list">' + conflicts.map(function (conflict, index) {
+      var titles = conflict.items.map(function (item) { return item.projectTitle + ': ' + (item.title || 'Eintrag'); });
+      return '<article class="calendar-plan-conflict' + (conflict.kind === 'uncertain' ? ' is-uncertain' : '') + '"><div><span class="calendar-plan-conflict-type">' + escapeHtml(labels[conflict.kind] || 'Konflikt') + '</span><strong>' + escapeHtml(getDisplayDate(conflict.date)) + ' · ' + escapeHtml(getEmployeeName(conflict.employeeId)) + '</strong><p>' + escapeHtml(titles.join(' / ')) + '</p><small>' + escapeHtml(conflict.detail) + '</small></div><button type="button" class="btn btn-secondary" data-plan-conflict="' + index + '">Vorschläge prüfen</button></article>';
+    }).join('') + '</div>' : '<p class="calendar-plan-no-conflicts">Keine erkannten Konflikte. Unzugewiesene Aufgaben und nicht erfasste Zeiten können nicht geprüft werden.</p>');
+    Array.prototype.forEach.call(panel.querySelectorAll('[data-plan-conflict]'), function (button) {
+      button.addEventListener('click', function () { openStartPlanConflict(conflicts[Number(button.getAttribute('data-plan-conflict'))], bounds); });
+    });
   }
 
   function getTasks() {
@@ -819,6 +965,7 @@
     var chip = document.createElement('button');
     chip.type = 'button';
     chip.className = 'calendar-event-chip';
+    if (evt.source === 'start-plan') chip.classList.add('calendar-event-chip-draft');
     chip.dataset.id = evt.id;
     chip.dataset.type = normalizeEventType(evt.type || 'meeting');
 
@@ -843,13 +990,13 @@
     var metaEl = document.createElement('span');
     metaEl.className = 'calendar-event-chip-meta';
     var statusNames = isEmployeeStatus(evt) ? getEventParticipants(evt).map(getEmployeeName).join(', ') : '';
-    metaEl.textContent = statusNames || (evt.allDay ? 'Ganztag' : ((evt.startTime ? evt.startTime : '') + (evt.endTime ? (' - ' + evt.endTime) : '')));
+    metaEl.textContent = evt.source === 'start-plan' ? 'Startvorlage · ' + evt.projectTitle : statusNames || (evt.allDay ? 'Ganztag' : ((evt.startTime ? evt.startTime : '') + (evt.endTime ? (' - ' + evt.endTime) : '')));
 
     chip.appendChild(headEl);
     chip.appendChild(metaEl);
 
     var summary = getRsvpSummary(evt);
-    if (summary.total > 0 && !isEmployeeStatus(evt)) {
+    if (summary.total > 0 && !isEmployeeStatus(evt) && evt.source !== 'start-plan') {
       var rsvpEl = document.createElement('span');
       rsvpEl.className = 'calendar-event-chip-rsvp';
       if (summary.accepted === summary.total) rsvpEl.classList.add('all-accepted');
@@ -861,7 +1008,8 @@
 
     chip.addEventListener('click', function (e) {
       e.stopPropagation();
-      openEventDetailsModal(evt.id);
+      if (evt.source === 'start-plan') openStartPlanProject(evt.projectId);
+      else openEventDetailsModal(evt.id);
     });
 
     requestAnimationFrame(function () {
@@ -1127,6 +1275,13 @@
     var canCreate = !auth || typeof auth.canCreateCalendarEvent !== 'function' || auth.canCreateCalendarEvent();
 
     if (viewModeSelect) viewModeSelect.value = currentCalendarMode;
+    var planToggle = document.getElementById('cal-show-start-plans');
+    var planWrap = document.getElementById('cal-start-plan-project-wrap');
+    if (planToggle) { planToggle.disabled = isActivityMode; planToggle.checked = showStartPlans; }
+    if (planWrap) planWrap.classList.toggle('hidden', isActivityMode || !showStartPlans);
+    if (showStartPlans && !isActivityMode) populateStartPlanProjectFilter();
+    var planConflicts = document.getElementById('calendar-start-plan-conflicts');
+    if (planConflicts && (isActivityMode || !showStartPlans)) planConflicts.classList.add('hidden');
 
     if (exportBtn) {
       exportBtn.disabled = isActivityMode;
@@ -2002,9 +2157,10 @@
       });
 
       var allEvents = getCalendarEvents();
-      var appointmentEvents = filterAppointmentEvents(allEvents);
+      var appointmentEvents = filterAppointmentEvents(allEvents).concat(!isActivityMode ? getStartPlanEvents() : []);
       var visibleEvents = filterEventsByType(filterEventsByEmployee(appointmentEvents.slice().sort(sortEvents)));
       var bounds = monthBounds(currentViewDate);
+      renderStartPlanConflicts(bounds, allEvents);
       var legendEvents = filterEventsByEmployee(appointmentEvents).filter(function (evt) {
         return eventOverlaps(evt, bounds.start, bounds.end);
       });
@@ -2124,6 +2280,7 @@
     monthEvents.sort(sortEvents).forEach(function (evt) {
       var card = document.createElement('article');
       card.className = 'calendar-event-card';
+      if (evt.source === 'start-plan') card.classList.add('calendar-event-card-draft');
 
       var meta = getEventTypeMeta(normalizeEventType(evt.type || 'meeting'));
       var participants = getEventParticipants(evt).map(getEmployeeName);
@@ -2135,8 +2292,9 @@
       if (projectLabel) details.push('<div><strong>Projekt:</strong> ' + escapeHtml(projectLabel) + '</div>');
       if (participants.length) details.push('<div><strong>Mitarbeiter:</strong> ' + escapeHtml(participants.join(', ')) + '</div>');
       if (evt.description) details.push('<div><strong>Hinweis:</strong> ' + escapeHtml(evt.description) + '</div>');
+      if (evt.source === 'start-plan') details.unshift('<div><strong>Startvorlage</strong> · Noch nicht übernommen</div>');
 
-      var rsvpBlock = summary.total > 0 && !isEmployeeStatus(evt)
+      var rsvpBlock = summary.total > 0 && !isEmployeeStatus(evt) && evt.source !== 'start-plan'
         ? '<div class="calendar-event-card-rsvp">' +
           '<span class="calendar-rsvp-pill calendar-rsvp-pill-accepted" title="Zusagen"><span class="material-symbols-rounded" aria-hidden="true">check_circle</span>' + summary.accepted + '</span>' +
           '<span class="calendar-rsvp-pill calendar-rsvp-pill-tentative" title="Vielleicht"><span class="material-symbols-rounded" aria-hidden="true">help</span>' + summary.tentative + '</span>' +
@@ -2156,8 +2314,21 @@
         '<div class="calendar-event-details">' + details.join('') + '</div>';
 
       card.addEventListener('click', function () {
-        openEventDetailsModal(evt.id);
+        if (evt.source === 'start-plan') openStartPlanProject(evt.projectId);
+        else openEventDetailsModal(evt.id);
       });
+
+      if (evt.source === 'start-plan') {
+        var openProjectBtn = document.createElement('button');
+        openProjectBtn.type = 'button';
+        openProjectBtn.className = 'btn btn-secondary calendar-plan-open-project';
+        openProjectBtn.textContent = 'Projekt öffnen';
+        openProjectBtn.addEventListener('click', function (event) {
+          event.stopPropagation();
+          openStartPlanProject(evt.projectId);
+        });
+        card.appendChild(openProjectBtn);
+      }
 
       if (evt.source === 'task') {
         var task = getCalendarTask(evt);
@@ -3017,6 +3188,18 @@
         renderCalendar(currentViewDate);
       });
     }
+
+    var planToggle = document.getElementById('cal-show-start-plans');
+    if (planToggle) planToggle.addEventListener('change', function () {
+      showStartPlans = !!planToggle.checked;
+      renderCalendar(currentViewDate);
+    });
+
+    var planProject = document.getElementById('cal-start-plan-project');
+    if (planProject) planProject.addEventListener('change', function () {
+      selectedStartPlanProject = planProject.value || '';
+      renderCalendar(currentViewDate);
+    });
 
     var overflowToggleBtn = document.getElementById('cal-toggle-overflow-days');
     if (overflowToggleBtn) {
