@@ -1951,15 +1951,24 @@
       title: typeof entry.title === 'string' ? entry.title.trim() : '',
       description: typeof entry.description === 'string' ? entry.description.trim() : '',
       date: typeof entry.date === 'string' ? entry.date : '',
+      endDate: typeof entry.endDate === 'string' ? entry.endDate : '',
+      allDay: !!entry.allDay,
       startTime: typeof entry.startTime === 'string' ? entry.startTime : '',
       endTime: typeof entry.endTime === 'string' ? entry.endTime : '',
       type: typeof entry.type === 'string' && entry.type ? entry.type : 'meeting',
+      planDependencyId: typeof entry.planDependencyId === 'string' ? entry.planDependencyId : '',
+      attendeeIds: Array.isArray(entry.attendeeIds) ? entry.attendeeIds.filter(Boolean) : [],
       source: typeof entry.source === 'string' && entry.source ? entry.source : 'ai'
     };
   }
 
   function normalizeExecutionPlanTask(entry) {
     if (!entry || typeof entry !== 'object') entry = {};
+    var assigneeIds = [];
+    (Array.isArray(entry.assigneeIds) ? entry.assigneeIds : []).concat(entry.assigneeId || []).forEach(function (value) {
+      var id = typeof value === 'string' ? value.trim() : '';
+      if (id && assigneeIds.indexOf(id) === -1) assigneeIds.push(id);
+    });
     return {
       id: entry.id || generateId(),
       title: typeof entry.title === 'string' ? entry.title.trim() : '',
@@ -1972,10 +1981,12 @@
       sequenceIndex: normalizeTaskSequenceIndex(entry.sequenceIndex),
       dependsOnPrevious: !!entry.dependsOnPrevious,
       chainWithPrevious: !!entry.chainWithPrevious,
+      planDependencyId: typeof entry.planDependencyId === 'string' ? entry.planDependencyId : '',
       externalDependencyTaskId: typeof entry.externalDependencyTaskId === 'string' ? entry.externalDependencyTaskId : '',
       subtasks: Array.isArray(entry.subtasks) ? entry.subtasks.filter(Boolean) : [],
       notes: Array.isArray(entry.notes) ? entry.notes : [],
-      assigneeId: typeof entry.assigneeId === 'string' ? entry.assigneeId : ''
+      assigneeId: assigneeIds[0] || '',
+      assigneeIds: assigneeIds
     };
   }
 

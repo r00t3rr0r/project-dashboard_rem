@@ -19,7 +19,7 @@ function harness(events, tasks) {
   }
   const grid=element(),list=element(),legend=element(),downloads=[];
   const document={
-    addEventListener(){},createElement:element,body:{appendChild(){},removeChild(){}},
+    addEventListener(){},createElement:element,createElementNS:element,body:{appendChild(){},removeChild(){}},
     getElementById:id=>id==='calendar-grid'?grid:id==='calendar-events-list'?list:id==='calendar-type-legend'?legend:null
   };
   const window={opened:[],openedTasks:[],openedFlows:[],alerts:[],DataLayer:{
@@ -262,13 +262,13 @@ test('group counts follow the employee filter and keep missing projects separate
 
 function graphRows(list) {
   const wrap=list.children.find(child=>child.className==='calendar-gitgraph-wrap');
-  return wrap?wrap.children[1].children.filter(row=>row.children[2].innerHTML.includes('calendar-gitgraph-badge')):[];
+  return wrap?wrap.children.find(child=>child.className==='calendar-gitgraph').children.filter(row=>row.children[2].innerHTML.includes('calendar-gitgraph-badge')):[];
 }
 
 test('workflow graph shows every commit as a node without hiding other activity or employee filtering',()=>{
   const {events,tasks}=fixtures();
   Object.assign(tasks[0],{title:'Tagesaufgabe',projectId:'p1',assigneeId:'alice',assigneeIds:['alice','bob'],
-    status:'done',progress:100,history:[{type:'updated',at:'2020-01-02T11:00:00Z',progress:100}],
+    status:'done',progress:100,subtasks:[{title:'Review',completed:true}],history:[{type:'updated',at:'2020-01-02T11:00:00Z',progress:100}],
   });
   tasks[0].githubCommitImport.dailyTaskDate='2020-01-02';
   tasks[0].githubCommitImport.commits.forEach(commit=>{commit.calendarDate='2020-01-02';commit.calendarTime='10:00';});
@@ -285,6 +285,8 @@ test('workflow graph shows every commit as a node without hiding other activity 
   assert.match(commit.children[0].innerHTML,/calendar-gitgraph-lane-chip[^>]*>Tagesaufgabe/);
   assert.equal(commit.children[1].className,'calendar-gitgraph-rail');
   assert.doesNotMatch(commit.children[2].innerHTML,/calendar-gitgraph-(meta|lane-chip)/);
+  assert.match(commit.children[2].innerHTML,/Teilaufgaben 1\/1/);
+  assert.match(commit.children[2].innerHTML,/Erledigt: Review/);
   commit.handlers.click();
   assert.equal(window.openedTasks[0].id,'t1');
   assert(tasks[0].githubCommitImport.commits.some(item=>item.sha===window.openedTasks[0].sha));
@@ -294,7 +296,9 @@ test('workflow graph shows every commit as a node without hiding other activity 
   assert.deepEqual(window.openedTasks[1],{id:'t1',sha:undefined});
   const dayCells=grid.children.filter(child=>child.children.some(item=>item.className==='calendar-event-list'));
   const day2=dayCells[1].children.find(child=>child.className==='calendar-event-list');
-  assert(day2.children.some(child=>child.className==='calendar-commit-group calendar-commit-group--compact'));
+  const project=day2.children.find(child=>child.className==='calendar-flow-project');
+  assert(project);
+  assert(project.children[1].children.some(child=>child.className==='calendar-commit-group calendar-commit-group--compact'));
   api.setEmployee('bob');
   api.renderCalendar(new Date(2020,0,1));
   const filtered=graphRows(list).filter(r=>/>Commit</.test(r.children[2].innerHTML));
@@ -321,7 +325,7 @@ test('graph opens retroactive commit activity as a task and reports missing task
   assert.equal(window.openedFlows[0].date,'2020-01-02');
   const orphanRow=rows.find(row=>row.children[2].innerHTML.includes('Verwaist'));
   orphanRow.handlers.click();
-  assert.match(window.alerts[0],/Aufgabe.*nicht mehr verfuegbar/);
+  assert.equal(window.alerts.length,0);
   assert.equal(window.opened[0],'orphan');
 });
 

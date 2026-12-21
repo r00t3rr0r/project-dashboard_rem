@@ -783,6 +783,9 @@ function normalizeMilestoneItem(item,index){
     date:normalizeMilestoneDate(source.date),
     startTime:normalizeMilestoneTime(source.startTime),
     endTime:normalizeMilestoneTime(source.endTime),
+    endDate:normalizeMilestoneDate(source.endDate),
+    allDay:!!source.allDay,
+    attendeeIds:Array.isArray(source.attendeeIds)?source.attendeeIds.slice():[],
     type:'release'
   };
 }
@@ -848,7 +851,7 @@ function openMilestoneReviewDialog(project,milestoneDraft){
       if(!list.length)list=[normalizeMilestoneItem({},0)];
       return list.map(function(item,idx){
         return ''
-          +'<article class="infohub-card" data-milestone-row="'+idx+'">'
+          +'<article class="infohub-card" data-milestone-row="'+idx+'" data-milestone-id="'+escapeHtml(item.id||'')+'">'
             +'<div class="project-form-grid">'
               +'<label class="form-group"><span>Titel</span><input type="text" data-field="title" value="'+escapeHtml(item.title||'')+'"></label>'
               +'<label class="form-group"><span>Datum</span><input type="date" data-field="date" value="'+escapeHtml(item.date||'')+'"></label>'
@@ -899,11 +902,20 @@ function openMilestoneReviewDialog(project,milestoneDraft){
         var title=String(titleEl&&titleEl.value||'').trim();
         var date=normalizeMilestoneDate(dateEl&&dateEl.value||'');
         if(!title||!date)return;
+        var existing=items.find(function(item){return String(item.id||'')===String(row.getAttribute('data-milestone-id')||'');});
+        var endDate=existing&&existing.endDate||'';
+        if(endDate&&existing.date&&existing.date!==date&&window.StartPlanLogic){
+          var days=Math.round((Date.parse(date+'T00:00:00Z')-Date.parse(existing.date+'T00:00:00Z'))/86400000);
+          endDate=window.StartPlanLogic.addDays(endDate,days);
+        }
         result.push(normalizeMilestoneItem({
-          id:window.DataLayer.generateId(),
+          id:existing&&existing.id||window.DataLayer.generateId(),
           title:title,
           description:String(descEl&&descEl.value||'').trim(),
           date:date,
+          endDate:endDate,
+          allDay:!!(existing&&existing.allDay),
+          attendeeIds:existing&&existing.attendeeIds||[],
           startTime:normalizeMilestoneTime(startEl&&startEl.value||''),
           endTime:normalizeMilestoneTime(endEl&&endEl.value||'')
         },idx));
@@ -957,6 +969,10 @@ function applyProjectStart(projectId,milestones){
   var queueTasks=(draft.queuedTasks||[]).slice();
   var queueEvents=(draft.queuedEvents||[]).slice();
   var createdTasks=[];
+  var createdByPlanId={};
+  var plannedDependencies=[];
+  var knownLabels=window.DataLayer.getLabels?window.DataLayer.getLabels():[];
+  if(window.StartPlanLogic&&window.StartPlanLogic.items(draft).some(function(entry){return !!entry.item.planDependencyId;}))window.StartPlanLogic.validate(draft);
 
   queueTasks.sort(function(a,b){
     var aSeq=Number(a&&a.sequenceIndex||0)||0;
@@ -979,11 +995,15 @@ function applyProjectStart(projectId,milestones){
       description:item.description||'',
       projectId:projectId,
       assigneeId:item.assigneeId||null,
+      assigneeIds:Array.isArray(item.assigneeIds)?item.assigneeIds.slice():[],
       status:'backlog',
       priority:item.priority||'medium',
       urgency:item.urgency||'normal',
       effortHours:Number(item.effortHours||0)||0,
-      labels:Array.isArray(item.labels)?item.labels.slice():[],
+      labels:(Array.isArray(item.labels)?item.labels:[]).map(function(value){
+        var match=knownLabels.find(function(label){return String(label.id)===String(value)||String(label.name||'').trim().toLowerCase()===String(value).trim().toLowerCase();});
+        return match?match.id:value;
+      }).filter(function(value,index,list){return !!value&&list.indexOf(value)===index;}),
       schedule:item.schedule&&typeof item.schedule==='object'?item.schedule:{mode:'none',deadline:'',fixedAt:'',rangeStart:'',rangeEnd:''},
       sequenceIndex:Number(item.sequenceIndex||0)||0,
       dependsOnPrevious:!!item.dependsOnPrevious,
@@ -993,19 +1013,32 @@ function applyProjectStart(projectId,milestones){
           return { id: (window.DataLayer && typeof window.DataLayer.generateId === 'function') ? window.DataLayer.generateId() : ('subtask_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)), title: subtask.trim(), completed: false, createdAt: new Date().toISOString() };
         }
         if (subtask && typeof subtask === 'object') {
-          return {
+          return Object.assign({},subtask,{
             id: subtask.id || ((window.DataLayer && typeof window.DataLayer.generateId === 'function') ? window.DataLayer.generateId() : ('subtask_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8))),
             title: String(subtask.title || subtask.text || '').trim(),
             completed: !!subtask.completed,
             createdAt: subtask.createdAt || new Date().toISOString()
-          };
+          });
         }
         return null;
       }).filter(function (subtask) { return !!(subtask && subtask.title); }),
       notes:Array.isArray(item.notes)?item.notes.slice():[]
     };
     var created=window.DataLayer.createTask(payload);
-    if(created)createdTasks.push(created);
+    if(created){
+      createdTasks.push(created);
+      if(item.id)createdByPlanId[String(item.id)]=created;
+      if(String(item.planDependencyId||'').indexOf('task:')===0)plannedDependencies.push({task:created,predecessor:String(item.planDependencyId).slice(5)});
+    }
+  });
+
+  plannedDependencies.forEach(function(link){
+    var predecessor=createdByPlanId[link.predecessor];
+    if(!predecessor||!predecessor.id)return;
+    var dependencyIds=Array.isArray(link.task.dependencyTaskIds)?link.task.dependencyTaskIds.slice():[];
+    if(dependencyIds.indexOf(predecessor.id)===-1)dependencyIds.push(predecessor.id);
+    link.task.dependencyTaskIds=dependencyIds;
+    window.DataLayer.updateTask(link.task);
   });
 
   queueEvents.forEach(function(item){
@@ -1015,6 +1048,8 @@ function applyProjectStart(projectId,milestones){
       description:item.description||'',
       date:item.date,
       startDate:item.date,
+      endDate:item.endDate||item.date,
+      allDay:!!item.allDay,
       startTime:item.startTime||'',
       endTime:item.endTime||'',
       type:item.type||'meeting',
@@ -1030,10 +1065,13 @@ function applyProjectStart(projectId,milestones){
       description:item.description||'',
       date:item.date,
       startDate:item.date,
+      endDate:item.endDate||item.date,
+      allDay:!!item.allDay,
       startTime:item.startTime||'',
       endTime:item.endTime||'',
       type:'release',
-      projectId:projectId
+      projectId:projectId,
+      attendeeIds:Array.isArray(item.attendeeIds)?item.attendeeIds.slice():[]
     });
   });
 
@@ -1741,10 +1779,15 @@ function hasProjectEverStarted(project){
   return calculateRunningProjectSummary(project).hasWork;
 }
 
+function canManageStartTemplate(project){
+  if(!project)return false;
+  var status=String(project.status||'').toLowerCase();
+  var draft=project.executionPlanDraft&&typeof project.executionPlanDraft==='object'?project.executionPlanDraft:{};
+  return (!status||['planning','draft','new'].indexOf(status)!==-1)&&!project.startDate&&!project.startedAt&&draft.status!=='applied';
+}
+
 function shouldShowProjectStartTemplate(project, projection){
-  var status=String(project&&project.status||'').toLowerCase();
-  if(status&&status!=='planning'&&status!=='draft'&&status!=='new')return false;
-  return !!(projection&&projection.hasPlan&&!hasProjectEverStarted(project));
+  return !!(projection&&projection.hasPlan&&canManageStartTemplate(project));
 }
 
 function getEmployeesForTasks(tasks){
@@ -2313,7 +2356,7 @@ function renderProjectStartPlanInline(project,canEdit,menuHtml){
   var projection=calculateProjectStartProjection(project);
   var showStartTemplate=shouldShowProjectStartTemplate(project,projection);
   var runningSummary=calculateRunningProjectSummary(project);
-  var showRunningSummary=hasProjectEverStarted(project)&&runningSummary.hasWork;
+  var showRunningSummary=!canManageStartTemplate(project)&&hasProjectEverStarted(project)&&runningSummary.hasWork;
 
   var chips=[];
   if(showStartTemplate&&(projection.counts.tasks||projection.counts.events||projection.counts.milestones)){
@@ -2338,8 +2381,11 @@ function renderProjectStartPlanInline(project,canEdit,menuHtml){
   if(project.github&&project.github.url)chips.push(renderProjectBranches(project));
 
   var actions='';
+  if(canManageStartTemplate(project)){
+    actions+='<button type="button" class="btn btn-secondary project-card-head-inline-btn" data-action="open-start-plan" data-id="'+escapeHtml(project.id)+'" '+(canEdit?'':'disabled')+'>Startvorlage planen</button>';
+  }
   if(showStartTemplate){
-    actions=''
+    actions+=''
       +'<button class="btn btn-primary project-card-head-inline-btn" data-action="start-project" data-id="'+escapeHtml(project.id)+'" '+(canEdit?'':'disabled')+'>Projektstart & Meilensteine</button>';
   }
   if(isProjectKnowledgeAdmin()&&project.github&&project.github.url){
@@ -4733,6 +4779,17 @@ function selectProjectCenter(container,projectId){
   return true;
 }
 
+function openProjectCenter(projectId){
+  if(!projectId||!window.DataLayer.getProjectById(projectId))return false;
+  if(window.AppShell&&typeof window.AppShell.navigateTo==='function')window.AppShell.navigateTo('projects');
+  render();
+  var container=byId('project-list');
+  if(!selectProjectCenter(container,String(projectId)))return false;
+  var card=Array.prototype.find.call(container.querySelectorAll('.project-card'),function(item){return item.getAttribute('data-project-id')===String(projectId);});
+  if(card&&card.scrollIntoView)card.scrollIntoView({block:'start'});
+  return true;
+}
+
 function bindProjectSelection(container){
   if(!container||container.__projectSelectionBound)return;
   container.__projectSelectionBound=true;
@@ -6144,8 +6201,12 @@ function trimKnowledgeToBytes(text,budget){
   return {text:knowledgeUtf8Slice(text,head,false)+marker+knowledgeUtf8Slice(text,content-head,true),truncated:true};
 }
 
+var PROJECT_KNOWLEDGE_OLLAMA_CONTEXT_TOKENS=262144;
+var PROJECT_KNOWLEDGE_OLLAMA_OUTPUT_TOKENS=4096;
+var PROJECT_KNOWLEDGE_TOKEN_RESERVE=1024;
+var PROJECT_KNOWLEDGE_OLLAMA_PROMPT_BYTES=5120;
 function knowledgeWorkbenchBudget(provider){
-  return provider==='ollama'?8192-2048-1024:48000;
+  return provider==='ollama'?PROJECT_KNOWLEDGE_OLLAMA_PROMPT_BYTES:48000;
 }
 
 // Fair-share allocation: small parts stay complete, large parts split the remaining budget.
@@ -8217,7 +8278,9 @@ function openProjectKnowledgeEditor(projectId,options){
       function attempt(retry){
         if(controller.signal.aborted)return Promise.reject(Object.assign(new Error('Abgebrochen'),{name:'AbortError'}));
         if(retry){chatStatus.textContent=status+' Quellenangaben werden erneut angefordert …';payload.promptConfig.temperature=0;}
-        return Promise.resolve(window.LocalOllama.generate('/api/ai/project-knowledge',payload,{selection:providerSelection,provider:provider,signal:controller.signal})).then(function(result){
+        return Promise.resolve(window.LocalOllama.generate('/api/ai/project-knowledge',payload,{
+          selection:providerSelection,provider:provider,signal:controller.signal,onProgress:function(){}
+        })).then(function(result){
           if(controller.signal.aborted)throw Object.assign(new Error('Abgebrochen'),{name:'AbortError'});
           try{return parseKnowledgeChatAnswer(result&&result.markdown,sources);}
           catch(error){
@@ -8462,7 +8525,9 @@ function openProjectKnowledgeEditor(projectId,options){
     var modelInput=byId('ai-model-'+projectId);
     var model=modelInput&&modelInput.value?modelInput.value.trim():aiState.preferredModel;
     var payload={projectId:project.id,projectTitle:getProjectTitle(project),analysisOnly:true,knowledgePrompt:prompt,
-      promptConfig:{temperature:temperature,maxTokens:provider==='ollama'?2048:6000,contextTokens:8192}};
+      promptConfig:{temperature:temperature,
+        maxTokens:provider==='ollama'?PROJECT_KNOWLEDGE_OLLAMA_OUTPUT_TOKENS:6000,
+        contextTokens:provider==='ollama'?PROJECT_KNOWLEDGE_OLLAMA_CONTEXT_TOKENS:8192}};
     if(provider==='ollama'&&model)payload.model=model;
     var signal=state.controller.signal;
     return Promise.resolve().then(function(){
@@ -11279,7 +11344,7 @@ function generateAiKnowledgeForProject(projectId){
   var commitCount=0;
   return Promise.resolve().then(function(){
     openKnowledgeProgressDialog(project,run);
-    updateKnowledgeProgress(projectId,'Start · Anbieter: '+provider+' · Kontext: 8192 Tokens · Antwortbudget: 4096 Tokens · Reserve: 1024 Tokens');
+    updateKnowledgeProgress(projectId,'Start · Anbieter: '+provider+' · Kontext: '+PROJECT_KNOWLEDGE_OLLAMA_CONTEXT_TOKENS+' Tokens · Antwortbudget: '+PROJECT_KNOWLEDGE_OLLAMA_OUTPUT_TOKENS+' Tokens · Reserve: '+PROJECT_KNOWLEDGE_TOKEN_RESERVE+' Tokens');
     setKnowledgeRunStep(projectId,'prepare','active');
     return readKnowledgeForUpdate(projectId,!!existingPath);
   }).then(function(markdown){
@@ -11426,13 +11491,13 @@ function generateAiKnowledgeForProject(projectId){
           var known=splitKnowledgeSection(section);
           if(known)return processSplit(section,known);
         }
-        if(inputBound+4096+1024>8192)throw new Error('Chunk ueberschreitet das reservierte KI-Kontextfenster.');
+        if(inputBound+PROJECT_KNOWLEDGE_OLLAMA_OUTPUT_TOKENS+PROJECT_KNOWLEDGE_TOKEN_RESERVE>PROJECT_KNOWLEDGE_OLLAMA_CONTEXT_TOKENS)throw new Error('Chunk ueberschreitet das reservierte KI-Kontextfenster.');
         updateKnowledgeProgress(projectId,'KI erstellt Abschnitt '+(run.completed+1)+' von '+run.total+': '+section.label
           +' · Eingabe <= '+inputBound+' Tokens (konservative UTF-8-Grenze) · Teilungstiefe '+section.depth);
         return window.LocalOllama.generate('/api/ai/project-knowledge',{
           projectId:project.id,projectTitle:getProjectTitle(project),github:project.github,
           model:model,analysisOnly:true,knowledgePrompt:prompt,
-          promptConfig:{temperature:0.2,maxTokens:4096,contextTokens:8192}
+          promptConfig:{temperature:0.2,maxTokens:PROJECT_KNOWLEDGE_OLLAMA_OUTPUT_TOKENS,contextTokens:PROJECT_KNOWLEDGE_OLLAMA_CONTEXT_TOKENS}
         },{selection:providerSelection,provider:provider,signal:run.controller.signal,onProgress:function(text){
           if(!run.controller.signal.aborted)updateKnowledgeProgress(projectId,null,text?previewPart(section,text,false):previewBase);
         }}).then(function(result){
@@ -12660,6 +12725,41 @@ function bindListActions(){
       return;
     }
 
+    if(action==='open-start-plan'){
+      if(!canEdit||!canManageStartTemplate(project)){notify('Die Startvorlage kann nicht bearbeitet werden.','error');return;}
+      if(!window.StartPlanUI){notify('Die Planungsoberfläche konnte nicht geladen werden.','error');return;}
+      window.StartPlanUI.open(projectId,{generateMilestones:function(id){
+        var current=window.DataLayer.getProjectById(id);
+        if(!current)return Promise.reject(new Error('Projekt nicht gefunden.'));
+        return postJsonWithFallback('/api/ai/project-milestones-draft',buildMilestonePromptPayload(current)).then(function(body){
+          var result=body&&body.draft&&typeof body.draft==='object'?body.draft:{};
+          return (Array.isArray(result.milestones)?result.milestones:[]).map(function(item,index){return normalizeMilestoneItem(item,index);});
+        });
+      },generateSchedule:function(id,plan,capacityContext){
+        var current=window.DataLayer.getProjectById(id);
+        if(!current)return Promise.reject(new Error('Projekt nicht gefunden.'));
+        var context=capacityContext||{references:{},members:[],dailyHours:8,from:'',to:''};
+        var entries=window.StartPlanLogic.items(plan).map(function(entry){return {
+          id:window.StartPlanLogic.key(entry),kind:entry.kind,title:entry.item.title,
+          date:window.StartPlanLogic.date(entry),end:entry.kind==='task'&&entry.item.schedule&&entry.item.schedule.rangeEnd||'',
+          predecessor:window.StartPlanLogic.predecessor(entry),effortHours:entry.item.effortHours||0,
+          assignees:entry.kind==='task'?window.StartPlanLogic.assignees(entry.item).map(function(employeeId){return context.references[employeeId]||'unbekannt';}):[]
+        };});
+        var prompt='Plane ausschliesslich Aufgaben ohne Datum anhand von Projektkontext, Aufwand und Vorgaengern. '
+          +'Nutze das heutige Datum als fruehesten Planungstag. Erfinde keine festen Zusagen; Daten sind Vorschlaege. '
+          +'Antworte nur als JSON: {"summaryMarkdown":"Annahmen","task":{},"taskSuggestions":[],"events":[{"title":"task:EXAKTE_ID","date":"YYYY-MM-DD","type":"task"}]}. '
+          +'Jeder events.title muss exakt der ID einer unterminierten Aufgabe entsprechen. Keine bestehenden Termine verschieben. '
+          +'Vorgaenger muessen vor dem Beginn enden. Bevorzuge parallele unabhaengige Arbeit; respektiere anonymisierte Kapazitaeten, bestehende Zuweisungen und freie Stunden. '
+          +'Plane keine Aufgaben mit unklarer Verfuegbarkeit oder ohne Zuweisung. Gib nur Termine im angegebenen Zeitraum zurueck. '
+          +'\nProjekt: '+getProjectTitle(current)+'\nPlan: '+JSON.stringify(entries)+'\nKapazitaet: '+JSON.stringify({from:context.from,to:context.to,dailyHours:context.dailyHours,members:context.members});
+        return postJsonWithFallback('/api/ai/meeting-task-draft',{projectId:id,projectTitle:getProjectTitle(current),draftInput:'Terminvorschlaege fuer unterminierte Aufgaben',promptConfig:{prompt:prompt,temperature:0.2},options:{scheduleMode:'auto'}}).then(function(body){
+          var result=body&&body.draft||{};
+          return (Array.isArray(result.events)?result.events:[]).map(function(item){return {id:String(item.title||''),date:String(item.date||'')};}).filter(function(item){return (!context.from||item.date>=context.from)&&(!context.to||item.date<=context.to);});
+        });
+      }});
+      return;
+    }
+
     if(action==='resolve-project-blocker'){
       if(!canEdit){
         notify('Dieses Projekt kann nicht bearbeitet werden.','error');
@@ -12815,6 +12915,7 @@ window[NAMESPACE]={
   bindInfoHubActions:bindInfoHubActions,
   bindProjectSelection:bindProjectSelection,
   selectProjectCenter:selectProjectCenter,
+  openProjectCenter:openProjectCenter,
   render:render,
   renderDashboardHostingStatus:function(project){return renderHostingStatus(project,true);},
   renderDashboardHostingServer:function(project){return renderHostingServerSummary(project,true);},

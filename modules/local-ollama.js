@@ -125,9 +125,11 @@ function configFrom(payload){
   var config=payload&&payload.promptConfig&&typeof payload.promptConfig==='object'?payload.promptConfig:{};
   var temperature=Number(config.temperature);
   var maxTokens=Number(config.maxTokens);
+  var contextTokens=Number(config.contextTokens);
   return {
     temperature:isFinite(temperature)?Math.max(0,Math.min(1,temperature)):0.3,
-    maxTokens:isFinite(maxTokens)?Math.max(200,Math.min(6000,Math.round(maxTokens))):3200
+    maxTokens:isFinite(maxTokens)?Math.max(200,Math.min(6000,Math.round(maxTokens))):3200,
+    contextTokens:isFinite(contextTokens)?Math.max(8192,Math.min(262144,Math.round(contextTokens))):8192
   };
 }
 
@@ -135,7 +137,7 @@ function devBudget(payload){
   var maxTokens=Number(payload&&payload.maxTokens),contextTokens=Number(payload&&payload.contextTokens);
   return {
     maxTokens:isFinite(maxTokens)&&maxTokens>0?Math.max(200,Math.min(16384,Math.round(maxTokens))):8192,
-    contextTokens:isFinite(contextTokens)&&contextTokens>0?Math.max(4096,Math.min(131072,Math.round(contextTokens))):32768
+    contextTokens:isFinite(contextTokens)&&contextTokens>0?Math.max(4096,Math.min(262144,Math.round(contextTokens))):32768
   };
 }
 
@@ -263,7 +265,7 @@ function resolvedPayload(payload){
     maxTokens:global.maxTokens
   });
   if(next.knowledgePrompt){
-    next.promptConfig=Object.assign({},next.promptConfig,supplied,{contextTokens:8192});
+    next.promptConfig=Object.assign({},next.promptConfig,supplied,{contextTokens:supplied.contextTokens||262144});
   }
   return next;
 }
@@ -493,7 +495,7 @@ function privateLocalGenerate(prompt,model,options){
   return privateLocalRequest('/api/generate',{
     method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({model:taggedModel+':local',prompt:prompt,stream:false,format:options&&options.schema||'json',truncate:false,
-      options:{temperature:0.1,num_predict:4096,num_ctx:16384}}),
+      options:{temperature:0.1,num_predict:4096,num_ctx:262144}}),
     signal:operation.controller?operation.controller.signal:undefined
   }).then(function(body){
     if(body.done_reason==='length')throw new Error('Die lokale KI-Ausgabe wurde abgeschnitten. Bitte ein geeignetes Modell wählen.');
@@ -839,10 +841,10 @@ function generateCore(path,payload,options){
     }
     if(path==='/api/ai/project-knowledge'){
       requestBody.truncate=false;
-      requestBody.options.num_ctx=8192;
+      requestBody.think=false;
+      requestBody.options.num_ctx=config.contextTokens;
       if(options&&typeof options.onProgress==='function'){
         requestBody.stream=true;
-        requestBody.think=false;
         return localKnowledgeStream(requestBody,options).then(function(result){return wrapResult(path,payload,result.text);});
       }
     }

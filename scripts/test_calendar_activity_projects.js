@@ -6,10 +6,19 @@ const {test} = require('node:test');
 
 function harness() {
   function element() {
+    let html='';
+    const classes=new Set();
     return {
-      children:[],dataset:{},style:{setProperty(){}},innerHTML:'',textContent:'',
+      children:[],dataset:{},attributes:{},style:{setProperty(){}},textContent:'',
+      get innerHTML(){return html;},
+      set innerHTML(value){html=value;this.children=[];},
       appendChild(child){this.children.push(child);},
-      setAttribute(){},addEventListener(type,fn){(this.listeners||(this.listeners={}))[type]=fn;},classList:{add(){},toggle(){}},
+      setAttribute(name,value){this.attributes[name]=value;},addEventListener(type,fn){(this.listeners||(this.listeners={}))[type]=fn;},
+      classList:{add(name){classes.add(name);},contains(name){return classes.has(name);},toggle(name,on){if(on) classes.add(name); else classes.delete(name);}},
+      querySelector(selector){
+        return findAll(this,child=>selector==='button'?child.type==='button':selector==='[aria-pressed="true"]'&&child.attributes['aria-pressed']==='true')[0] || null;
+      },
+      focus(){},
       insertAdjacentHTML(position,html){this.innerHTML+=html;}
     };
   }
@@ -55,7 +64,8 @@ test('recovered completion with unknown progress does not invent a percentage',(
 
 function graphBodies(list) {
   const wrap=list.children.find(child=>child.className==='calendar-gitgraph-wrap');
-  return wrap.children[1].children.filter(row=>row.children[2].innerHTML.includes('calendar-gitgraph-badge'));
+  const graph=wrap.children.find(child=>child.className==='calendar-gitgraph');
+  return graph ? graph.children.filter(row=>row.children[2].innerHTML.includes('calendar-gitgraph-badge')) : [];
 }
 
 test('graph rows display the project independently and escape project names',()=>{
@@ -89,6 +99,109 @@ test('graph highlights employees and projects with legend colors and shows task 
   assert.match(row.children[0].innerHTML,/is-project" style="--entity-color:var\(--accent-[a-z]+[^"]*"[^>]*>Projekt &lt;Atlas&gt;</);
   assert.match(row.children[2].innerHTML,/--label-color:#ff0000[^>]*>Frontend</);
   assert.match(row.children[2].innerHTML,/>&lt;UX&gt;</);
+});
+
+test('graph entries show current subtask, chain and dependency context safely and update the cache',()=>{
+  const {api,list,window}=harness();
+  const predecessor={id:'prev',title:'Vorbereitung <Plan>'};
+  const task={id:'t1',title:'Aufgabe',dependsOnPrevious:true,sequenceIndex:4,dependencyTaskIds:['prev','missing'],
+    subtasks:[{title:'Erledigt <Test>',completed:true},{title:'Noch offen',done:false},'Dokumentieren']};
+  const next={id:'next',title:'Nacharbeit',dependsOnPrevious:true,dependencyTaskIds:['t1']};
+  window.DataLayer.getTasks=()=>[predecessor,task,next];
+  const entries=[{...activity('p1'),taskId:'t1'}];
+  api.renderActivityList(new Date(2020,0,1),entries);
+  let row=graphBodies(list)[0], html=row.children[2].innerHTML;
+  assert.match(html,/Teilaufgaben 1\/3/);
+  assert.match(html,/Offen: Noch offen/);
+  assert.match(html,/\+1 weitere/);
+  assert.match(html,/Erledigt &lt;Test&gt;/);
+  assert.doesNotMatch(html,/<Test>/);
+  assert.match(html,/Kettenaufgabe · Reihenfolge 4/);
+  assert.match(html,/2 Voraussetzungen/);
+  assert.match(html,/Vorbereitung &lt;Plan&gt;/);
+  assert.match(html,/Nicht verfuegbare Aufgabe \(missing\)/);
+  assert.match(html,/Folgeaufgabe: Nacharbeit/);
+  assert.match(row.attributes['aria-label'],/Aktueller Aufgabenstand/);
+  task.subtasks[1].done=true;
+  api.renderActivityList(new Date(2020,0,1),entries);
+  row=graphBodies(list)[0];
+  assert.match(row.children[2].innerHTML,/Teilaufgaben 2\/3/);
+  const firstHtml=row.children[2].innerHTML;
+  next.title='Aktualisierte Folge';
+  api.renderActivityList(new Date(2020,0,1),entries);
+  assert.notEqual(graphBodies(list)[0].children[2].innerHTML,firstHtml);
+  assert.match(graphBodies(list)[0].children[2].innerHTML,/Aktualisierte Folge/);
+});
+
+test('ordinary dependencies are not described as chain tasks',()=>{
+  const {api,list,window}=harness();
+  window.DataLayer.getTasks=()=>[{id:'t1',sequenceIndex:5,dependencyTaskIds:['t0']},{id:'t0',title:'Vorgaenger'}];
+  api.renderActivityList(new Date(2020,0,1),[{...activity('p1'),taskId:'t1'}]);
+  const html=graphBodies(list)[0].children[2].innerHTML;
+  assert.match(html,/Voraussetzung: Vorgaenger/);
+  assert.doesNotMatch(html,/Kettenaufgabe/);
+});
+
+test('graph explorer highlights historical employees, current projects, task and day without filtering',()=>{
+  const {api,list,window}=harness();
+  window.DataLayer.getTasks=()=>[
+    {id:'t1',title:'Erste',projectId:'p1',projectIds:['p1','p2']},
+    {id:'t2',title:'Zweite',projectId:'p2',projectIds:['p2']}
+  ];
+  const entries=[
+    {...activity('p1'),taskId:'t1',taskTitle:'Erste',assigneeIds:['alice']},
+    {...activity('p1'),taskId:'t1',taskTitle:'Erste',date:'2020-01-03',assigneeIds:['bob']},
+    {...activity('p2'),taskId:'t2',taskTitle:'Zweite',assigneeIds:['bob']}
+  ];
+  api.renderActivityList(new Date(2020,0,1),entries);
+  const rows=graphBodies(list);
+  const wrap=list.children.find(child=>child.className==='calendar-gitgraph-wrap');
+  const explorer=wrap.children.find(child=>child.className==='calendar-gitgraph-explorer');
+  const target=rows.find(row=>row.children[0].innerHTML.includes('Alice'));
+  target.listeners.focus();
+  assert.equal(rows.filter(row=>row.classList.contains('is-related')).length,2);
+  const choice=label=>findAll(explorer,child=>child.textContent===label)[0];
+  choice('Projekt: Projekt Beta').listeners.click();
+  assert.equal(rows.filter(row=>row.classList.contains('is-related')).length,3);
+  assert.match(findAll(explorer,child=>child.className==='calendar-gitgraph-explorer-summary')[0].textContent,/3 von 3 sichtbaren Eintraegen.*02\.01\.2020.*03\.01\.2020/);
+  choice('Mitarbeiter: Alice').listeners.click();
+  assert.equal(rows.filter(row=>row.classList.contains('is-related')).length,1);
+  choice('Tag: 02.01.2020').listeners.click();
+  assert.equal(rows.filter(row=>row.classList.contains('is-related')).length,2);
+  choice('Aufgabe').listeners.click();
+  assert.equal(rows.filter(row=>row.classList.contains('is-related')).length,2);
+  target.listeners.blur();
+  assert.equal(rows.filter(row=>row.classList.contains('is-related')).length,2);
+  choice('Hervorhebung loesen').listeners.click();
+  assert.equal(rows.filter(row=>row.classList.contains('is-related')).length,0);
+  assert.equal(rows.length,3);
+});
+
+test('graph cache updates when secondary project assignments change',()=>{
+  const {api,list,window}=harness();
+  const task={id:'t1',projectId:'p1',projectIds:['p1']};
+  window.DataLayer.getTasks=()=>[task];
+  const entries=[{...activity('p1'),taskId:'t1'}];
+  api.renderActivityList(new Date(2020,0,1),entries);
+  const first=list.children.find(child=>child.className==='calendar-gitgraph-wrap');
+  task.projectIds.push('p2');
+  api.renderActivityList(new Date(2020,0,1),entries);
+  const second=list.children.find(child=>child.className==='calendar-gitgraph-wrap');
+  assert.notEqual(first,second);
+  graphBodies(list)[0].listeners.focus();
+  assert.ok(findAll(second,child=>child.textContent==='Projekt: Projekt Beta').length);
+});
+
+test('overlapping tasks have distinct graph lanes beyond six',()=>{
+  const {api,list}=harness();
+  const entries=[];
+  for(let i=0;i<8;i++) {
+    entries.push({...activity('p1'),taskId:'task'+i,date:'2020-01-02'});
+    entries.push({...activity('p1'),taskId:'task'+i,date:'2020-01-03'});
+  }
+  api.renderActivityList(new Date(2020,0,1),entries);
+  const rows=graphBodies(list);
+  assert.equal(rows[0].children[1].children.length,8);
 });
 
 test('projects get legend colors by position and legend keys filter graph rows on click',()=>{

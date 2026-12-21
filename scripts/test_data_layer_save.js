@@ -43,6 +43,126 @@ function kvServer(failPosts){
   return state;
 }
 
+test('Startvorlage behält Vorgänger und Terminteilnehmer bei der Projektnormalisierung',async()=>{
+  const server=kvServer(0);
+  const data=makeDataLayer(server.handler);
+  data.createProject({id:'p1',title:'Projekt',executionPlanDraft:{
+    queuedTasks:[{id:'a',title:'Aufgabe',planDependencyId:'milestone:m'}],
+    queuedEvents:[{id:'e',title:'Termin',planDependencyId:'task:a',attendeeIds:['person']}],
+    milestoneDraft:{items:[{id:'m',title:'Meilenstein',planDependencyId:'event:e'}]}
+  }});
+  const draft=data.getProjectById('p1').executionPlanDraft;
+  assert.equal(draft.queuedTasks[0].planDependencyId,'milestone:m');
+  assert.equal(draft.queuedEvents[0].planDependencyId,'task:a');
+  assert.deepEqual(Array.from(draft.queuedEvents[0].attendeeIds),['person']);
+  assert.equal(draft.milestoneDraft.items[0].planDependencyId,'event:e');
+  assert.equal((await data.confirmProjectSave()).ok,true);
+  const saved=JSON.parse(server.stored)[0].executionPlanDraft;
+  assert.equal(saved.queuedTasks[0].planDependencyId,'milestone:m');
+  assert.equal(saved.queuedEvents[0].planDependencyId,'task:a');
+  assert.equal(saved.milestoneDraft.items[0].planDependencyId,'event:e');
+});
+
+test('Projektstart übernimmt Startvorlagen-Abhängigkeiten in den echten DataLayer',()=>{
+  const server=kvServer(0);
+  const data=makeDataLayer(server.handler);
+  data.createProject({id:'p1',title:'Projekt',status:'planning',executionPlanDraft:{
+    queuedTasks:[{id:'a',title:'A',sequenceIndex:1,planDependencyId:'task:b'},{id:'b',title:'B',sequenceIndex:2}],
+    queuedEvents:[],milestoneDraft:{items:[]}
+  }});
+  require('../modules/start-plan.js');
+  const window={location:{origin:'http://localhost'},DataLayer:data,StartPlanLogic:globalThis.StartPlanLogic};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/projects.js'),'utf8')
+    .replace('window[NAMESPACE]={','window[NAMESPACE]={_test:{start:applyProjectStart},');
+  vm.runInNewContext(source,{window,console,URL,Date,document:{readyState:'loading',addEventListener(){}}});
+  window.ProjectsModule._test.start('p1',[]);
+  const taskA=data.getTasks().find(task=>task.title==='A');
+  const taskB=data.getTasks().find(task=>task.title==='B');
+  assert.ok(taskA.dependencyTaskIds.includes(taskB.id));
+});
+
+test('Projektstart erhält Teilaufgaben-Mitarbeiter und Aufgabenfelder',()=>{
+  const server=kvServer(0);
+  const data=makeDataLayer(server.handler);
+  data.createLabel({id:'label1',name:'Backend'});
+  data.createProject({id:'p1',title:'Projekt',status:'planning',executionPlanDraft:{
+    queuedTasks:[{id:'a',title:'Aufgabe',assigneeId:'main',assigneeIds:['main','second'],urgency:'critical',priority:'high',effortHours:4,labels:['Backend','label1','unbekannt'],
+      schedule:{mode:'deadline',deadline:'2026-04-04',fixedAt:'',rangeStart:'',rangeEnd:''},
+      notes:[{id:'note1',text:'Hinweis',createdAt:'2026-01-01T10:00:00Z'}],
+      subtasks:[{id:'sub1',title:'Prüfen',assigneeId:'subuser',completed:true,completedAt:'2026-01-02T10:00:00Z',custom:'erhalten'}]}],
+    queuedEvents:[],milestoneDraft:{items:[]}
+  }});
+  require('../modules/start-plan.js');
+  const window={location:{origin:'http://localhost'},DataLayer:data,StartPlanLogic:globalThis.StartPlanLogic};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/projects.js'),'utf8')
+    .replace('window[NAMESPACE]={','window[NAMESPACE]={_test:{start:applyProjectStart},');
+  vm.runInNewContext(source,{window,console,URL,Date,document:{readyState:'loading',addEventListener(){}}});
+  window.ProjectsModule._test.start('p1',[]);
+  const task=data.getTasks().find(item=>item.title==='Aufgabe');
+  assert.equal(task.assigneeId,'main');
+  assert.deepEqual(Array.from(task.assigneeIds),['main','second']);
+  assert.equal(task.urgency,'critical');
+  assert.equal(task.priority,'high');
+  assert.equal(task.effortHours,4);
+  assert.deepEqual(Array.from(task.labels),['label1','unbekannt']);
+  assert.equal(task.schedule.mode,'deadline');
+  assert.equal(task.schedule.deadline,'2026-04-04');
+  assert.equal(task.notes[0].text,'Hinweis');
+  assert.equal(task.notes[0].id,'note1');
+  assert.equal(task.subtasks[0].assigneeId,'subuser');
+  assert.equal(task.subtasks[0].id,'sub1');
+  assert.equal(task.subtasks[0].completed,true);
+  assert.equal(task.subtasks[0].completedAt,'2026-01-02T10:00:00Z');
+  assert.equal(task.subtasks[0].custom,'erhalten');
+});
+
+test('Parallelplanung bleibt bis zum Projektstart mit Mitarbeiter und Termin erhalten',()=>{
+  const server=kvServer(0);
+  const data=makeDataLayer(server.handler);
+  data.createProject({id:'p1',title:'Projekt',status:'planning',executionPlanDraft:{
+    queuedTasks:[{id:'a',title:'A',effortHours:8},{id:'b',title:'B',effortHours:8}],
+    queuedEvents:[],milestoneDraft:{items:[]}
+  }});
+  require('../modules/start-plan.js');
+  const project=data.getProjectById('p1');
+  const proposal=globalThis.StartPlanLogic.parallelSchedule(project.executionPlanDraft,[],[],['one','two'],'2026-03-02',8);
+  project.executionPlanDraft=proposal.draft;
+  data.updateProject(project);
+  const window={location:{origin:'http://localhost'},DataLayer:data,StartPlanLogic:globalThis.StartPlanLogic};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/projects.js'),'utf8')
+    .replace('window[NAMESPACE]={','window[NAMESPACE]={_test:{start:applyProjectStart},');
+  vm.runInNewContext(source,{window,console,URL,Date,document:{readyState:'loading',addEventListener(){}}});
+  window.ProjectsModule._test.start('p1',[]);
+  const tasks=data.getTasks().filter(task=>task.title==='A'||task.title==='B');
+  assert.equal(tasks.length,2);
+  assert.deepEqual(Array.from(tasks,task=>task.schedule.fixedAt),['2026-03-02','2026-03-02']);
+  assert.notEqual(tasks[0].assigneeId,tasks[1].assigneeId);
+});
+
+test('Projektstart übernimmt Teilnehmer und Zeiträume von Terminen und Meilensteinen',()=>{
+  const server=kvServer(0);
+  const data=makeDataLayer(server.handler);
+  data.createProject({id:'p1',title:'Projekt',status:'planning',executionPlanDraft:{
+    queuedTasks:[],queuedEvents:[{id:'event',title:'Workshop',date:'2026-03-02',endDate:'2026-03-03',allDay:true,attendeeIds:['one']}],
+    milestoneDraft:{items:[{id:'milestone',title:'Abnahme',date:'2026-03-04',endDate:'2026-03-05',allDay:true,attendeeIds:['two']}]}
+  }});
+  require('../modules/start-plan.js');
+  const window={location:{origin:'http://localhost'},DataLayer:data,StartPlanLogic:globalThis.StartPlanLogic};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/projects.js'),'utf8')
+    .replace('window[NAMESPACE]={','window[NAMESPACE]={_test:{start:applyProjectStart},');
+  vm.runInNewContext(source,{window,console,URL,Date,document:{readyState:'loading',addEventListener(){}}});
+  const milestones=data.getProjectById('p1').executionPlanDraft.milestoneDraft.items;
+  window.ProjectsModule._test.start('p1',milestones);
+  const workshop=data.getCalendarEvents().find(event=>event.title==='Workshop');
+  const milestone=data.getCalendarEvents().find(event=>event.title==='Meilenstein: Abnahme');
+  assert.equal(workshop.endDate,'2026-03-03');
+  assert.equal(workshop.allDay,true);
+  assert.deepEqual(Array.from(workshop.attendeeIds),['one']);
+  assert.equal(milestone.endDate,'2026-03-05');
+  assert.equal(milestone.allDay,true);
+  assert.deepEqual(Array.from(milestone.attendeeIds),['two']);
+});
+
 test('confirmProjectSave sendet einen unbestätigten Projektstand erneut und meldet jeden Schritt',async()=>{
   // Each attempt tries both KV endpoints (relative path and origin URL); the first two attempts fail completely.
   const server=kvServer(4);

@@ -62,3 +62,78 @@ test('a project change invalidates pending prompt preparation',async()=>{
   await assert.rejects(pending,{name:'AbortError'});
   assert.equal(opened,false);
 });
+
+test('meeting analysis accepts saved notes and targets the selected project',()=>{
+  const elements={
+    'meeting-note-input':{value:''},
+    'meeting-task-draft-input':{value:''},
+    'meeting-draft-project-select':{value:'other'},
+    'meeting-task-draft-subtasks':{},
+    'meeting-task-draft-multi':{},
+    'meeting-task-draft-schedule-mode':{},
+    'meeting-task-draft-collapsible':{}
+  };
+  const window={location:{origin:'http://localhost'},DataLayer:{getProjectById:id=>({id})}};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/meeting.js'),'utf8')
+    .replace('  runTaskDraft();\n}\n\nfunction applyTaskDraft()', '  window.analysisStarted=true;\n}\n\nfunction applyTaskDraft()')
+    .replace('window[NAMESPACE]={','window[NAMESPACE]={_test:{analyze:analyzeNoteInput,state:state},');
+  vm.runInNewContext(source,{window,console,document:{readyState:'loading',addEventListener(){},getElementById:id=>elements[id]||null}});
+  const api=window.MeetingModule._test;
+  api.state.projectId='selected';
+  api.state.entries=[{text:'Gespeicherter Stichpunkt'}];
+  api.analyze();
+  assert.equal(window.analysisStarted,true);
+  assert.equal(elements['meeting-draft-project-select'].value,'selected');
+  assert.equal(elements['meeting-task-draft-input'].value,'Gespeicherter Stichpunkt');
+});
+
+test('empty AI draft does not invent an appointment and is persisted',async()=>{
+  const storage=new Map();
+  const elements={'meeting-task-draft-input':{value:'Entscheidung dokumentieren'}};
+  const project={id:'selected'};
+  const window={location:{origin:'http://localhost'},
+    localStorage:{getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,value)},
+    DataLayer:{getProjectById:()=>project,updateProject:()=>{}},
+    KIWorkflow:{runTaskDraft:async()=>({draft:{summaryMarkdown:'Keine Termine erkannt',task:{},events:[]}})}};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/meeting.js'),'utf8')
+    .replace('window[NAMESPACE]={','window[NAMESPACE]={_test:{run:runTaskDraft,state:state},');
+  vm.runInNewContext(source,{window,console,setInterval,clearInterval,setTimeout,clearTimeout,
+    document:{readyState:'loading',addEventListener(){},getElementById:id=>elements[id]||null}});
+  const api=window.MeetingModule._test;
+  api.state.projectId='selected';
+  api.state.draftProjectId='selected';
+  api.run();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(api.state.taskDraft.event.date,'');
+  assert.equal(api.state.taskDraft.event.create,false);
+  assert.equal(api.state.taskDraft.task.titleDe,'');
+  assert.ok(storage.has('meeting_workflow_selected'));
+});
+
+test('meeting draft transfers selected employees to planned subtasks',()=>{
+  const project={id:'project',title:'Projekt'};
+  const elements={
+    'meeting-draft-title-de':{value:'Hauptaufgabe'},
+    'meeting-draft-subtasks-de':{value:'Erste Teilaufgabe'},
+    'meeting-draft-assignee-mode':{value:'per-task'},
+    'meeting-draft-assignee-main':{value:'main'},
+    'meeting-draft-assignee-subtasks':{value:'bulk'},
+    'meeting-draft-sugg-use-0':{checked:true},
+    'meeting-draft-sugg-title-de-0':{value:'Vorgeschlagene Teilaufgabe'},
+    'meeting-draft-sugg-assignee-0':{value:'individual'}
+  };
+  const window={location:{origin:'http://localhost'},
+    DataLayer:{getProjectById:()=>project,updateProject:()=>true,getLabels:()=>[],getEmployees:()=>[{id:'main'},{id:'bulk'},{id:'individual'}]},
+    QuickTaskModule:{showToast:()=>{}}};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/meeting.js'),'utf8')
+    .replace('window[NAMESPACE]={','window[NAMESPACE]={_test:{state:state,bulk:applyTaskDraftBulk,suggested:applySuggestedTasks},');
+  vm.runInNewContext(source,{window,console,document:{readyState:'loading',addEventListener(){},getElementById:id=>elements[id]||null}});
+  const api=window.MeetingModule._test;
+  api.state.projectId='project';
+  api.state.taskDraft={task:{},events:[],taskSuggestions:[{}]};
+  api.bulk();
+  api.suggested();
+  assert.equal(project.executionPlanDraft.queuedTasks[0].assigneeId,'main');
+  assert.equal(project.executionPlanDraft.queuedTasks[0].subtasks[0].assigneeId,'bulk');
+  assert.equal(project.executionPlanDraft.queuedTasks[1].subtasks[0].assigneeId,'individual');
+});

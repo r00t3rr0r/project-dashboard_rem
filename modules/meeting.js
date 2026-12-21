@@ -987,6 +987,8 @@ function renderProjectSelect(){
 function renderEntries(){
   var list=byId('meeting-entry-list');
   if(!list)return;
+  var count=byId('meeting-entry-count');
+  if(count)count.textContent=state.entries.length+' '+(state.entries.length===1?'Eintrag':'Einträge');
 
   if(!state.entries.length){
     list.innerHTML='<div class="empty-state-panel"><p>Noch keine Stichpunkte. Starte mit dem Plus-Button.</p></div>';
@@ -1000,9 +1002,11 @@ function renderEntries(){
       +'<article class="meeting-entry">'
         +'<div class="meeting-entry-head">'
           +'<div class="meeting-entry-meta">'+label+'<small>'+escapeHtml(stamp)+'</small></div>'
-          +'<button class="btn btn-secondary meeting-entry-delete" data-id="'+escapeHtml(item.id)+'" type="button">Entfernen</button>'
+          +'<div class="meeting-entry-actions"><button class="btn btn-secondary meeting-entry-edit" data-edit-id="'+escapeHtml(item.id)+'" type="button" title="Stichpunkt bearbeiten" aria-label="Stichpunkt bearbeiten"><span class="material-symbols-rounded" aria-hidden="true">edit</span></button>'
+          +'<button class="btn btn-secondary meeting-entry-delete" data-id="'+escapeHtml(item.id)+'" type="button" title="Stichpunkt entfernen" aria-label="Stichpunkt entfernen"><span class="material-symbols-rounded" aria-hidden="true">delete</span></button></div>'
         +'</div>'
         +'<p>'+escapeHtml(item.text)+'</p>'
+        +'<div class="meeting-entry-edit-form" hidden><label class="form-group"><span>Stichpunkt bearbeiten</span><textarea rows="3">'+escapeHtml(item.text)+'</textarea></label><div class="meeting-entry-actions"><button type="button" class="btn btn-secondary" data-cancel-edit>Abbrechen</button><button type="button" class="btn btn-primary" data-save-edit="'+escapeHtml(item.id)+'">Änderung speichern</button></div></div>'
       +'</article>';
   }).join('');
 }
@@ -1227,7 +1231,7 @@ function renderTaskDraftPreview(){
               +'<option value="critical"'+((task.urgency||'')==='critical'?' selected':'')+'>Kritisch</option>'
             +'</select></label>'
             +'<label class="form-group"><span>Aufwand (h)</span><input type="number" id="meeting-draft-effort" min="0" step="0.5" value="'+escapeAttr(task.effortHours||0)+'"></label>'
-            +'<label class="form-group"><span>Projekt</span><select id="meeting-draft-project-select"></select></label>'
+            +'<div class="form-group"><span>Projekt</span><strong>'+escapeHtml(getProjectTitle(currentProject()))+'</strong></div>'
           +'</div>'
           +'<label class="form-group"><span>Labels (Komma-getrennt)</span><input type="text" id="meeting-draft-labels" value="'+escapeAttr((task.labels||[]).join(', '))+'"></label>'
           +'<label class="form-group"><span>Hinweis / Notiz</span><textarea id="meeting-draft-note" rows="3">'+escapeHtml(task.note||'')+'</textarea></label>'
@@ -1507,6 +1511,7 @@ function applySuggestedTasks(){
     return {
       id:createId('subtask'),
       title:title,
+      assigneeId:item.assigneeId||'',
       completed:false,
       createdAt:new Date().toISOString()
     };
@@ -1561,12 +1566,12 @@ function normalizeQueuedSubtaskList(items){
     if(item&&typeof item==='object'){
       var title=String(item.title||item.text||'').trim();
       if(!title)return null;
-      return {
+      return Object.assign({},item,{
         id:item.id||createId('subtask'),
         title:title,
         completed:!!item.completed,
         createdAt:item.createdAt||new Date().toISOString()
-      };
+      });
     }
     return null;
   }).filter(function(item){return !!item && !!item.title;});
@@ -1609,7 +1614,8 @@ function readDraftTaskPayload(){
   }
 
   var pairs=readDraftSubtaskPairs();
-  var subtasks=normalizeQueuedSubtaskList(pairs.map(function(pair){return pair.title;}));
+  var subtaskAssignee=resolveAssigneeForBulkSubtasks();
+  var subtasks=normalizeQueuedSubtaskList(pairs.map(function(pair){return {title:pair.title,assigneeId:subtaskAssignee||''};}));
 
   return {
     title:(titleDe||titleEn)+(titleDe&&titleEn?' | '+titleEn:''),
@@ -1714,7 +1720,7 @@ function runTaskDraft(){
   beginAiAction('Aufgabe+Termin Entwurf');
   window.KIWorkflow.runTaskDraft(project,state.entries,draftInput,options,{}).then(function(result){
     state.taskDraft=normalizeTaskDraft(result&&result.draft?result.draft:{summaryMarkdown:(window.KIWorkflow.readResponseMarkdown?window.KIWorkflow.readResponseMarkdown(result):'')},options);
-    state.taskDraft=fallbackPopulateDraftFromInput(state.taskDraft,draftInput,options);
+    updateWorkflowPersisted();
     renderTaskDraftPreview();
     touchMeetingProtocol(state.projectId);
   }).catch(function(err){
@@ -1732,12 +1738,15 @@ function analyzeNoteInput(){
   var noteInput=byId('meeting-note-input');
   var draftInput=byId('meeting-task-draft-input');
   var text=String(noteInput&&noteInput.value||'').trim();
-  if(!text){
+  if(!text&&!state.entries.length){
     notify('Bitte zuerst Stichpunkte fuer die KI-Analyse eingeben.',true);
     return;
   }
 
-  if(draftInput)draftInput.value=text;
+  state.draftProjectId=state.projectId;
+  var draftProject=byId('meeting-draft-project-select');
+  if(draftProject)draftProject.value=state.projectId;
+  if(draftInput)draftInput.value=state.entries.map(function(entry){return entry.text||'';}).concat(text?[text]:[]).filter(Boolean).join('\n');
   var createSubtasks=byId('meeting-task-draft-subtasks');
   var splitMultiple=byId('meeting-task-draft-multi');
   if(createSubtasks)createSubtasks.checked=true;
@@ -1746,6 +1755,7 @@ function analyzeNoteInput(){
   if(scheduleMode)scheduleMode.value='auto';
   var details=byId('meeting-task-draft-collapsible');
   if(details)details.open=true;
+  showMeetingSection('draft');
   if(details&&details.scrollIntoView)details.scrollIntoView({behavior:'smooth',block:'start'});
   runTaskDraft();
 }
@@ -1851,7 +1861,7 @@ function applyTaskDraftBulk(){
   base.sequenceIndex=Number(base.sequenceIndex||1)||1;
   base.dependsOnPrevious=!!base.dependsOnPrevious;
 
-  var bulkSubtasks=normalizeQueuedSubtaskList(pairs.map(function(pair){return pair.title;}));
+  var bulkSubtasks=base.subtasks;
 
   queueItems.push({
     kind:'task',
@@ -2312,6 +2322,13 @@ function loadStateForProject(projectId){
     notify('Bitte den laufenden KI-Ablauf zuerst abschließen oder abbrechen.',true);
     return;
   }
+  if(projectId!==state.projectId&&['concept','plan'].some(function(stage){
+    var editor=byId('meeting-'+stage+'-editor');
+    return editor&&!editor.hidden;
+  })){
+    notify('Bitte die Bearbeitung zuerst speichern oder abbrechen.',true);
+    return;
+  }
   var sequence=++projectLoadSequence;
   state.projectId=projectId||'';
   var selectedProject=state.projectId;
@@ -2553,19 +2570,20 @@ function runTasks(){
       return null;
     }
     beginAiAction('Tasks');
-    return window.KIWorkflow.runTasks(project,state.entries,state.conceptMarkdown,state.planMarkdown,config).then(function(result){
-      var count=result&&Array.isArray(result.createdTasks)?result.createdTasks.length:0;
-      state.taskItems=normalizeTaskItems(result.createdTasks||result.tasks||[]);
+    return window.KIWorkflow.runTasks(project,state.entries,state.conceptMarkdown,state.planMarkdown,config,{draftOnly:true}).then(function(result){
+      var count=result&&Array.isArray(result.tasks)?result.tasks.length:0;
+      state.taskItems=normalizeTaskItems(result.tasks||[]);
       var taskMarkdown=window.KIWorkflow.readResponseMarkdown?window.KIWorkflow.readResponseMarkdown(result):(result.summaryMarkdown||result.markdown||result.result||'');
-      state.tasksSummary='Erstellte Entwicklungs-Tasks: '+count+'\n\n'+taskMarkdown;
-      state.taskDraft=buildTaskDraftFromStage3(result.tasks||result.createdTasks||[],taskMarkdown)||state.taskDraft;
+      state.tasksSummary='Vorgeschlagene Aufgaben: '+count+'\n\n'+taskMarkdown;
+      state.taskDraft=buildTaskDraftFromStage3(result.tasks||[],taskMarkdown);
       var draftPanel=byId('meeting-task-draft-collapsible');
       if(draftPanel)draftPanel.open=true;
       updateWorkflowPersisted();
       touchMeetingProtocol(state.projectId);
       renderTaskDraftPreview();
       renderWorkflow();
-      notify(count+' Entwicklungs-Tasks ins Dashboard importiert.',false);
+      showMeetingSection('draft');
+      notify(count+' Aufgabenvorschlaege zur Pruefung erstellt.',false);
       return result;
     });
   }).catch(function(err){
@@ -2576,6 +2594,19 @@ function runTasks(){
     notify('Tasks konnten nicht erzeugt werden: '+(err.message||String(err)),true);
   }).finally(function(){
     finishAiAction(state.aiCancelRequested);
+  });
+}
+
+function showMeetingSection(section){
+  var root=byId('meeting-root');
+  if(!root)return;
+  root.querySelectorAll('[data-meeting-section]').forEach(function(panel){
+    panel.hidden=panel.getAttribute('data-meeting-section')!==section;
+  });
+  root.querySelectorAll('[data-meeting-tab]').forEach(function(tab){
+    var selected=tab.getAttribute('data-meeting-tab')===section;
+    tab.setAttribute('aria-selected',selected?'true':'false');
+    tab.tabIndex=selected?0:-1;
   });
 }
 
@@ -2604,47 +2635,58 @@ function bind(){
         +'</div>'
       +'</div>'
 
+      +'<nav class="meeting-tabs" role="tablist" aria-label="Meeting-Bereiche">'
+        +'<button type="button" role="tab" id="meeting-tab-protocol" data-meeting-tab="protocol" aria-controls="meeting-section-protocol" aria-selected="true"><span class="material-symbols-rounded" aria-hidden="true">subject</span> Protokoll</button>'
+        +'<button type="button" role="tab" id="meeting-tab-planning" data-meeting-tab="planning" aria-controls="meeting-section-planning" aria-selected="false" tabindex="-1"><span class="material-symbols-rounded" aria-hidden="true">architecture</span> Planen &amp; Konzepte</button>'
+        +'<button type="button" role="tab" id="meeting-tab-draft" data-meeting-tab="draft" aria-controls="meeting-section-draft" aria-selected="false" tabindex="-1"><span class="material-symbols-rounded" aria-hidden="true">fact_check</span> Aufgaben &amp; Termine</button>'
+      +'</nav>'
       +'<section class="meeting-flow-shell">'
-        +'<div class="meeting-editor">'
+        +'<div class="meeting-editor" id="meeting-section-protocol" data-meeting-section="protocol" role="tabpanel" aria-labelledby="meeting-tab-protocol">'
+          +'<div class="meeting-section-heading"><div><span class="meeting-section-kicker">MITSCHRIFT</span><h2>Meeting-Protokoll</h2><p>Entscheidungen, offene Punkte und nächste Schritte festhalten.</p></div><div class="meeting-export-actions"><button type="button" class="btn btn-secondary" id="meeting-export-md">Markdown</button><button type="button" class="btn btn-secondary" id="meeting-export-json">JSON</button></div></div>'
           +'<div class="meeting-editor-head">'
             +'<label class="form-group meeting-editor-field"><span>Neuer Stichpunkt</span><textarea id="meeting-note-input" rows="5" placeholder="z. B. Budgetrahmen ca. 50k, Deadline Q4, Team: Max/Julia/Tom"></textarea></label>'
             +'<div class="meeting-editor-side">'
               +'<label class="form-group"><span>Label (optional)</span><select id="meeting-label-select"></select></label>'
               +'<div class="meeting-editor-actions">'
                 +'<button type="button" class="btn btn-primary" id="meeting-add-entry" title="Stichpunkt speichern" aria-label="Stichpunkt speichern">+</button>'
-                +'<button type="button" class="btn btn-secondary" id="meeting-analyze-note">Mit KI analysieren</button>'
+                +'<button type="button" class="btn btn-secondary" id="meeting-analyze-note"><span class="material-symbols-rounded" aria-hidden="true">auto_awesome</span> Protokoll analysieren</button>'
               +'</div>'
             +'</div>'
           +'</div>'
+          +'<div class="meeting-list-heading"><h3>Stichpunkte</h3><span id="meeting-entry-count"></span></div>'
           +'<div class="meeting-entry-list" id="meeting-entry-list"></div>'
         +'</div>'
 
-        +'<div class="meeting-flow-body">'
+        +'<div class="meeting-flow-body" id="meeting-section-planning" data-meeting-section="planning" role="tabpanel" aria-labelledby="meeting-tab-planning" hidden>'
+          +'<div class="meeting-section-heading"><div><span class="meeting-section-kicker">AUSARBEITUNG</span><h2>Planen &amp; Konzepte</h2><p>Das Projektziel und den Umsetzungsplan aus dem Protokoll entwickeln.</p></div></div>'
           +'<div class="meeting-actions">'
-            +'<button type="button" class="btn btn-primary" id="meeting-run-concept">KI Aufarbeitung starten (Stufe 1)</button>'
-            +'<button type="button" class="btn btn-secondary" id="meeting-export-md">Export Markdown</button>'
-            +'<button type="button" class="btn btn-secondary" id="meeting-export-json">Export JSON</button>'
+            +'<button type="button" class="btn btn-primary" id="meeting-run-concept">Konzept erstellen</button>'
           +'</div>'
 
           +'<div class="meeting-workflow-grid">'
             +'<section class="meeting-workflow-card">'
-              +'<div class="meeting-workflow-head"><h3>Stufe 1: Konzept (IT-Zielbild)</h3><button type="button" class="btn btn-secondary" id="meeting-run-concept-inline">Neu generieren</button></div>'
+              +'<div class="meeting-workflow-head"><h3>Konzept</h3><div class="meeting-entry-actions"><button type="button" class="btn btn-secondary" data-edit-workflow="concept">Bearbeiten</button><button type="button" class="btn btn-secondary" id="meeting-run-concept-inline">Neu generieren</button></div></div>'
               +'<pre id="meeting-concept-output" class="meeting-output"></pre>'
+              +'<div id="meeting-concept-editor" class="meeting-workflow-editor" hidden><label class="form-group"><span>Konzept bearbeiten</span><textarea rows="12"></textarea></label><div class="meeting-entry-actions"><button type="button" class="btn btn-secondary" data-cancel-workflow="concept">Abbrechen</button><button type="button" class="btn btn-primary" data-save-workflow="concept">Speichern</button></div></div>'
             +'</section>'
             +'<section class="meeting-workflow-card">'
-              +'<div class="meeting-workflow-head"><h3>Stufe 2: Projektplan (Startplan)</h3><button type="button" class="btn btn-secondary" id="meeting-run-plan">Plan erstellen</button></div>'
+              +'<div class="meeting-workflow-head"><h3>Projektplan</h3><div class="meeting-entry-actions"><button type="button" class="btn btn-secondary" data-edit-workflow="plan">Bearbeiten</button><button type="button" class="btn btn-secondary" id="meeting-run-plan">Plan erstellen</button></div></div>'
               +'<pre id="meeting-plan-output" class="meeting-output"></pre>'
-            +'</section>'
-            +'<section class="meeting-workflow-card">'
-              +'<div class="meeting-workflow-head"><h3>Stufe 3: Konkrete Entwicklungs-Tasks</h3><button type="button" class="btn btn-secondary" id="meeting-run-tasks">Tasks erstellen</button></div>'
-              +'<pre id="meeting-tasks-output" class="meeting-output"></pre>'
+              +'<div id="meeting-plan-editor" class="meeting-workflow-editor" hidden><label class="form-group"><span>Projektplan bearbeiten</span><textarea rows="12"></textarea></label><div class="meeting-entry-actions"><button type="button" class="btn btn-secondary" data-cancel-workflow="plan">Abbrechen</button><button type="button" class="btn btn-primary" data-save-workflow="plan">Speichern</button></div></div>'
             +'</section>'
           +'</div>'
+        +'</div>'
 
+        +'<div class="meeting-flow-body" id="meeting-section-draft" data-meeting-section="draft" role="tabpanel" aria-labelledby="meeting-tab-draft" hidden>'
+          +'<div class="meeting-section-heading"><div><span class="meeting-section-kicker">PRÜFUNG</span><h2>Aufgaben &amp; Termine</h2><p>Vorschläge prüfen, bearbeiten und gezielt in die Projekt-Startvorlage übernehmen.</p></div></div>'
+          +'<section class="meeting-workflow-card meeting-plan-tasks">'
+            +'<div class="meeting-workflow-head"><h3>Aufgaben aus dem Projektplan</h3><button type="button" class="btn btn-secondary" id="meeting-run-tasks">Vorschläge erstellen</button></div>'
+            +'<pre id="meeting-tasks-output" class="meeting-output"></pre>'
+          +'</section>'
           +'<section class="meeting-task-draft-panel">'
-            +'<details id="meeting-task-draft-collapsible" class="meeting-collapsible">'
+            +'<details id="meeting-task-draft-collapsible" class="meeting-collapsible" open>'
               +'<summary class="meeting-collapsible-summary">'
-                +'<span class="meeting-collapsible-title">KI: Aufgabe + Termin Entwurf</span>'
+                +'<span class="meeting-collapsible-title">Aufgaben- und Terminentwurf</span>'
                 +'<span class="meeting-collapsible-hint">Aufklappen</span>'
               +'</summary>'
               +'<div class="meeting-collapsible-content">'
@@ -2653,7 +2695,6 @@ function bind(){
                   +'<button type="button" class="btn btn-primary" id="meeting-run-task-draft">Entwurf erzeugen</button>'
                 +'</div>'
                 +'<div class="meeting-draft-grid meeting-draft-grid-3">'
-                  +'<label class="form-group"><span>Projekt</span><select id="meeting-draft-project-select"></select></label>'
                   +'<label class="form-group"><span>Terminart</span><select id="meeting-task-draft-schedule-mode">'
                     +'<option value="auto" selected>Automatisch erkennen</option>'
                     +'<option value="none">Kein Termin</option>'
@@ -2689,6 +2730,43 @@ function bind(){
     });
     labelSelect.innerHTML=options.join('');
   }
+
+  var tabs=root.querySelectorAll('[data-meeting-tab]');
+  tabs.forEach(function(tab,index){
+    tab.addEventListener('click',function(){showMeetingSection(tab.getAttribute('data-meeting-tab'));});
+    tab.addEventListener('keydown',function(evt){
+      if(evt.key!=='ArrowLeft'&&evt.key!=='ArrowRight'&&evt.key!=='Home'&&evt.key!=='End')return;
+      evt.preventDefault();
+      var next=evt.key==='Home'?0:evt.key==='End'?tabs.length-1:(index+(evt.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length;
+      showMeetingSection(tabs[next].getAttribute('data-meeting-tab'));
+      tabs[next].focus();
+    });
+  });
+
+  root.querySelectorAll('[data-edit-workflow], [data-cancel-workflow], [data-save-workflow]').forEach(function(button){
+    button.addEventListener('click',function(){
+      var stage=button.dataset.editWorkflow||button.dataset.cancelWorkflow||button.dataset.saveWorkflow;
+      var editor=byId('meeting-'+stage+'-editor');
+      var output=byId('meeting-'+stage+'-output');
+      var field=stage==='concept'?'conceptMarkdown':'planMarkdown';
+      if(button.dataset.editWorkflow){
+        editor.querySelector('textarea').value=state[field]||'';
+        editor.hidden=false;
+        output.hidden=true;
+        editor.querySelector('textarea').focus();
+        return;
+      }
+      if(button.dataset.saveWorkflow){
+        if(!currentProject()){notify('Bitte zuerst ein Projekt auswaehlen.',true);return;}
+        state[field]=editor.querySelector('textarea').value.trim();
+        updateWorkflowPersisted();
+        touchMeetingProtocol(state.projectId);
+        renderWorkflow();
+      }
+      editor.hidden=true;
+      output.hidden=false;
+    });
+  });
 
   var select=byId('meeting-project-select');
   if(select){
@@ -2748,9 +2826,30 @@ function bind(){
   }
 
   byId('meeting-entry-list').addEventListener('click',function(evt){
-    var target=evt.target;
-    if(!target||!target.dataset||!target.dataset.id)return;
-    removeEntry(target.dataset.id);
+    var target=evt.target.closest('button');
+    if(!target)return;
+    var entry=target.closest('.meeting-entry');
+    if(target.dataset.id){removeEntry(target.dataset.id);return;}
+    if(!entry)return;
+    var form=entry.querySelector('.meeting-entry-edit-form');
+    if(target.dataset.editId){
+      form.hidden=false;
+      entry.querySelector('p').hidden=true;
+      form.querySelector('textarea').focus();
+    }else if(target.hasAttribute('data-cancel-edit')){
+      form.hidden=true;
+      entry.querySelector('p').hidden=false;
+    }else if(target.dataset.saveEdit){
+      var text=form.querySelector('textarea').value.trim();
+      if(!text){notify('Ein Stichpunkt darf nicht leer sein.',true);return;}
+      var item=state.entries.find(function(note){return note.id===target.dataset.saveEdit;});
+      if(!item)return;
+      item.text=text;
+      writeEntriesToLocal(state.projectId,state.entries);
+      touchMeetingProtocol(state.projectId);
+      syncEntriesToServer(state.projectId,state.entries);
+      renderEntries();
+    }
   });
 
   var projects=getProjects();

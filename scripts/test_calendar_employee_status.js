@@ -61,7 +61,7 @@ function harness(initialEvents = []) {
   const window = {DataLayer: data, AuthManager: {getCurrentUser: () => currentUser}};
   const source = fs.readFileSync(path.join(__dirname, '../modules/calendar.js'), 'utf8').replace(
     'window.CalendarModule = {',
-    'window.testCalendar = {eventOverlaps, isEmployeeStatus, buildEventEditorHtml, buildEventDetailsHtml, setupEventEditor, renderEventList, createDayEventChip, buildCalendarInviteRow, renderPendingInvites}; window.CalendarModule = {'
+    'window.testCalendar = {eventOverlaps, isEmployeeStatus, buildEventEditorHtml, buildEventDetailsHtml, setupEventEditor, renderEventList, createDayEventChip, buildCalendarInviteRow, renderPendingInvites, getStartPlanEvents, setStartPlans:function(value){showStartPlans=value;}}; window.CalendarModule = {'
   );
   const URL = {createObjectURL(blob) { exported = blob.parts.join(''); return 'blob:test'; }, revokeObjectURL() {}};
   const Blob = class { constructor(parts) { this.parts = parts; } };
@@ -220,4 +220,18 @@ test('iCal uses exclusive end date and includes employee names for status entrie
   assert.match(h.exported(), /DTSTART;VALUE=DATE:20261230\r\nDTEND;VALUE=DATE:20270103/);
   assert.match(h.exported(), /DESCRIPTION:Mitarbeiter: Alice\\, Bob/);
   assert.doesNotMatch(h.exported(), /ATTENDEE/);
+});
+
+test('draft overlay is opt-in and does not add draft items to the iCal export', () => {
+  require('../modules/start-plan.js');
+  const h=harness([{id:'real',type:'meeting',title:'Real',date:'2026-03-02',attendeeIds:[]}]);
+  h.window.StartPlanLogic=globalThis.StartPlanLogic;
+  h.window.DataLayer.getProjects=()=>[{id:'p',title:'Atlas',status:'planning',executionPlanDraft:{queuedTasks:[{id:'a',title:'Entwurf',schedule:{fixedAt:'2026-03-02'}}],queuedEvents:[],milestoneDraft:{items:[]}}}];
+  assert.equal(h.api.getStartPlanEvents().length,0);
+  h.api.setStartPlans(true);
+  assert.equal(h.api.getStartPlanEvents().length,1);
+  h.window.CalendarModule.exportICS();
+  assert.match(h.exported(),/SUMMARY:Real/);
+  assert.doesNotMatch(h.exported(),/SUMMARY:Entwurf/);
+  assert.equal(h.events.length,1);
 });

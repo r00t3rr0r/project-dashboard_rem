@@ -490,6 +490,7 @@ test('private analysis forces local model resolution without remote fallback',as
   const request=JSON.parse(calls[1].init.body);
   assert.equal(request.model,'text-a:latest:local');
   assert.equal(request.truncate,false);
+  assert.equal(request.options.num_ctx,262144);
   await assert.rejects(client.api.privateLocalGenerate('private source','example:cloud'),/Cloud-Modelle/);
   assert.equal(calls.length,2);
 });
@@ -505,12 +506,13 @@ test('private analysis rejects truncated output and never retries on a remote se
   assert.equal(urls.join(','),'http://127.0.0.1:11434/api/generate');
 });
 
-test('project knowledge preserves the selected Ollama model and rejects truncated answers',async()=>{
+test('project knowledge disables reasoning, preserves the selected model, and rejects truncated answers',async()=>{
   const client=makeClient('127.0.0.1',{routing:'fixed',primaryModel:'text-b'});
   client.sandbox.fetch=async(url,init)=>{
     const request=JSON.parse(init.body);
     assert.equal(request.model,'text-a');
     assert.equal(request.prompt,'Abschnitt');
+    assert.equal(request.think,false);
     return {ok:true,json:async()=>({response:'Unvollstaendig',done_reason:'length'})};
   };
   await assert.rejects(client.api.generate('/api/ai/project-knowledge',{model:'text-a',knowledgePrompt:'Abschnitt'}),/abgeschnitten/);
@@ -551,9 +553,9 @@ for(const hostname of ['127.0.0.1','178.105.213.50']){
       return {ok:true,json:async()=>({response:'Wissen'})};
     };
     await client.api.generate('/api/ai/project-knowledge',{model:'test',knowledgePrompt:'Abschnitt',
-      promptConfig:{maxTokens:4096,temperature:0.2,contextTokens:8192}});
+      promptConfig:{maxTokens:4096,temperature:0.2,contextTokens:262144}});
     assert.equal(request.options.num_predict,4096);
-    assert.equal(request.options.num_ctx,8192);
+    assert.equal(request.options.num_ctx,262144);
     assert.equal(request.options.temperature,0.2);
   });
 }

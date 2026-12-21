@@ -1212,8 +1212,10 @@ test('Ungültige Quellenkennungen werden erneut angefordert und durch Originalte
 test('Projektwissen-Dialog belegt Antworten, führt Anschlussfragen und schützt geänderten Editorstand',async()=>{
   const h=harness('ollama',{tree:[]});
   const prompts=[];
-  h.window.LocalOllama.generate=async(path,payload)=>{
+  const options=[];
+  h.window.LocalOllama.generate=async(path,payload,requestOptions)=>{
     prompts.push(payload.knowledgePrompt);
+    options.push(requestOptions);
     return {markdown:JSON.stringify({found:true,answer:'Die Entscheidung war A.',sourceIds:[1]})};
   };
   h.window.testOpenProjectKnowledgeEditor('p1');
@@ -1229,6 +1231,8 @@ test('Projektwissen-Dialog belegt Antworten, führt Anschlussfragen und schützt
   await new Promise(resolve=>setImmediate(resolve));
   assert.match(messages.innerHTML,/Entscheidung A/);
   assert.match(messages.innerHTML,/Zeile 1/);
+  assert.equal(typeof options[0].onProgress,'function');
+  assert.equal(options[0].signal.aborted,false);
   let selection;
   markdown.focus=()=>{};
   markdown.setSelectionRange=(start,end)=>{selection=[start,end];};
@@ -1363,8 +1367,10 @@ test('KI-Werkbank setzt abgeschnittene Antworten fort und hält das Kontextbudge
   h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md'};
   h.setKnowledge('# Rohwissen\n'+'Kontext '.repeat(2000));
   const prompts=[];
+  const promptConfigs=[];
   h.window.LocalOllama.generate=async(path,payload,options)=>{
     prompts.push(payload.knowledgePrompt);
+    promptConfigs.push(payload.promptConfig);
     if(prompts.length===1){
       options.onProgress('# Ergebnis\n\n## Erster Teil\nVollständig.\n\n## Zweiter Teil\nUnvollst');
       throw Object.assign(new Error('Die Ollama-Antwort wurde abgeschnitten.'),{code:'AI_OUTPUT_TRUNCATED'});
@@ -1382,6 +1388,7 @@ test('KI-Werkbank setzt abgeschnittene Antworten fort und hält das Kontextbudge
   dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'workbench-run':null})}});
   for(let i=0;i<10;i++)await new Promise(resolve=>setImmediate(resolve));
   assert.equal(prompts.length,3);
+  assert(promptConfigs.every(config=>config.maxTokens===4096&&config.contextTokens===262144));
   assert(prompts.every(prompt=>new TextEncoder().encode(prompt).length<=5120));
   assert.match(prompts[1],/Fortsetzung \(Teil 2\)/);
   assert.match(prompts[2],/Weiter geht es/);
@@ -1568,7 +1575,7 @@ test('Wissensaufbau verarbeitet übergroße Projektinformationen und Antworten v
   const h=harness('ollama',{tree:[]});
   delete h.project.github;
   const answer='Anfang '+('ä'.repeat(3000))+' Ende';
-  h.project.hosting={url:'https://example.test/'+('x'.repeat(5000))};
+  h.project.hosting={url:'https://example.test/'+('x'.repeat(15000))};
   h.project.aiKnowledge={filePath:'data/project-knowledge/p1.md',buildout:{steps:{goal:{
     answers:[{question:'Welche Details?',answer}]
   }}}};
@@ -1609,8 +1616,8 @@ test('Wissensaufbau markiert bei Fehler in einer Kontextportion keine Rohdaten a
   h.setKnowledge('## Projektziel und Zweck\nZiel ist eine Plattform.');
   let calls=0;
   h.window.LocalOllama.generate=async()=>{
-    if(++calls===2)throw new Error('Anbieter nicht erreichbar');
-    return {markdown:'===DOKUMENT===\n# Projektziel\n\n## Zweck\nPlattform.\n===ZUSAMMENFASSUNG===\nStand.\n===STATUS===\nvollständig\n===RÜCKFRAGEN===\nkeine'};
+    calls++;
+    throw new Error('Anbieter nicht erreichbar');
   };
   const flush=async()=>{for(let i=0;i<80;i++)await new Promise(resolve=>setImmediate(resolve));};
   h.window.testOpenProjectKnowledgeEditor('p1',{mode:'buildout'});
@@ -1619,7 +1626,7 @@ test('Wissensaufbau markiert bei Fehler in einer Kontextportion keine Rohdaten a
   dialog.listeners.change({target:{hasAttribute:name=>name==='data-buildout-auto',checked:false}});
   dialog.listeners.click({target:{closest:()=>({getAttribute:name=>name==='data-knowledge-editor-action'?'buildout-run':null})}});
   await flush();
-  assert.equal(calls,2);
+  assert.equal(calls,1);
   assert.equal(h.documentHistory.filter(entry=>/^Wissensbasis-01/.test(entry.name)).length,0);
   assert.match(dialog.querySelector('[data-buildout-status]').textContent,/Anbieter nicht erreichbar/);
 });
@@ -1803,9 +1810,9 @@ test('Wissensaufbau arbeitet die Rohdatei beim ersten Durchlauf vollständig ein
   await flush();
   const firstPass=prompts.length;
   const goalRuns=prompts.filter(prompt=>/Aktueller Bereich \(1\/10\)/.test(prompt)).length;
-  assert(goalRuns>1&&goalRuns<=goalChunks);
+  assert(goalRuns>=1&&goalRuns<=goalChunks);
   assert.equal(firstPass,9+goalRuns);
-  assert(prompts.every(prompt=>new TextEncoder().encode(prompt).length<=5120));
+  assert(prompts.every(prompt=>new TextEncoder().encode(prompt).length<=11264));
   assert.match(prompts.find(prompt=>/Aktueller Bereich \(5\/10\)/.test(prompt)),/\[Neu in der Rohdatei\]\n## API-Endpunkte\nGET \/api\/items/);
   const buildout=h.project.aiKnowledge.buildout;
   assert.equal(Object.keys(buildout.steps.goal.rawSeen).length,goalChunks);

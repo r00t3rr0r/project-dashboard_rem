@@ -69,6 +69,27 @@ test('project center keeps one selected detail and falls back when the selection
   assert.equal(h.list.selectedId, 'one');
 });
 
+test('empty planning projects expose the start template planner', () => {
+  const h = harness([{id:'one',title:'Alpha',status:'planning'}], []);
+  h.render();
+  assert.match(h.list.html, /data-action="open-start-plan" data-id="one"/);
+});
+
+test('planning projects with existing appointments still expose their start template planner', () => {
+  const h = harness([{id:'one',title:'Atlas',status:'planning'}], [], [{id:'meeting',projectId:'one',title:'Besprechung',date:'2026-12-17'}]);
+  h.render();
+  assert.match(h.list.html, /data-action="open-start-plan" data-id="one"/);
+});
+
+test('planning projects with existing appointments can still start a populated template', () => {
+  const project={id:'one',title:'Atlas',status:'planning',executionPlanDraft:{status:'queued',queuedTasks:[{id:'a',title:'Aufgabe'}],queuedEvents:[],milestoneDraft:{items:[]}}};
+  const h=harness([project],[],[{id:'meeting',projectId:'one',title:'Besprechung',date:'2026-12-17'}]);
+  h.render();
+  assert.match(h.list.html,/data-action="open-start-plan" data-id="one"/);
+  assert.match(h.list.html,/data-action="start-project" data-id="one"/);
+  assert.match(h.list.html,/Startvorlage: 1 Aufgaben/);
+});
+
 test('project selection colors follow the calendar mapping even when the display order changes', () => {
   const projects = [{id:'one', title:'Alpha'}, {id:'two', title:'Beta'}, {id:'three', title:'Gamma'}];
   const tasks = [];

@@ -82,8 +82,10 @@ class GitHubCommitQueryTest(unittest.TestCase):
                     mock.patch.object(storage.urllib.request, 'urlopen', return_value=response) as urlopen:
                 with self.assertRaises(RuntimeError):
                     handler._call_ollama('model', 'prompt', require_complete=True)
-                self.assertFalse(json.loads(urlopen.call_args.args[0].data)['truncate'])
-                self.assertEqual(json.loads(urlopen.call_args.args[0].data)['options']['num_ctx'], 8192)
+                payload = json.loads(urlopen.call_args.args[0].data)
+                self.assertFalse(payload['truncate'])
+                self.assertFalse(payload['think'])
+                self.assertEqual(payload['options']['num_ctx'], 8192)
 
     def test_project_knowledge_stream_does_not_retry_after_partial_output(self):
         handler = object.__new__(storage.StorageHandler)
@@ -97,6 +99,20 @@ class GitHubCommitQueryTest(unittest.TestCase):
                 handler._call_ollama('model', 'prompt', require_complete=True, on_chunk=chunks.append)
         self.assertEqual(chunks, ['Teil'])
         self.assertEqual(urlopen.call_count, 1)
+
+    def test_project_knowledge_allows_longer_context_and_generation_timeout(self):
+        handler = object.__new__(storage.StorageHandler)
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.__iter__.return_value = iter([b'{"response":"Fertig","done":true}\n'])
+        with mock.patch.object(storage, 'OLLAMA_BASE_URLS', ['http://localhost:11434']), \
+                mock.patch.object(storage.urllib.request, 'urlopen', return_value=response) as urlopen:
+            self.assertEqual(handler._call_ollama('model', 'prompt', max_tokens=4096, require_complete=True,
+                                                   num_ctx=16384, timeout=900)[0], 'Fertig')
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(payload['options']['num_predict'], 4096)
+        self.assertEqual(payload['options']['num_ctx'], 16384)
+        self.assertEqual(urlopen.call_args.kwargs['timeout'], 900)
 
     def test_tailscale_instance_header_selects_tailscale_ollama(self):
         handler = object.__new__(storage.StorageHandler)

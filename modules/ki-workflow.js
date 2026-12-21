@@ -319,7 +319,7 @@ function importTasks(project,taskItems){
   return created;
 }
 
-function runTasks(project,meetingEntries,conceptMarkdown,planMarkdown,promptConfig){
+function runTasks(project,meetingEntries,conceptMarkdown,planMarkdown,promptConfig,options){
   var snapshot=getProjectSnapshot(project);
   var payload={
     projectId:project.id,
@@ -333,6 +333,7 @@ function runTasks(project,meetingEntries,conceptMarkdown,planMarkdown,promptConf
   };
 
   return processStage('/api/ai/plan-to-tasks',payload).then(function(result){
+    if(options&&options.draftOnly)return result;
     var createdTasks=importTasks(project,result.tasks||[]);
     return Promise.resolve(window.DataLayer.waitForTaskAndCalendarSave()).then(function(saved){
       if(!saved)throw new Error('Die KI-Aufgaben konnten nicht auf dem Server bestätigt werden.');
