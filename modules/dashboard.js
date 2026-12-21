@@ -1929,6 +1929,71 @@
     return new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])).toLocaleDateString('de-DE');
   }
 
+  function formatTeamChatEventDate(dateKey) {
+    var parts = String(dateKey || '').split('-');
+    if (parts.length !== 3) return dateKey;
+    return new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])).toLocaleDateString('de-DE', {
+      weekday: 'short',
+      day: '2-digit',
+      month: '2-digit'
+    });
+  }
+
+  function renderTeamChatWeekEvents(events) {
+    var weekDays = getCurrentWeekDays();
+    var weekStart = weekDays[0].dateKey;
+    var weekEnd = weekDays[6].dateKey;
+    var weekEvents = (events || []).filter(function(event) {
+      if (!event) return false;
+      var startDate = getDateKeyFromValue(event.date || event.startDate || '');
+      if (!startDate) return false;
+      var endDate = getDateKeyFromValue(event.endDate || '') || startDate;
+      return startDate <= weekEnd && endDate >= weekStart;
+    }).map(function(event) {
+      return {
+        event: event,
+        startDate: getDateKeyFromValue(event.date || event.startDate || ''),
+        endDate: getDateKeyFromValue(event.endDate || '') || getDateKeyFromValue(event.date || event.startDate || '')
+      };
+    }).sort(function(a, b) {
+      var dateComparison = a.startDate.localeCompare(b.startDate);
+      if (dateComparison) return dateComparison;
+      var timeA = getEventTimeLabel(a.event) || '99:99';
+      var timeB = getEventTimeLabel(b.event) || '99:99';
+      if (timeA !== timeB) return timeA.localeCompare(timeB);
+      return String(a.event.title || '').localeCompare(String(b.event.title || ''), 'de');
+    });
+
+    if (!weekEvents.length) return '';
+
+    var itemsHtml = weekEvents.map(function(item) {
+      var event = item.event;
+      var dateLabel = formatTeamChatEventDate(item.startDate);
+      if (item.endDate > item.startDate) {
+        dateLabel += ' – ' + formatTeamChatEventDate(item.endDate);
+      }
+      var startTime = getEventTimeLabel(event);
+      var endTime = String(event.endTime || '').trim();
+      var timeLabel = startTime
+        ? startTime + (endTime ? ' – ' + endTime : '') + ' Uhr'
+        : 'Ganztägig';
+
+      return '<li class="team-chat-week-event">' +
+        '<time class="team-chat-week-event-date">' + escapeHtml(dateLabel) + '</time>' +
+        '<div class="team-chat-week-event-details">' +
+          '<strong>' + escapeHtml(event.title || 'Ohne Titel') + '</strong>' +
+          '<span>' + escapeHtml(timeLabel) + ' · ' + escapeHtml(getEventTypeLabel(event.type)) + '</span>' +
+        '</div>' +
+      '</li>';
+    }).join('');
+
+    return '<section class="team-chat-week-agenda" aria-label="Termine diese Woche">' +
+      '<div class="team-chat-week-agenda-heading"><strong>Termine diese Woche</strong><span>' + String(weekEvents.length) + '</span>' +
+        '<small>' + escapeHtml(formatTeamChatDateKey(weekStart)) + ' – ' + escapeHtml(formatTeamChatDateKey(weekEnd)) + '</small></div>' +
+      '<ul class="team-chat-week-event-list">' + itemsHtml + '</ul>' +
+    '</section>';
+  }
+
   function formatTeamChatBytes(bytes) {
     var value = Number(bytes) || 0;
     if (value < 1024) return value + ' B';
@@ -1957,6 +2022,7 @@
 
     var employees = dataLayer && typeof dataLayer.getEmployees === 'function' ? dataLayer.getEmployees() || [] : [];
     var messages = dataLayer && typeof dataLayer.getTeamChatMessages === 'function' ? dataLayer.getTeamChatMessages().slice() : [];
+    var weekAgendaHtml = renderTeamChatWeekEvents(dataLayer && typeof dataLayer.getCalendarEvents === 'function' ? dataLayer.getCalendarEvents() || [] : []);
     var currentUser = getTeamChatCurrentUser();
     var currentUserId = currentUser ? String(currentUser.id || '') : '';
     var todayKey = getTeamChatDateKey();
@@ -2059,8 +2125,8 @@
 
     var isExpanded = container.classList.contains('is-expanded');
     var changed = setHtmlIfChanged(container,
-      '<div class="team-chat-titlebar"><div><h3>Team-Gruppenchat' + (unreadCount ? '<span class="team-chat-unread-badge">' + unreadCount + ' neu</span>' : '') + '</h3><span>' + String(employees.length) + ' Mitarbeitende · ' + (selectedDate === todayKey ? 'Tageschat' : 'Verlauf vom ' + formatTeamChatDateKey(selectedDate)) + '</span></div><label class="team-chat-history-label">Verlauf<select data-team-chat-history>' + historyOptions + '</select></label>' +
-      '<button type="button" class="team-chat-expand" data-team-chat-expand aria-label="' + (isExpanded ? 'Chat verkleinern' : 'Chat vergrößern') + '" title="' + (isExpanded ? 'Chat verkleinern' : 'Chat vergrößern') + '">' + (isExpanded ? '×' : '↗') + '</button></div>' +
+      '<div class="team-chat-top"><div class="team-chat-titlebar"><div><h3>Team-Gruppenchat' + (unreadCount ? '<span class="team-chat-unread-badge">' + unreadCount + ' neu</span>' : '') + '</h3><span>' + String(employees.length) + ' Mitarbeitende · ' + (selectedDate === todayKey ? 'Tageschat' : 'Verlauf vom ' + formatTeamChatDateKey(selectedDate)) + '</span></div><label class="team-chat-history-label">Verlauf<select data-team-chat-history>' + historyOptions + '</select></label>' +
+      '<button type="button" class="team-chat-expand" data-team-chat-expand aria-label="' + (isExpanded ? 'Chat verkleinern' : 'Chat vergrößern') + '" title="' + (isExpanded ? 'Chat verkleinern' : 'Chat vergrößern') + '">' + (isExpanded ? '×' : '↗') + '</button></div>' + weekAgendaHtml + '</div>' +
       '<div class="team-chat-messages" data-team-chat-messages>' + (messagesHtml || '<div class="team-chat-empty">' + (selectedDate === todayKey ? 'Heute ist noch alles ruhig. Schreib die erste Nachricht.' : 'An diesem Tag wurden keine Nachrichten gespeichert.') + '</div>') + '</div>' +
       composerHtml
     );
