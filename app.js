@@ -113,6 +113,234 @@
     } catch(e) { console.error('[' + NAMESPACE + '] loadPageModule error:', e); }
   }
 
+  // --- Uhrzeit-UI für Sidebar Footer ---
+  var _sidebarFooterTime = null;
+  var _sidebarFooterTimeInterval = null;
+
+  function initSidebarFooterTime() {
+    // Prüfe ob wir bereits eine Uhrzeit-UI geladen haben
+    if (_sidebarFooterTime) {
+      return;
+    }
+
+    // UI-Element im DOM suchen (z.B. #sidebar-footer-time)
+    var footerTimeEl = document.getElementById('sidebar-footer-time');
+    if (!footerTimeEl) {
+      console.warn('[' + NAMESPACE + '] Sidebar Footer Time Element nicht gefunden.');
+      return;
+    }
+
+    // Zeitformatierung in 'HH:MM:SS'
+    var timeString = new Date().toLocaleTimeString('de-DE');
+
+    // UI-Element aktualisieren
+    footerTimeEl.textContent = timeString;
+
+    // Timer starten
+    _sidebarFooterTimeInterval = setInterval(function() {
+      var timeString = new Date().toLocaleTimeString('de-DE');
+      footerTimeEl.textContent = timeString;
+    }, 1000);
+  }
+
+  // --- Integration in Router ---
+  // Wir wollen nach jedem Navigieren zu einer Projektseite die Wiederherstellung initialisieren
+  function initProjectScrollIntegration() {
+    // Prüfe initial, ob wir auf einer Projektseite sind
+    restoreProjectScrollState();
+    setupProjectScrollTracking();
+
+    // Nach jedem Seitenwechsel prüfen
+    var origNavigateTo = navigateTo;
+    window.navigateTo = function(page) {
+      origNavigateTo(page);
+      // Nach kurzem Delay, damit DOM gerendert ist
+      setTimeout(function() {
+        restoreProjectScrollState();
+        setupProjectScrollTracking();
+      }, 100);
+    };
+  }
+
+  function init() {
+    try {
+        // Legacy aliases for modules that still call unqualified function names.
+        if (typeof window.renderLabelList !== 'function' && typeof window['LabelManager.renderLabelList'] === 'function') {
+          window.renderLabelList = function(containerId) {
+            return window['LabelManager.renderLabelList'](containerId);
+          };
+        }
+        if (typeof window.renderTemplateList !== 'function' && typeof window['TemplateManager.renderTemplateList'] === 'function') {
+          window.renderTemplateList = function(containerId) {
+            return window['TemplateManager.renderTemplateList'](containerId);
+          };
+        }
+        if (typeof window.getRollingReleaseView !== 'function' && typeof window['ReleaseManager.getRollingReleaseView'] === 'function') {
+          window.getRollingReleaseView = function(containerId, projectId) {
+            return window['ReleaseManager.getRollingReleaseView'](containerId, projectId);
+          };
+        }
+        if (typeof window.createRelease !== 'function' && typeof window['ReleaseManager.createRelease'] === 'function') {
+          window.createRelease = function(projectId, version, description) {
+            return window['ReleaseManager.createRelease'](projectId, version, description);
+          };
+        }
+        if (typeof window.generateChangelog !== 'function' && typeof window['ReleaseManager.generateChangelog'] === 'function') {
+          window.generateChangelog = function(releaseId) {
+            return window['ReleaseManager.generateChangelog'](releaseId);
+          };
+        }
+
+      setupNavigation();
+      setupThemeToggle();
+      setupExportImport();
+      setupCalendarControls();
+
+      // --- Projekt-Scroll-Integration initialisieren ---
+      initProjectScrollIntegration();
+
+      // --- Sidebar Footer Time initialisieren ---
+      initSidebarFooterTime();
+
+      // --- Uhrzeit-UI für Sidebar Footer ---
+      var _sidebarFooterTime = null;
+      var _sidebarFooterTimeInterval = null;
+
+      function initSidebarFooterTime() {
+        // Prüfe ob wir bereits eine Uhrzeit-UI geladen haben
+        if (_sidebarFooterTime) {
+          return;
+        }
+
+        // UI-Element im DOM suchen (z.B. #sidebar-footer-time)
+        var footerTimeEl = document.getElementById('sidebar-footer-time');
+        if (!footerTimeEl) {
+          console.warn('[' + NAMESPACE + '] Sidebar Footer Time Element nicht gefunden.');
+          return;
+        }
+
+        // Zeitformatierung in 'HH:MM:SS'
+        var timeString = new Date().toLocaleTimeString('de-DE');
+
+        // UI-Element aktualisieren
+        footerTimeEl.textContent = timeString;
+
+        // Timer starten
+        _sidebarFooterTimeInterval = setInterval(function() {
+          var timeString = new Date().toLocaleTimeString('de-DE');
+          footerTimeEl.textContent = timeString;
+        }, 1000);
+      }
+
+      // --- Integration in Router ---
+      // Wir wollen nach jedem Navigieren zu einer Projektseite die Wiederherstellung initialisieren
+      function initProjectScrollIntegration() {
+        // Prüfe initial, ob wir auf einer Projektseite sind
+        restoreProjectScrollState();
+        setupProjectScrollTracking();
+
+        // Nach jedem Seitenwechsel prüfen
+        var origNavigateTo = navigateTo;
+        window.navigateTo = function(page) {
+          origNavigateTo(page);
+          // Nach kurzem Delay, damit DOM gerendert ist
+          setTimeout(function() {
+            restoreProjectScrollState();
+            setupProjectScrollTracking();
+          }, 100);
+        };
+      }
+
+      function init() {
+        try {
+            // Legacy aliases for modules that still call unqualified function names.
+            if (typeof window.renderLabelList !== 'function' && typeof window['LabelManager.renderLabelList'] === 'function') {
+              window.renderLabelList = function(containerId) {
+                return window['LabelManager.renderLabelList'](containerId);
+              };
+            }
+            if (typeof window.renderTemplateList !== 'function' && typeof window['TemplateManager.renderTemplateList'] === 'function') {
+              window.renderTemplateList = function(containerId) {
+                return window['TemplateManager.renderTemplateList'](containerId);
+              };
+            }
+            if (typeof window.getRollingReleaseView !== 'function' && typeof window['ReleaseManager.getRollingReleaseView'] === 'function') {
+              window.getRollingReleaseView = function(containerId, projectId) {
+                return window['ReleaseManager.getRollingReleaseView'](containerId, projectId);
+              };
+            }
+            if (typeof window.createRelease !== 'function' && typeof window['ReleaseManager.createRelease'] === 'function') {
+              window.createRelease = function(projectId, version, description) {
+                return window['ReleaseManager.createRelease'](projectId, version, description);
+              };
+            }
+            if (typeof window.generateChangelog !== 'function' && typeof window['ReleaseManager.generateChangelog'] === 'function') {
+              window.generateChangelog = function(releaseId) {
+                return window['ReleaseManager.generateChangelog'](releaseId);
+              };
+            }
+
+          setupNavigation();
+          setupThemeToggle();
+          setupExportImport();
+          setupCalendarControls();
+
+          // --- Projekt-Scroll-Integration initialisieren ---
+          initProjectScrollIntegration();
+
+          // --- Sidebar Footer Time initialisieren ---
+          initSidebarFooterTime();
+
+          console.log('[' + NAMESPACE + '] App initialisiert.');
+        } catch(e) {
+          console.error('[' + NAMESPACE + '] Init error:', e);
+        }
+      }
+
+      // Starte die App wenn DOM ready oder sofort wenn bereits geladen
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
+      } else {
+        init();
+      }
+    } catch(e) {
+      console.error('[' + NAMESPACE + '] Init error:', e);
+    }
+  }
+
+  function initSidebarFooterTime() {
+    // Prüfe ob wir bereits eine Uhrzeit-UI geladen haben
+    if (_sidebarFooterTime) {
+      return;
+    }
+
+    // UI-Element im DOM suchen (z.B. #sidebar-footer-time)
+    var footerTimeEl = document.getElementById('sidebar-footer-time');
+    if (!footerTimeEl) {
+      console.warn('[' + NAMESPACE + '] Sidebar Footer Time Element nicht gefunden.');
+      return;
+    }
+
+    // Zeitformatierung in 'HH:MM:SS'
+    var timeString = new Date().toLocaleTimeString('de-DE');
+
+    // UI-Element aktualisieren
+    footerTimeEl.textContent = timeString;
+
+    // Timer starten
+    _sidebarFooterTimeInterval = setInterval(function() {
+      var timeString = new Date().toLocaleTimeString('de-DE');
+      footerTimeEl.textContent = timeString;
+    }, 1000);
+  }
+
+  // Starte die App wenn DOM ready oder sofort wenn bereits geladen
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+
   /* ============================================================
      NAVIGATION — Nav-Item Klicks abfangen
      ============================================================ */

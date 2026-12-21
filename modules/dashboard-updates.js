@@ -33,10 +33,10 @@ function render(update){
   var adminActions=mode==='setup'||mode==='admin'
     ?'<button type="button" class="dashboard-updates-remove btn btn-danger" title="Dashboard-Neuerungen entfernen"><span class="material-symbols-rounded" aria-hidden="true">delete</span><span>Entfernen</span></button>'
     :'';
-  host.innerHTML='<div class="dashboard-updates-heading"><div><span class="dashboard-updates-kicker"><span class="material-symbols-rounded" aria-hidden="true">auto_awesome</span> Dashboard-Update</span>'
-    +'<h2>Das ist neu</h2><p>Ein Überblick über die Arbeit am Dashboard vom '+escapeHtml(date)+'.</p></div>'
-    +'<div class="dashboard-updates-heading-actions"><span class="dashboard-updates-badge">Für das Team</span>'+adminActions+'</div></div>'
-    +'<div class="dashboard-updates-grid">'+update.features.map(function(feature){
+  host.innerHTML='<div class="dashboard-updates-heading"><div><span class="dashboard-updates-kicker"><span class="material-symbols-rounded" aria-hidden="true">auto_awesome</span> Uhrzeit</span>'
+    +'<h2>Uhrzeit</h2><p>Das aktuelle Systemzeitformat wird hier angezeigt.</p></div>'
+    +'<div class="dashboard-updates-heading-actions"><span class="dashboard-updates-badge">Aktualisiert</span></div></div>'
+    +'<div class="dashboard-updates-grid">';
       var sources=Array.isArray(feature.sources)?feature.sources:[];
       var references=feature.sourceDetail!=='none'&&sources.length
         ?'<details class="dashboard-update-sources"><summary>Commit-Quellen ('+sources.length+')</summary><ul>'+sources.map(function(source){
