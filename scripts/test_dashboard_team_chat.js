@@ -52,7 +52,8 @@ test('team chat shows every event overlapping the current week in date/time orde
     {title: 'Außerhalb', date: '2026-12-28', startTime: '09:00'},
     {title: 'Abstimmung', date: '2026-12-23', startTime: '11:00', endTime: '12:00', type: 'meeting'},
     {title: 'Mehrtagestermin', date: '2026-12-20', endDate: '2026-12-22', allDay: true},
-    {title: '<Planung>', date: '2026-12-23', startTime: '09:00', type: 'training'}
+    {title: '<Planung>', date: '2026-12-23', startTime: '09:00', type: 'training'},
+    {title: 'Aufgabe nicht anzeigen', date: '2026-12-22', startTime: '08:00', type: 'task'}
   ]);
 
   h.api.renderTaskDistribution();
@@ -62,11 +63,15 @@ test('team chat shows every event overlapping the current week in date/time orde
   assert.match(h.host.innerHTML, /09:00 Uhr · Schulung/);
   assert.match(h.host.innerHTML, /&lt;Planung&gt;/);
   assert.ok(h.host.innerHTML.indexOf('&lt;Planung&gt;') < h.host.innerHTML.indexOf('Abstimmung'));
+  assert.doesNotMatch(h.host.innerHTML, /Aufgabe nicht anzeigen/);
   assert.doesNotMatch(h.host.innerHTML, /Außerhalb/);
 });
 
 test('team chat omits the week agenda when there are no events this week', () => {
-  const h = harness([{title: 'Kommende Woche', date: '2026-12-28'}]);
+  const h = harness([
+    {title: 'Aufgabe', date: '2026-12-22', type: 'task'},
+    {title: 'Kommende Woche', date: '2026-12-28'}
+  ]);
   h.api.renderTaskDistribution();
   assert.doesNotMatch(h.host.innerHTML, /team-chat-week-agenda/);
 });

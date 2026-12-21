@@ -1945,6 +1945,7 @@
     var weekEnd = weekDays[6].dateKey;
     var weekEvents = (events || []).filter(function(event) {
       if (!event) return false;
+      if (String(event.type || '').toLowerCase() === 'task') return false;
       var startDate = getDateKeyFromValue(event.date || event.startDate || '');
       if (!startDate) return false;
       var endDate = getDateKeyFromValue(event.endDate || '') || startDate;
