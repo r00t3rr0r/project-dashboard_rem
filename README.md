@@ -72,6 +72,33 @@ Aus dem lokalen Netzwerk:
 
 - Beispiel: http://192.168.1.50:8766/app.html
 
+### Aufgaben per Sprachnachricht
+
+Mitarbeiter gelangen nach der Anmeldung zum Spracheingang. Dort können sie eine Aufnahme
+(maximal fünf Minuten bzw. 12 MB) vorhören und absenden. Management und Admins können
+die Aufnahme und das Transkript prüfen, Vorschläge bearbeiten, ein Projekt und optional
+einen Mitarbeiter zuweisen und die Aufgaben übernehmen. Die Aufnahme erzeugt vor der
+Freigabe keine Aufgaben. Den Verarbeitungsstatus ihrer eigenen Aufnahmen sehen die
+Aufnehmenden im Spracheingang. Bei einem Fehler kann die Verarbeitung im Prüfeingang erneut
+gestartet werden.
+
+Der Storage-Server benötigt `ffmpeg`, `whisper-cli` (whisper.cpp) und ein lokal vorhandenes,
+deutschsprachiges Whisper-Modell. Vor dem Serverstart folgende Umgebungsvariablen setzen:
+
+- `PROJECT_DASHBOARD_WHISPER_MODEL`: absoluter Pfad zur lokalen GGML-Modelldatei.
+- `ANTHROPIC_API_KEY`: zentraler Claude-API-Schlüssel; ausschließlich serverseitig konfigurieren.
+- `PROJECT_DASHBOARD_CLAUDE_MODEL`: verfügbare Claude-Modellkennung.
+
+Für den Mikrofonzugriff ist HTTPS (oder localhost) erforderlich. Das Audio wird lokal
+transkribiert; Transkript und Projektkennungen/-namen werden an Anthropic gesendet.
+Die separate Datei `data/voice-inbox.sqlite` ist nicht Bestandteil des regulären
+Dashboard-Backups. Audio, Transkript und Entwürfe werden nach 30 Tagen nicht mehr
+ausgeliefert und bei laufendem Server spätestens beim nächsten stündlichen Bereinigungslauf
+gelöscht; nach einem Serverstillstand erfolgt die Bereinigung beim nächsten Start.
+Während der Transkription entstehen lokale temporäre Dateien unter `data/voice-scratch/`;
+nach einem Absturz werden sie beim Serverstart entfernt. Externe Backups und deren
+Aufbewahrungsfristen müssen gesondert verwaltet werden. Übernommene Aufgaben bleiben bestehen.
+
 ### Live-URL-Screenshots
 
 Für die eigene Screenshot-Funktion muss Docker auf dem Storage-Server laufen und das Image einmal sowie nach Änderungen an `scripts/screenshot` erneut gebaut werden:

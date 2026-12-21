@@ -4,6 +4,31 @@ Die öffentlichen Datenfunktionen sind über `window.DataLayer` erreichbar.
 Der localStorage-kompatible Wrapper speichert Änderungen asynchron auf dem Server in SQLite;
 im Remote-only-Modus ist der Browser keine dauerhafte Datenkopie.
 
+## Spracheingang
+
+Alle Endpunkte benötigen ein gültiges Sitzungscookie; Schreibanfragen unterliegen der
+Origin-Prüfung. `POST /api/voice` nimmt Audio als Request-Body entgegen (`audio/webm`,
+`audio/ogg`, `audio/mp4`, `audio/mpeg` oder `audio/wav`, maximal 12 MB und fünf Minuten)
+und liefert HTTP 201 mit `{ok,id}`. Die Verarbeitung erfolgt asynchron. Bis zu fünf
+Aufnahmen können gleichzeitig verarbeitet bzw. eingereiht sein; danach antwortet der
+Server mit HTTP 503.
+`GET /api/voice/mine` liefert nur Status und Fehler der eigenen Aufnahmen, ohne
+Transkript, Entwürfe oder Audio.
+
+Nur Management und Admins dürfen folgende Endpunkte verwenden:
+
+| HTTP-Endpunkt | Beschreibung |
+|---------------|--------------|
+| `GET /api/voice` | Aufnahmen mit Status, Transkript, Aufgabenentwürfen und Fehlern |
+| `GET /api/voice/audio/<id>` | Originalaufnahme |
+| `POST /api/voice/retry` | Fehlgeschlagene Aufnahme mit `{id}` erneut verarbeiten |
+| `POST /api/voice/approve` | `{id,tasks:[{title,description,projectId,assigneeId,subtasks}]}` übernehmen |
+
+Die Übernahme verlangt ein existierendes Projekt, speichert alle Aufgaben gemeinsam und
+verhindert eine doppelte Übernahme derselben Aufnahme. Audio, Transkript und Entwürfe
+verfallen nach 30 Tagen; übernommene Aufgaben nicht. Konfiguration, Datenschutz und
+Bereinigung sind im [README](README.md#aufgaben-per-sprachnachricht) beschrieben.
+
 ## Gerätesitzungen und Synchronisation
 
 Die Seitenleiste zeigt ausschließlich Sitzungen des angemeldeten Kontos, einschließlich

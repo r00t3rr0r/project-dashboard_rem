@@ -32,6 +32,7 @@ import dev_live
 import dev_copilot
 import dev_testdata
 import screenshot_capture
+import voice_inbox
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
@@ -50,6 +51,7 @@ REPO_CACHE_DIR = os.path.join(ROOT, 'data', 'repo-cache')
 KNOWLEDGE_DRAFT_DIR = os.path.join(ROOT, 'data', 'project-knowledge-drafts')
 MEETINGS_DIR = os.path.join(ROOT, 'data', 'meetings')
 TASK_ATTACHMENT_DIR = os.path.join(ROOT, 'data', 'task-attachments')
+VOICE_DB_PATH = os.path.join(ROOT, 'data', 'voice-inbox.sqlite')
 DEV_WORKSPACE_DIR = os.path.join(ROOT, 'data', 'dev-workspaces')
 # Temporary files of Copilot runs (preview pages, test scripts); one directory per run, removed when the run ends.
 DEV_SCRATCH_DIR = os.path.join(ROOT, 'data', 'dev-scratch')
@@ -114,6 +116,8 @@ BOOTSTRAP_STATUS = {
 }
 STORAGE_LOCK = threading.RLock()
 SCREENSHOT_LOCK = threading.Lock()
+VOICE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix='voice')
+VOICE_SLOTS = threading.BoundedSemaphore(5)
 BACKUP_SCHEDULE_LOCK = threading.Lock()
 BACKUP_RUN_LOCK = threading.Lock()
 BACKUP_TIMER = None
@@ -842,6 +846,19 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         if not self._require_session(parsed.path):
             return
+        if parsed.path == '/api/voice':
+            self._voice_list()
+            return
+        if parsed.path == '/api/voice/mine':
+            try:
+                self._send_json({'entries': voice_inbox.list_own_entries(
+                    connect_sqlite, VOICE_DB_PATH, self._verified_session[0])})
+            except (sqlite3.Error, OSError) as exc:
+                self._send_json({'error': 'Aufnahmestatus konnte nicht geladen werden: ' + str(exc)}, status=500)
+            return
+        if parsed.path.startswith('/api/voice/audio/'):
+            self._voice_audio(parsed.path.rsplit('/', 1)[-1])
+            return
         if parsed.path.startswith('/api/task-attachments/'):
             self._handle_task_attachment_get(parsed.path)
             return
@@ -974,6 +991,15 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         if not self._require_session(parsed.path):
             return
+        if parsed.path == '/api/voice':
+            self._voice_create()
+            return
+        if parsed.path == '/api/voice/retry':
+            self._voice_retry()
+            return
+        if parsed.path == '/api/voice/approve':
+            self._voice_approve()
+            return
         if parsed.path == '/api/auth/presence':
             self._handle_session_presence()
             return
@@ -1052,6 +1078,194 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
         self.send_response(404)
         self.end_headers()
+
+    def _voice_manager(self):
+        with self._auth_connection() as connection:
+            for employee in self._auth_employees(connection):
+                if (str(employee.get('id')) == self._verified_session[0] and
+                        employee.get('auth', {}).get('accessLevel') in ('admin', 'management')):
+                    return True
+        self._send_json({'error': 'Nur Management und Administratoren duerfen Sprachaufnahmen pruefen.'}, status=403)
+        return False
+
+    def _voice_projects(self):
+        conn = open_db_connection()
+        try:
+            row = conn.execute('SELECT value FROM kv_store WHERE key=?', ('pd_projects',)).fetchone()
+            projects = json.loads(row[0]) if row else []
+            if not isinstance(projects, list):
+                raise ValueError('Projektliste ist ungueltig.')
+            return [{'id': str(item['id']), 'name': str(item.get('name') or item.get('title') or '')[:500]}
+                    for item in projects if isinstance(item, dict) and item.get('id')]
+        finally:
+            conn.close()
+
+    def _voice_list(self):
+        if not self._voice_manager():
+            return
+        try:
+            self._send_json({'entries': voice_inbox.list_entries(connect_sqlite, VOICE_DB_PATH)})
+        except (sqlite3.Error, ValueError, OSError) as exc:
+            self._send_json({'error': 'Sprachaufnahmen konnten nicht geladen werden: ' + str(exc)}, status=500)
+
+    def _voice_audio(self, entry_id):
+        if not self._voice_manager():
+            return
+        try:
+            row = voice_inbox.audio_for(connect_sqlite, VOICE_DB_PATH, entry_id)
+            if not row:
+                self._send_json({'error': 'Aufnahme nicht gefunden.'}, status=404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', row[0])
+            self.send_header('Content-Length', str(len(row[1])))
+            self.send_header('Cache-Control', 'no-store')
+            self._apply_security_headers()
+            self.end_headers()
+            self.wfile.write(row[1])
+        except (sqlite3.Error, OSError) as exc:
+            self._send_json({'error': 'Aufnahme konnte nicht geladen werden: ' + str(exc)}, status=500)
+
+    def _voice_create(self):
+        if not VOICE_SLOTS.acquire(blocking=False):
+            self._send_json({'error': 'Der Spracheingang ist ausgelastet. Bitte spaeter erneut versuchen.'}, status=503)
+            return
+        scheduled = False
+        entry_id = None
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if length <= 0 or length > voice_inbox.MAX_AUDIO_BYTES:
+                raise ValueError('Die Aufnahme darf hoechstens 12 MB gross sein.')
+            audio = self.rfile.read(length)
+            if len(audio) != length:
+                raise ValueError('Die Aufnahme wurde unvollstaendig uebertragen.')
+            entry_id = voice_inbox.create(connect_sqlite, VOICE_DB_PATH, self._verified_session[0],
+                                          self._session_employee_name(), self.headers.get('Content-Type', ''), audio)
+            self._voice_schedule(entry_id)
+            scheduled = True
+            self._send_json({'ok': True, 'id': entry_id}, status=201)
+        except ValueError as exc:
+            self._send_json({'error': str(exc)}, status=400)
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            if entry_id:
+                voice_inbox.set_status(connect_sqlite, VOICE_DB_PATH, entry_id, 'error',
+                                       error='Verarbeitung konnte nicht gestartet werden.')
+            self._send_json({'error': 'Aufnahme konnte nicht gespeichert werden: ' + str(exc)}, status=500)
+        finally:
+            if not scheduled:
+                VOICE_SLOTS.release()
+
+    def _voice_schedule(self, entry_id):
+        def run():
+            try:
+                voice_inbox.process(connect_sqlite, VOICE_DB_PATH, entry_id, self._voice_projects)
+            finally:
+                VOICE_SLOTS.release()
+        VOICE_EXECUTOR.submit(run)
+
+    def _voice_json(self):
+        length = int(self.headers.get('Content-Length', '0'))
+        if length <= 0 or length > voice_inbox.MAX_JSON_BYTES:
+            raise ValueError('Ungueltige Anfragelaenge.')
+        payload = json.loads(self.rfile.read(length))
+        if not isinstance(payload, dict) or not re.fullmatch(r'[0-9a-f]{32}', str(payload.get('id') or '')):
+            raise ValueError('Ungueltige Aufnahme-ID.')
+        return payload
+
+    def _voice_retry(self):
+        if not self._voice_manager():
+            return
+        if not VOICE_SLOTS.acquire(blocking=False):
+            self._send_json({'error': 'Der Spracheingang ist ausgelastet. Bitte spaeter erneut versuchen.'}, status=503)
+            return
+        scheduled = False
+        entry_id = None
+        try:
+            payload = self._voice_json()
+            if not voice_inbox.retry(connect_sqlite, VOICE_DB_PATH, payload['id']):
+                self._send_json({'error': 'Aufnahme nicht gefunden oder nicht erneut verarbeitbar.'}, status=409)
+                return
+            entry_id = payload['id']
+            self._voice_schedule(payload['id'])
+            scheduled = True
+            self._send_json({'ok': True})
+        except (ValueError, sqlite3.Error, OSError, RuntimeError) as exc:
+            if entry_id:
+                voice_inbox.set_status(connect_sqlite, VOICE_DB_PATH, entry_id, 'error',
+                                       error='Verarbeitung konnte nicht gestartet werden.')
+            self._send_json({'error': str(exc)}, status=400)
+        finally:
+            if not scheduled:
+                VOICE_SLOTS.release()
+
+    def _voice_approve(self):
+        if not self._voice_manager():
+            return
+        try:
+            payload = self._voice_json()
+            tasks = payload.get('tasks')
+            if not isinstance(tasks, list) or not 1 <= len(tasks) <= 50:
+                raise ValueError('Mindestens eine und hoechstens 50 Aufgaben sind erforderlich.')
+            with voice_inbox.LOCK:
+                entries = voice_inbox.list_entries(connect_sqlite, VOICE_DB_PATH)
+                entry = next((item for item in entries if item['id'] == payload['id']), None)
+                if not entry or entry['status'] != 'ready':
+                    self._send_json({'error': 'Aufnahme ist nicht zur Uebernahme bereit.'}, status=409)
+                    return
+                valid_projects = {item['id'] for item in self._voice_projects()}
+                with self._auth_connection() as connection:
+                    valid_employees = {str(item.get('id')) for item in self._auth_employees(connection)}
+                prepared = []
+                now = utc_now_iso_z()
+                for index, task in enumerate(tasks):
+                    if not isinstance(task, dict):
+                        raise ValueError('Ungueltige Aufgabe.')
+                    title = str(task.get('title') or '').strip()
+                    description = str(task.get('description') or '').strip()
+                    project_id = str(task.get('projectId') or '')
+                    assignee_id = str(task.get('assigneeId') or '')
+                    subtasks = task.get('subtasks')
+                    if not title or len(title) > 500 or len(description) > 10000 or project_id not in valid_projects:
+                        raise ValueError('Jede Aufgabe benoetigt einen gueltigen Titel und ein Projekt.')
+                    if assignee_id and assignee_id not in valid_employees:
+                        raise ValueError('Mitarbeiterzuordnung ist ungueltig.')
+                    if (not isinstance(subtasks, list) or len(subtasks) > 50 or
+                            any(not isinstance(s, str) or len(s) > 500 for s in subtasks)):
+                        raise ValueError('Ungueltige Teilaufgaben.')
+                    prepared.append({'id': 'voice_' + payload['id'] + '_' + str(index), 'voiceEntryId': payload['id'],
+                                     'title': title, 'description': description, 'projectId': project_id,
+                                     'projectIds': [project_id], 'assigneeId': assignee_id or None,
+                                     'assigneeIds': [assignee_id] if assignee_id else [], 'status': 'backlog',
+                                     'assignmentResponseAssigneeIds': [assignee_id] if assignee_id else [],
+                                     'assignmentResponses': ({assignee_id: {'status': 'pending', 'assignedAt': now,
+                                                                             'respondedAt': '', 'text': ''}}
+                                                             if assignee_id else {}),
+                                     'priority': 'medium', 'urgency': 'normal', 'createdAt': now, 'updatedAt': now,
+                                     'subtasks': [{'id': uuid.uuid4().hex, 'title': s.strip(), 'completed': False,
+                                                   'createdAt': now} for s in subtasks if s.strip()]})
+                with STORAGE_LOCK:
+                    conn = open_db_connection()
+                    try:
+                        conn.execute('BEGIN IMMEDIATE')
+                        row = conn.execute('SELECT value FROM kv_store WHERE key=?', ('pd_tasks',)).fetchone()
+                        current = json.loads(row[0]) if row else []
+                        if not isinstance(current, list):
+                            raise ValueError('Aufgabenliste ist ungueltig.')
+                        if not any(isinstance(item, dict) and item.get('voiceEntryId') == payload['id'] for item in current):
+                            current.extend(prepared)
+                            conn.execute('INSERT OR REPLACE INTO kv_store(key,value,updatedAt) VALUES (?,?,?)',
+                                         ('pd_tasks', json.dumps(current, ensure_ascii=False), now))
+                        _commit_durably(conn)
+                    finally:
+                        conn.close()
+                self._invalidate_kv_snapshot()
+                _next_kv_stream_event('set', 'pd_tasks')
+                schedule_full_backup()
+                if not voice_inbox.set_status(connect_sqlite, VOICE_DB_PATH, payload['id'], 'adopted'):
+                    raise RuntimeError('Aufgaben gespeichert, aber Pruefstatus konnte nicht aktualisiert werden.')
+            self._send_json({'ok': True})
+        except (ValueError, sqlite3.Error, OSError, RuntimeError) as exc:
+            self._send_json({'error': str(exc)}, status=400)
 
     def _hosting_screenshot_project(self, connection, project_id):
         project = next((item for item in hosting_monitor.get_projects(connection)
@@ -4861,13 +5075,26 @@ def run_hosting_dns():
         time.sleep(60)
 
 
+def run_voice_cleanup():
+    while True:
+        try:
+            voice_inbox.cleanup(connect_sqlite, VOICE_DB_PATH)
+        except (sqlite3.Error, OSError) as exc:
+            print('[Voice] Aufbewahrungsbereinigung fehlgeschlagen: ' + str(exc), flush=True)
+        time.sleep(3600)
+
+
 if __name__ == '__main__':
     init_db()
+    voice_inbox.cleanup_scratch()
+    voice_inbox.recover(connect_sqlite, VOICE_DB_PATH)
+    voice_inbox.cleanup(connect_sqlite, VOICE_DB_PATH)
     # Leftovers of runs interrupted by a crash; every Copilot run creates its own scratch directory.
     shutil.rmtree(DEV_SCRATCH_DIR, ignore_errors=True)
     httpd = DashboardHTTPServer((HOST, PORT), StorageHandler)
     threading.Thread(target=run_hosting_monitor, daemon=True, name='hosting-monitor').start()
     threading.Thread(target=run_hosting_dns, daemon=True, name='hosting-dns').start()
+    threading.Thread(target=run_voice_cleanup, daemon=True, name='voice-cleanup').start()
     print(f'Storage server listening on http://{HOST}:{PORT}')
     # SIGTERM (e.g. systemd stop) otherwise skips atexit, which stops the isolated verification servers.
     signal.signal(signal.SIGTERM, lambda *_args: sys.exit(0))

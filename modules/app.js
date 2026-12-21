@@ -708,7 +708,9 @@ function refreshActivePageModule(options){
   var page=getActivePageId();
 
   try{
-    if(page==='dashboard'){
+    if(page==='voice'){
+      if(window.VoiceInbox)window.VoiceInbox.refresh();
+    }else if(page==='dashboard'){
       if(window.DashboardManager&&window.DashboardManager.refresh)window.DashboardManager.refresh();
     }else if(page==='projects'){
       if(!skipProjects&&window.ProjectsModule&&window.ProjectsModule.render)window.ProjectsModule.render();

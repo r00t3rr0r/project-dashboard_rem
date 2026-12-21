@@ -9639,3 +9639,20 @@ body.dl-resizing .dl-screen, body.dl-resizing .ds-main, body.dl-resizing .ds-sid
 .sidebar-session-status .session-sync-result { margin-top: 0.35rem; color: var(--text-secondary); }
 .sidebar-session-status .is-warning,
 .sidebar-session-status .session-error { color: var(--accent-yellow); }
+.voice-recorder, .voice-entry {
+  padding: 1.25rem;
+  margin-bottom: 1rem;
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  background: var(--bg-card);
+}
+.voice-actions { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1rem 0; }
+.voice-recorder audio, .voice-entry audio { max-width: 100%; }
+.voice-review { margin-top: 2rem; }
+.voice-review > button { margin-bottom: 1rem; }
+.voice-task { display: grid; gap: .75rem; margin: 1rem 0; padding: 1rem; border: 1px solid var(--border-color); border-radius: 8px; }
+.voice-task label { display: grid; gap: .3rem; }
+.voice-task input, .voice-task select, .voice-task textarea { width: 100%; box-sizing: border-box; }
+.voice-task button { justify-self: start; }
+.voice-transcript { white-space: pre-wrap; }
+.voice-error { color: var(--accent-red, #e46b6b); }

@@ -20,6 +20,7 @@
   ];
   var ALL_PAGES = [
     'dashboard',
+    'voice',
     'projects',
     'meeting',
     'tasks',
@@ -43,6 +44,7 @@
   ];
   var PAGE_LABELS = {
     dashboard: 'Dashboard',
+    voice: 'Spracheingang',
     projects: 'Projekte',
     meeting: 'Meeting Protokoll',
     tasks: 'Aufgaben',
@@ -443,7 +445,7 @@
     if (mode === 'management' || mode === 'employee') {
       var user = getCurrentUser();
       var pages = user && user.auth && user.auth.permissions ? user.auth.permissions.pages : [];
-      var visible = normalizePageList((pages || []).concat(['dashboard']));
+      var visible = normalizePageList((pages || []).concat(['dashboard', 'voice']));
       if (visible.length) return visible;
       return mode === 'management' ? MANAGEMENT_PAGES.slice() : EMPLOYEE_DEFAULT_PAGES.slice();
     }
@@ -1237,6 +1239,9 @@
         touchDashboardPresence();
         emitAuthChanged();
         refreshUi();
+        if (employee.auth && employee.auth.accessLevel === 'employee' && window.AppShell) {
+          window.AppShell.navigateTo('voice');
+        }
         return { ok: true, user: employee };
     }).catch(function (error) {
       return { ok: false, message: error.message || 'Server nicht erreichbar.' };

@@ -34,6 +34,28 @@ function harness(mode, allowed=true, projects=[], tasks=[]) {
   return {data,alerts,batches,responses,manager:window.AuthManager};
 }
 
+test('employee login opens voice capture without redirecting management',async()=>{
+  const pages=[];
+  let employee={id:'alice',auth:{accessLevel:'employee'}};
+  const window={AppShell:{navigateTo:page=>pages.push(page)}};
+  const source=fs.readFileSync(path.join(__dirname,'../modules/auth.js'),'utf8').replace(
+    'window.AuthManager = {',
+    `restoreServerSession=function(){return Promise.resolve(employee);};
+     writeSession=function(){}; touchDashboardPresence=function(){};
+     emitAuthChanged=function(){}; refreshUi=function(){};
+     window.testLogin=login; window.AuthManager = {`
+  );
+  const context={window,document:{readyState:'loading',addEventListener(){}},console,
+    fetch:async()=>({ok:true,json:async()=>({})})};
+  Object.defineProperty(context,'employee',{get:()=>employee});
+  vm.runInNewContext(source,context);
+  assert.equal((await window.testLogin('alice','password',false)).ok,true);
+  assert.deepEqual(pages,['voice']);
+  employee={id:'boss',auth:{accessLevel:'management'}};
+  assert.equal((await window.testLogin('boss','password',false)).ok,true);
+  assert.deepEqual(pages,['voice']);
+});
+
 test('answering preserves task assignments and records the authenticated author',()=>{
   const tasks=[{id:'one',assigneeId:'bob',assigneeIds:['bob','alice']}];
   const h=harness('employee',true,[],tasks);
