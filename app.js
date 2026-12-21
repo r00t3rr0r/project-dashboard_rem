@@ -369,6 +369,31 @@
 
   // --- Scroll-Position und Bereichsauswahl Hilfsfunktionen ---
   // (aus Schritt 1/5, hier Integration für Schritt 4/5)
+  var ACTIVE_PROJECT_STORAGE_KEY = 'pd_active_project_id';
+  var projectScrollTrackingView = null;
+  var projectScrollTrackingBound = false;
+
+  function saveActiveProjectId(projectId) {
+    try {
+      if (!window.localStorage) return;
+      window.localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, String(projectId || ''));
+    } catch(_err) {}
+  }
+  function loadActiveProjectId() {
+    try {
+      if (!window.localStorage) return '';
+      return window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY) || '';
+    } catch(_err) { return ''; }
+  }
+  function findProjectRoot(projectsView, projectId) {
+    if (!projectsView || !projectId) return null;
+    var projectRoots = projectsView.querySelectorAll('[data-project-id]');
+    for (var i = 0; i < projectRoots.length; i++) {
+      if (projectRoots[i].getAttribute('data-project-id') === projectId) return projectRoots[i];
+    }
+    return null;
+  }
+
   function saveProjectScrollState(projectId, area, scrollY) {
     try {
       if (!window.localStorage) return;
@@ -389,47 +414,55 @@
 
   // --- Bereichs- und Scroll-State für Projektseiten speichern ---
   function setupProjectScrollTracking() {
-    // Prüfe, ob wir auf einer Projektseite sind
-    var projectRoot = document.querySelector('[data-project-id]');
-    if (!projectRoot) return;
-    var projectId = projectRoot.getAttribute('data-project-id');
-    if (!projectId) return;
+    var projectsView = document.getElementById('projects-overview');
+    if (!projectsView) return;
 
-    // Bereichs-Auswahl (Tab, Section, etc.)
-    var area = '';
-    var areaSelector = projectRoot.querySelector('.project-area.active,[data-area].active');
-    if (areaSelector) {
-      area = areaSelector.getAttribute('data-area') || areaSelector.id || '';
+    if (projectScrollTrackingView !== projectsView) {
+      projectScrollTrackingView = projectsView;
+      projectsView.addEventListener('click', function(event) {
+        var target = event.target;
+        var projectRoot = target && target.closest ? target.closest('[data-project-id]') : null;
+        if (!projectRoot || !projectsView.contains(projectRoot)) return;
+
+        var projectId = projectRoot.getAttribute('data-project-id');
+        if (!projectId) return;
+        saveActiveProjectId(projectId);
+
+        var areaElem = target.closest('[data-area]');
+        if (areaElem && projectRoot.contains(areaElem)) {
+          var y = window.scrollY || window.pageYOffset || 0;
+          saveProjectScrollState(projectId, areaElem.getAttribute('data-area') || areaElem.id || '', y);
+        }
+      });
     }
 
-    // Beim Scrollen speichern
+    if (projectScrollTrackingBound) return;
+    projectScrollTrackingBound = true;
     var throttled = false;
     window.addEventListener('scroll', function() {
       if (throttled) return;
       throttled = true;
       setTimeout(function() {
         var y = window.scrollY || window.pageYOffset || 0;
-        // Bereich ggf. erneut holen (könnte sich geändert haben)
+        var activeProjectId = loadActiveProjectId();
+        var activeProjectsView = document.getElementById('projects-overview');
+        var projectRoot = findProjectRoot(activeProjectsView, activeProjectId);
+        if (!projectRoot) {
+          throttled = false;
+          return;
+        }
         var areaElem = projectRoot.querySelector('.project-area.active,[data-area].active');
         var areaNow = areaElem ? (areaElem.getAttribute('data-area') || areaElem.id || '') : '';
-        saveProjectScrollState(projectId, areaNow, y);
+        saveProjectScrollState(activeProjectId, areaNow, y);
         throttled = false;
       }, 150);
-    });
-
-    // Bereichswechsel speichern (z.B. Tab-Klicks)
-    var areaTabs = projectRoot.querySelectorAll('[data-area]');
-    areaTabs.forEach(function(tab) {
-      tab.addEventListener('click', function() {
-        var y = window.scrollY || window.pageYOffset || 0;
-        saveProjectScrollState(projectId, this.getAttribute('data-area') || this.id || '', y);
-      });
     });
   }
 
   // --- Beim Laden Scroll-Position und Bereich wiederherstellen ---
   function restoreProjectScrollState() {
-    var projectRoot = document.querySelector('[data-project-id]');
+    var projectsView = document.getElementById('projects-overview');
+    var projectRoot = findProjectRoot(projectsView, loadActiveProjectId());
     if (!projectRoot) return;
     var projectId = projectRoot.getAttribute('data-project-id');
     if (!projectId) return;
